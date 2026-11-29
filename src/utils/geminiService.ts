@@ -38,8 +38,11 @@ import {
   HEALTH_ASSISTANT_SYSTEM_INSTRUCTION,
   normalizeComprehensiveAnalysisPayload,
   SUMMARIZE_RESPONSE_SCHEMA,
+  type AssistantDetailLevel,
   type AssistantFamilyMemberPromptContext,
 } from './healthAiPrompts';
+
+export type { AssistantDetailLevel };
 import {
   executeGeminiStreamWithPool,
   executeGeminiWithPool,
@@ -356,6 +359,10 @@ async function runDirectGeminiFallback<T>(
     const profile = body.profile as HealthProfile;
     const history = normalizeHealthAssistantHistory(body.history);
     const familyContexts = toPromptFamilyContexts(normalizeAssistantFamilyContextsInput(body.familyContexts));
+    const detailLevel =
+      body.detailLevel === 'concise' || body.detailLevel === 'detailed'
+        ? (body.detailLevel as AssistantDetailLevel)
+        : 'balanced';
     const memberName = member?.name || 'Thành viên';
     const research = await researchHealthQuestionWithPool(question, memberName, {
       requestContext,
@@ -370,6 +377,7 @@ async function runDirectGeminiFallback<T>(
       history,
       research,
       familyContexts,
+      detailLevel,
     );
     const { text, modelUsed } = await executeGeminiWithPool({
       task: 'assistant',
@@ -1108,6 +1116,7 @@ export async function askHealthAssistant(
   profile: HealthProfile,
   history: HealthAssistantHistoryMessage[] = [],
   familyContexts: AssistantFamilyMemberContext[] = [],
+  detailLevel: AssistantDetailLevel = 'balanced',
 ): Promise<{ answer: string; citations: HealthAssistantCitation[] }> {
   const compactedProfile = compactProfileForAssistant(profile);
   const compactedFamilyContexts = familyContexts.slice(0, 5).map((ctx) => ({
@@ -1124,6 +1133,7 @@ export async function askHealthAssistant(
     profile: compactedProfile,
     history,
     ...(compactedFamilyContexts.length > 0 ? { familyContexts: compactedFamilyContexts } : {}),
+    detailLevel,
     stream: false,
   });
   if (typeof data.answer !== 'string' || !data.answer.trim()) {
@@ -1316,6 +1326,7 @@ export async function streamHealthAssistant(
   history: HealthAssistantHistoryMessage[] = [],
   onSources?: (citations: HealthAssistantCitation[]) => void,
   familyContexts: AssistantFamilyMemberContext[] = [],
+  detailLevel: AssistantDetailLevel = 'balanced',
 ): Promise<{ answer: string; citations: HealthAssistantCitation[] }> {
   const requestId = createApiRequestId();
   const compactedProfile = compactProfileForAssistant(profile);
@@ -1338,6 +1349,7 @@ export async function streamHealthAssistant(
         profile: compactedProfile,
         history,
         ...(compactedFamilyContexts.length > 0 ? { familyContexts: compactedFamilyContexts } : {}),
+        detailLevel,
       },
       emitChunk,
       onSources,
@@ -1384,6 +1396,7 @@ export async function streamHealthAssistant(
         normalizedHistory,
         research,
         promptFamilyContexts,
+        detailLevel,
       );
 
       let directEmittedChunks = false;

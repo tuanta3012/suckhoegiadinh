@@ -164,6 +164,7 @@ import {
   refineAndOrganizeMemberData,
   streamHealthAssistant,
   summarizeHealthProfile,
+  type AssistantDetailLevel,
   type AssistantFamilyMemberContext,
   type ExtractionProgressUpdate,
 } from '../utils/geminiService';
@@ -822,6 +823,22 @@ export function HealthDashboard({
   const [chatInput, setChatInput] = useState('');
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [isChatting, setIsChatting] = useState(false);
+  const [assistantDetailLevel, setAssistantDetailLevel] = useState<AssistantDetailLevel>(() => {
+    if (typeof window !== 'undefined') {
+      const saved = localStorage.getItem('health_assistant_detail_level');
+      if (saved === 'concise' || saved === 'balanced' || saved === 'detailed') {
+        return saved;
+      }
+    }
+    return 'balanced';
+  });
+
+  const handleDetailLevelChange = (level: AssistantDetailLevel) => {
+    setAssistantDetailLevel(level);
+    try {
+      localStorage.setItem('health_assistant_detail_level', level);
+    } catch {}
+  };
   const chatScrollRef = useRef<HTMLDivElement>(null);
   const chatRequestIdRef = useRef(0);
   const [selectedMetric, setSelectedMetric] = useState('');
@@ -7742,6 +7759,7 @@ export function HealthDashboard({
           }
         },
         familyContexts,
+        assistantDetailLevel,
       );
       if (!isCurrentRequest()) return;
       const finalAnswer = answer.trim() || streamedText;
@@ -9817,6 +9835,72 @@ export function HealthDashboard({
             {activeTab === 'assistant' && (
               <div className={`mx-auto flex h-full min-h-0 w-full max-w-2xl md:max-w-3xl flex-col gap-2.5 ${tabSlideClass}`}>
                 <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-sm">
+                  {/* Toolbar tùy chỉnh mức độ cô đọng */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/80 px-3 py-2 sm:px-4">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <Sparkles className="h-4 w-4 text-emerald-600 shrink-0" />
+                      <span className="text-xs font-bold text-slate-800">Trợ lý AI</span>
+                      {selectedMember?.name && (
+                        <span className="hidden sm:inline-block truncate max-w-[140px] rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">
+                          {selectedMember.name}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <div className="flex items-center gap-0.5 rounded-xl bg-slate-200/70 p-0.5 text-xs">
+                        <button
+                          type="button"
+                          onClick={() => handleDetailLevelChange('concise')}
+                          className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
+                            assistantDetailLevel === 'concise'
+                              ? 'bg-white text-emerald-700 shadow-xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                          title="Cô đọng: Trả lời súc tích, đi thẳng vào các ý chính và hành động (~80-140 từ)"
+                        >
+                          Cô đọng
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDetailLevelChange('balanced')}
+                          className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
+                            assistantDetailLevel === 'balanced'
+                              ? 'bg-white text-emerald-700 shadow-xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                          title="Cân bằng: Mức tiêu chuẩn, giải thích vừa đủ và giải pháp thực tế (~180-260 từ)"
+                        >
+                          Cân bằng
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDetailLevelChange('detailed')}
+                          className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
+                            assistantDetailLevel === 'detailed'
+                              ? 'bg-white text-emerald-700 shadow-xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                          title="Chi tiết: Phân tích chuyên sâu về cơ chế, hoạt chất, mức liều & dinh dưỡng toàn diện"
+                        >
+                          Chi tiết
+                        </button>
+                      </div>
+
+                      {chatMessages.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setChatMessages([])}
+                          className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 transition hover:bg-slate-200/60 hover:text-rose-600 active:scale-95"
+                          title="Xóa cuộc trò chuyện hiện tại"
+                          aria-label="Xóa cuộc trò chuyện"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
                   <div
                     ref={chatScrollRef}
                     role="log"
@@ -9835,7 +9919,7 @@ export function HealthDashboard({
                           Xin chào {selectedMember?.name || 'bạn'}! Bạn muốn hỏi gì?
                         </p>
                         <p className="mt-1 max-w-sm text-xs text-slate-500">
-                          Hỏi về hồ sơ của bạn, nhắc tên thành viên khác để hỏi chéo, hoặc tìm hiểu kiến thức y khoa, chỉ số xét nghiệm và hoạt chất tham khảo (không thay thế bác sĩ).
+                          Hỏi về hồ sơ của bạn, nhắc tên thành viên khác để hỏi chéo, hoặc tìm hiểu kiến thức y khoa & thuốc tham khảo (có thể chọn mức <strong>Cô đọng</strong>, <strong>Cân bằng</strong> hoặc <strong>Chi tiết</strong> ở thanh trên).
                         </p>
                         <div className="mt-4 flex max-w-lg flex-wrap justify-center gap-2">
                           {[

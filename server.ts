@@ -32,6 +32,7 @@ import {
   HEALTH_ASSISTANT_SYSTEM_INSTRUCTION,
   normalizeComprehensiveAnalysisPayload,
   SUMMARIZE_RESPONSE_SCHEMA,
+  type AssistantDetailLevel,
   type AssistantFamilyMemberPromptContext,
 } from './src/utils/healthAiPrompts.ts';
 import { runUnifiedHealthDocumentOcr } from './src/utils/healthDocumentOcrRunner.ts';
@@ -668,6 +669,10 @@ async function startServer() {
       const history = normalizeHealthAssistantHistory(req.body.history);
       const familyContexts = normalizeServerFamilyContexts(req.body.familyContexts);
       const extraMemberNames = familyContexts.map((ctx) => ctx.memberName);
+      const detailLevel: AssistantDetailLevel =
+        req.body.detailLevel === 'concise' || req.body.detailLevel === 'detailed'
+          ? req.body.detailLevel
+          : 'balanced';
       const requestContext = getOrCreateSharedGeminiRequestContext(resolveServerGeminiKeys(req.body.clientGeminiKeys));
 
       if (stream) {
@@ -710,6 +715,7 @@ async function startServer() {
             history,
             research,
             familyContexts,
+            detailLevel,
           );
           writeSse(res, { type: 'sources', citations: research.citations });
 
@@ -761,6 +767,7 @@ async function startServer() {
         history,
         research,
         familyContexts,
+        detailLevel,
       );
       const { text, modelUsed } = await executeGeminiWithPool({
         task: 'assistant',

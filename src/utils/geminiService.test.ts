@@ -866,5 +866,57 @@ describe('Gemini service backend routing', () => {
       ),
     ).toBe(true);
   });
+
+  it('forwards detailLevel setting to backend stream request and direct APK prompt context', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(false);
+    vi.stubEnv('VITE_BACKEND_URL', 'https://api.example.com');
+    globalThis.fetch = vi.fn().mockResolvedValue(sseResponse([
+      { text: 'Tóm tắt ngắn gọn: chỉ số ổn định.' },
+      { type: 'done' },
+    ]));
+
+    await streamHealthAssistant(
+      'Huyết áp thế nào?',
+      member,
+      profile,
+      () => {},
+      [],
+      undefined,
+      [],
+      'concise',
+    );
+
+    const body = JSON.parse(String(vi.mocked(globalThis.fetch).mock.calls[0][1]?.body));
+    expect(body.detailLevel).toBe('concise');
+
+    // Direct APK fallback
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    vi.stubEnv('VITE_BACKEND_URL', '');
+    vi.stubEnv('VITE_APP_MODE', 'apk');
+    vi.mocked(getSharedGeminiKeysForRequest).mockResolvedValue(['AIzaSy-detail-key']);
+    let directPromptJson: any;
+    generateContentStreamMock.mockImplementation(async (_apiKey: string, args: any) => {
+      directPromptJson = JSON.parse(args.contents[0].text);
+      return {
+        async *[Symbol.asyncIterator]() {
+          yield { text: 'Tóm tắt ngắn gọn.' };
+        },
+      };
+    });
+
+    await streamHealthAssistant(
+      'Huyết áp thế nào?',
+      member,
+      profile,
+      () => {},
+      [],
+      undefined,
+      [],
+      'detailed',
+    );
+
+    expect(directPromptJson.preferredResponseStyle.detailLevel).toBe('detailed');
+    expect(directPromptJson.preferredResponseStyle.instruction).toContain('CHI TIẾT');
+  });
 });
 
