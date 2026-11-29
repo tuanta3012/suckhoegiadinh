@@ -191,5 +191,182 @@ describe('mergeExtractedBatches', () => {
       },
     ]);
   });
+
+  it('extracts multi-batch Diag tests with secondary units, category separation, metadata, null vitals, and recommendations', () => {
+    const merged = mergeExtractedBatches([
+      {
+        firstPage: 1,
+        lastPage: 4,
+        extracted: {
+          title: 'Phiếu kết quả xét nghiệm tổng quát',
+          date: '2026-02-03',
+          type: 'test_result',
+          patient_info: {
+            name: 'Trương Anh Tuấn',
+            birth_date: '1984-05-10',
+            gender: 'Nam',
+            file_id: '26020379765',
+          },
+          lab_metadata: {
+            facility: 'Medical Diag Center',
+            doctor_name: 'BS. Nguyễn Văn A',
+            sampling_time: '2026-02-03 07:35',
+            receipt_time: '2026-02-03 08:10',
+            report_time: '2026-02-03 11:20',
+            analyzer_devices: ['Sysmex XN-1000', 'Cobas Pro'],
+          },
+          vitals: {
+            blood_pressure: null,
+            height_cm: null,
+            weight_kg: null,
+          },
+          tests: [
+            {
+              category: 'Huyết học',
+              name: 'RDW-CV',
+              value: '13.2',
+              unit: '%',
+              reference_range: '11.5 - 14.5',
+            },
+            {
+              category: 'Sinh hóa',
+              name: 'Glucose [Máu]',
+              value: '5.2',
+              secondary_value: '94',
+              unit: 'mmol/L',
+              secondary_unit: 'mg/dL',
+              reference_range: '3.9 - 6.1',
+            },
+            {
+              category: 'Sinh hóa',
+              name: 'AST (GOT)',
+              value: '55',
+              unit: 'U/L',
+              reference_range: '< 37',
+            },
+            {
+              category: 'Miễn dịch',
+              name: 'HBsAb (Anti-HBs)',
+              value: '> 1000',
+              unit: 'mIU/mL',
+              reference_range: '< 10: Âm tính; >= 10: Đạt ngưỡng bảo vệ',
+              interpretation_note: 'Dương tính',
+            },
+          ],
+          recommendations: ['Hạn chế rượu bia, kiểm tra lại men gan sau 1 tháng.'],
+          pageTexts: ['P1', 'P2', 'P3', 'P4'],
+        },
+      },
+      {
+        firstPage: 5,
+        lastPage: 6,
+        extracted: {
+          lab_metadata: {
+            analyzer_devices: ['Cobas Pro', 'Roche Cobas u601'],
+          },
+          vitals: {
+            blood_pressure: null,
+            height_cm: null,
+            weight_kg: null,
+          },
+          tests: [
+            {
+              category: 'Tuyến giáp',
+              name: 'Định lượng FT4',
+              value: '13.05',
+              unit: 'pmol/L',
+              reference_range: '9.01 - 19.05',
+              interpretation_note: 'high',
+            },
+            {
+              category: 'Miễn dịch',
+              name: '25-OH Vitamin D',
+              value: '26',
+              unit: 'ng/mL',
+              reference_range: 'Thiếu hụt: < 20; Không đủ: 20 - 29; Đủ: 30 - 100',
+            },
+            {
+              category: 'Nước tiểu',
+              name: 'Glucose',
+              value: 'Âm tính',
+              unit: '',
+              reference_range: 'Âm tính',
+            },
+            {
+              category: 'Nước tiểu',
+              name: 'Bilirubin',
+              value: 'Âm tính',
+              unit: '',
+              reference_range: 'Âm tính',
+            },
+          ],
+          recommendations: ['Bổ sung Vitamin D theo chỉ định bác sĩ.'],
+          pageTexts: ['P5', 'P6'],
+        },
+      },
+    ], '2026', '26020379765_vi.pdf');
+
+    expect(merged.patientInfo).toMatchObject({
+      name: 'Trương Anh Tuấn',
+      fileId: '26020379765',
+    });
+    expect(merged.labMetadata).toMatchObject({
+      facility: 'Medical Diag Center',
+      samplingTime: '2026-02-03 07:35',
+      reportTime: '2026-02-03 11:20',
+      analyzerDevices: ['Sysmex XN-1000', 'Cobas Pro', 'Roche Cobas u601'],
+    });
+    expect(merged.vitals).toEqual({
+      bloodPressure: null,
+      heightCm: null,
+      weightKg: null,
+    });
+    expect(merged.physicalExam).toBeUndefined();
+    expect(merged.recommendations).toEqual([
+      'Hạn chế rượu bia, kiểm tra lại men gan sau 1 tháng.',
+      'Bổ sung Vitamin D theo chỉ định bác sĩ.',
+    ]);
+
+    const metrics = merged.metrics as Array<Record<string, unknown>>;
+    const byKey = new Map(metrics.map((m) => [m.standardKey, m]));
+    expect(byKey.get('GLUCOSE')).toMatchObject({
+      value: 5.2,
+      unit: 'mmol/L',
+      secondaryValue: 94,
+      secondaryUnit: 'mg/dL',
+      needsAttention: false,
+    });
+    expect(byKey.get('URINE_GLU')).toMatchObject({
+      category: 'Nước tiểu',
+      value: 'Âm tính',
+      needsAttention: false,
+    });
+    expect(byKey.get('URINE_BIL')).toMatchObject({
+      category: 'Nước tiểu',
+      value: 'Âm tính',
+      needsAttention: false,
+    });
+    expect(byKey.get('HBSAB')).toMatchObject({
+      value: '> 1000',
+      unit: 'mIU/mL',
+      status: 'normal',
+      needsAttention: false,
+    });
+    expect(byKey.get('FT4')).toMatchObject({
+      value: 13.05,
+      unit: 'pmol/L',
+      status: 'normal',
+      needsAttention: false,
+    });
+    expect(byKey.get('AST')).toMatchObject({
+      value: 55,
+      needsAttention: true,
+    });
+    expect(byKey.get('VITAMIN_D')).toMatchObject({
+      value: 26,
+      needsAttention: true,
+    });
+  });
 });
+
 

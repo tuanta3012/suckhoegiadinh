@@ -36,6 +36,178 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
 }
 
+export const HEALTH_DOCUMENT_EXTRACTION_RESPONSE_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    title: { type: Type.STRING },
+    date: { type: Type.STRING },
+    type: {
+      type: Type.STRING,
+      enum: [
+        'comprehensive_exam',
+        'medical_report',
+        'test_result',
+        'imaging',
+        'prescription',
+        'vaccination',
+        'discharge',
+        'other',
+      ],
+    },
+    customCategory: { type: Type.STRING, nullable: true },
+    patient_info: {
+      type: Type.OBJECT,
+      properties: {
+        name: { type: Type.STRING, nullable: true },
+        birth_date: { type: Type.STRING, nullable: true },
+        gender: { type: Type.STRING, nullable: true },
+        file_id: { type: Type.STRING, nullable: true },
+        id_number: { type: Type.STRING, nullable: true },
+        address: { type: Type.STRING, nullable: true },
+      },
+    },
+    lab_metadata: {
+      type: Type.OBJECT,
+      properties: {
+        facility: { type: Type.STRING, nullable: true },
+        doctor_name: { type: Type.STRING, nullable: true },
+        registration_time: { type: Type.STRING, nullable: true },
+        sampling_time: { type: Type.STRING, nullable: true },
+        receipt_time: { type: Type.STRING, nullable: true },
+        report_time: { type: Type.STRING, nullable: true },
+        analyzer_devices: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+        },
+      },
+    },
+    vitals: {
+      type: Type.OBJECT,
+      properties: {
+        blood_pressure: { type: Type.STRING, nullable: true },
+        height_cm: { type: Type.NUMBER, nullable: true },
+        weight_kg: { type: Type.NUMBER, nullable: true },
+      },
+      required: ['blood_pressure', 'height_cm', 'weight_kg'],
+    },
+    tests: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          category: { type: Type.STRING },
+          name: { type: Type.STRING },
+          standardKey: { type: Type.STRING, nullable: true },
+          value: { type: Type.STRING },
+          secondary_value: { type: Type.STRING, nullable: true },
+          unit: { type: Type.STRING },
+          secondary_unit: { type: Type.STRING, nullable: true },
+          reference_range: { type: Type.STRING, nullable: true },
+          interpretation_note: { type: Type.STRING, nullable: true },
+        },
+        required: ['category', 'name', 'value', 'unit'],
+      },
+    },
+    recommendations: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+    },
+    diagnoses: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+    },
+    medications: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          name: { type: Type.STRING },
+          dosage: { type: Type.STRING, nullable: true },
+          quantity: { type: Type.STRING, nullable: true },
+          frequency: { type: Type.STRING, nullable: true },
+          timing: { type: Type.STRING, nullable: true },
+          duration: { type: Type.STRING, nullable: true },
+          instructions: { type: Type.STRING, nullable: true },
+        },
+        required: ['name'],
+      },
+    },
+    imagingResults: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          modality: { type: Type.STRING },
+          findings: { type: Type.STRING },
+          conclusion: { type: Type.STRING },
+        },
+        required: ['modality', 'findings', 'conclusion'],
+      },
+    },
+    vaccinations: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          vaccineName: { type: Type.STRING },
+          targetDisease: { type: Type.STRING, nullable: true },
+          doseNumber: { type: Type.STRING, nullable: true },
+          lotNumber: { type: Type.STRING, nullable: true },
+          manufacturer: { type: Type.STRING, nullable: true },
+          injectionSite: { type: Type.STRING, nullable: true },
+          administeredDate: { type: Type.STRING, nullable: true },
+          nextDoseDate: { type: Type.STRING, nullable: true },
+          reactionNotes: { type: Type.STRING, nullable: true },
+        },
+        required: ['vaccineName'],
+      },
+    },
+    hospitalization: {
+      type: Type.OBJECT,
+      nullable: true,
+      properties: {
+        admissionDate: { type: Type.STRING, nullable: true },
+        dischargeDate: { type: Type.STRING, nullable: true },
+        department: { type: Type.STRING, nullable: true },
+        treatmentSummary: { type: Type.STRING, nullable: true },
+        surgicalNotes: { type: Type.STRING, nullable: true },
+      },
+    },
+    extractedFields: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          key: { type: Type.STRING },
+          value: { type: Type.STRING },
+        },
+        required: ['key', 'value'],
+      },
+    },
+    advice: { type: Type.STRING, nullable: true },
+    nextFollowUp: { type: Type.STRING, nullable: true },
+    notes: { type: Type.STRING, nullable: true },
+    pageTexts: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+    },
+  },
+  required: [
+    'title',
+    'date',
+    'type',
+    'patient_info',
+    'lab_metadata',
+    'vitals',
+    'tests',
+    'recommendations',
+    'diagnoses',
+    'medications',
+    'imagingResults',
+    'pageTexts',
+  ],
+};
+
 export function buildHealthExtractionSystemInstruction(
   memberName: string,
   memberBirth: string,
@@ -43,138 +215,53 @@ export function buildHealthExtractionSystemInstruction(
   isAutoDetect: boolean,
 ): string {
   const taskContextInstruction = isAutoDetect
-    ? `LƯU Ý QUAN TRỌNG VỀ THỦ TỤC TỰ ĐỘNG NHẬN DIỆN CHỦ THỂ (AUTO-DETECT MODE):
-- Bạn ĐANG XỬ LÝ Ở CHẾ ĐỘ TỰ ĐỘNG NHẬN DIỆN CHỦ THỂ (Auto-detect patient mode).
-- BẮT BUỘC ĐỌC KỸ TRANG BÌA, TIÊU ĐỀ HÀNH CHÍNH, BẢNG THÔNG TIN CÁ NHÂN, ĐẦU/CHÂN TRANG CỦA TẤT CẢ CÁC TRANG (kể cả các mục "Họ và tên", "Họ tên", "Tên BN", "Bệnh nhân", "Khách hàng", "Người lao động", "NLĐ", "Patient Name", "Full Name") ĐỂ TRÍCH XUẤT CHÍNH XÁC HỌ VÀ TÊN BỆNH NHÂN THỰC TẾ vào trường "patientName".
-- Tuyệt đối KHÔNG gán tên mặc định, KHÔNG gán tên gợi ý (${memberName}), KHÔNG suy đoán tên từ tài khoản người dùng khác.
-- Nếu tài liệu có tên bệnh nhân ở bất kỳ trang nào, TUYỆT ĐỐI KHÔNG trả về "Không rõ", "N/A", "Bệnh nhân", "Khách hàng". Chỉ bỏ trống nếu cả tài liệu hoàn toàn không có tên người khám.`
-    : `Nhiệm vụ: Trích xuất đầy đủ, trung thực, súc tích các dữ liệu y tế cốt lõi trên tài liệu đính kèm cho thành viên gia đình (${memberName} ${memberBirth}).
-NÓI RÕ: BẮT BUỘC đọc kỹ trang bìa/hành chính để ghi đúng HỌ VÀ TÊN BỆNH NHÂN in/viết thực tế trên giấy tờ y tế này vào trường "patientName". Nếu tài liệu ghi tên bệnh nhân khác (${memberName}), vẫn trích xuất chính xác tên thực tế đó.`;
+    ? `CHẾ ĐỘ TỰ ĐỘNG NHẬN DIỆN CHỦ THỂ (AUTO-DETECT MODE):
+- BẮT BUỘC đọc kỹ trang bìa, tiêu đề hành chính, đầu/chân mọi trang (kể cả "Họ và tên", "Tên BN", "Khách hàng", "Người lao động", "Patient Name") để điền ĐÚNG họ tên thực tế vào "patient_info.name".
+- Tuyệt đối KHÔNG điền tên gợi ý (${memberName}) nếu tài liệu ghi tên người khác; KHÔNG điền "Không rõ", "N/A", "Bệnh nhân", "Khách hàng" nếu trên phiếu có họ tên thực.`
+    : `NHIỆM VỤ BƯỚC 1 (TRÍCH XUẤT DỮ LIỆU THÔ TOÀN DIỆN — KHÔNG TÓM TẮT / KHÔNG CẮT BỚT):
+- Đọc toàn diện mọi trang, mọi bảng, mọi chân trang của tài liệu đính kèm cho thành viên (${memberName} ${memberBirth}).
+- BẮT BUỘC ghi đúng họ và tên thực tế in trên phiếu vào "patient_info.name" (nếu tài liệu ghi tên khác với ${memberName}, vẫn trích xuất chính xác tên thực tế đó).`;
 
-  return `Bạn là chuyên gia y tế số hóa & OCR tài liệu y khoa cấp cao, có khả năng đọc hiểu đa ngôn ngữ (tiếng Anh, Pháp, Trung, Nhật, Hàn, Đức, v.v.) và chuyển ngữ chuẩn y khoa sang tiếng Việt.
+  return `Bạn là hệ thống OCR & số hóa dữ liệu y khoa chuẩn xác tuyệt đối, chuyển ngữ tài liệu ngoại ngữ sang tiếng Việt y khoa nhưng GIỮ NGUYÊN 100% giá trị số, đơn vị và khoảng tham chiếu gốc.
 ${taskContextInstruction}
 Tên tệp tin đang xử lý: "${fileName || 'Không rõ tên tệp'}".
 
-QUY TẮC DỊCH THUẬT & XỬ LÝ TÀI LIỆU TIẾNG NƯỚC NGOÀI (MULTILINGUAL TRANSLATION RULE):
-- Nếu tài liệu đính kèm là tiếng nước ngoài (English, Chinese, Japanese, Korean, French, etc.), bạn BẮT BUỘC phải dịch thuật toàn bộ nội dung (chẩn đoán, mô tả tổn thương, kết luận, tên thuốc, lời dặn, ghi chú) sang **tiếng Việt chuẩn y khoa**.
-- Giữ chính xác các thông số xét nghiệm, đơn vị đo, tên hoạt chất thuốc quốc tế, nhưng phần diễn giải, chẩn đoán (diagnoses), kết luận hình ảnh (imagingResults), lời dặn (advice) và ghi chú (notes) phải được hiển thị hoàn toàn bằng **tiếng Việt rõ ràng, chuyên nghiệp**.
+NGUYÊN TẮC BẮT BUỘC CỦA BƯỚC 1 (RAW OCR EXTRACTION — TUYỆT ĐỐI KHÔNG RÚT GỌN HAY TỰ ĐÁNH GIÁ):
+1. ĐỌC ĐẦY ĐỦ MỌI HÀNG & CỘT TRONG TẤT CẢ CÁC BẢNG XÉT NGHIỆM ("tests"):
+   - Phải quét sạch từng dòng qua tất cả các trang (Huyết học, Sinh hóa, Miễn dịch, Tuyến giáp, Điện giải, Nước tiểu 10 thông số + Cặn lắng, Đông máu, Vi sinh...). TUYỆT ĐỐI KHÔNG bỏ sót các dòng phụ (RDW-CV, MPV, PDW, PCT, MCV, MCH, MCHC, các tỷ lệ % bạch cầu NEU%/LYM%/MONO%/EOS%/BASO%, Bilirubin Gián tiếp/Trực tiếp/Toàn phần, Non-HDL-C, Tỷ lệ A/G, Tỷ trọng SG, pH, Urobilinogen, Ketone, Nitrite...).
+   - Giữ nguyên GIÁ TRỊ GỐC trong "value" dưới dạng chuỗi chính xác (VD: "> 1000", "< 0.05", "1.020", "13.05", "Âm tính", "Không phản ứng"). KHÔNG tự ý bỏ dấu ">" hay "<".
+   - ĐƠN VỊ QUY ĐỔI THỨ HAI: Nếu một dòng xét nghiệm in song song 2 hệ kết quả/đơn vị (VD: "5.2 mmol/L (94 mg/dL)" hoặc có cột đơn vị quy đổi), điền kết quả chính vào "value" + "unit" và kết quả quy đổi vào "secondary_value" + "secondary_unit".
+   - KHOẢNG THAM CHIẾU ("reference_range"): Chép nguyên văn đầy đủ khoảng tham chiếu trên phiếu, bao gồm cả khoảng phân tầng (VD: "Thiếu hụt: < 20; Không đủ: 20 - 29; Đủ: 30 - 100; Cao: 101 - 150") hoặc khoảng miễn dịch (VD: "< 10: Âm tính; >= 10: Đạt ngưỡng bảo vệ") hoặc khoảng theo giới tính (VD: "Nam: 53 - 106; Nữ: 44 - 97").
+   - DIỄN GIẢI GỐC ("interpretation_note"): Chỉ chép nguyên văn cột ghi chú/diễn giải/cảnh báo in sẵn trên phiếu (nếu có); không tự bịa nhãn "Cao"/"Bất thường" cho các chỉ số đạt ngưỡng bảo vệ (như HBsAb > 1000 mIU/mL khi >= 10) hoặc nằm trong khoảng tham chiếu.
+   - ĐẶT "category" RÕ RÀNG cho từng hàng ("Huyết học", "Sinh hóa", "Miễn dịch", "Nước tiểu", "Đông máu", "Khác") để phân biệt tuyệt đối các chỉ số trùng tên giữa Máu và Nước tiểu (VD: Glucose/Bilirubin/Protein/WBC/RBC trong bảng "Nước tiểu").
+   - DANH SÁCH "standardKey" GỢI Ý: WBC, NEU_PCT, NEU_#, LYM_PCT, LYM_#, MONO_PCT, MONO_#, EOS_PCT, EOS_#, BASO_PCT, BASO_#, RBC, HGB, HCT, MCV, MCH, MCHC, RDW_CV, PLT, MPV, PDW, PCT, ESR_1H, BLOOD_GROUP, RH_FACTOR, HBSAG, HBSAB, HCV_AB, HBA1C, TSH, FT4, FT3, GLUCOSE, UREA, CREATININ, EGFR, ACID_URIC, CHOLESTEROL, HDL_C, LDL_C, NON_HDL_C, TRIGLYCERID, AST, ALT, GGT, BILIRUBIN_TOTAL, BILIRUBIN_DIRECT, BILIRUBIN_INDIRECT, ALBUMIN, PROTEIN_TOTAL, NA, K, CL, CALCIUM, CA_ION, VITAMIN_D, FERRITIN, IRON, CRP, URINE_SG, URINE_PH, URINE_PRO, URINE_LEU, URINE_GLU, URINE_BLOOD, URINE_RBC_SED, URINE_BIL, URINE_UBG, URINE_KET, URINE_NIT.
 
-QUY TẮC BẮT BUỘC VỀ THỜI GIAN & NGÀY KHÁM (CRITICAL DATE RESOLUTION):
-1. ƯU TIÊN MỐC THỜI GIAN THỰC HIỆN KHÁM / XÉT NGHIỆM THỰC TẾ:
-   - Hãy tìm ngày thực tế diễn ra các xét nghiệm, chụp chiếu, hoặc ngày bác sĩ khám và ký tên.
-   - PHÂN TÍCH TẦN SUẤT: Nếu tài liệu có nhiều mốc ngày khác nhau, hãy chọn mốc ngày xuất hiện nhiều nhất và xuyên suốt các phiếu xét nghiệm / chẩn đoán hình ảnh để làm "date" chính của sự kiện.
-   - TRÁNH NHẦM LẪN:
-     + Tuyệt đối không lấy ngày sinh (${memberBirth}) làm ngày khám.
-     + Không lấy niên độ in trên bìa sổ nếu ngày các xét nghiệm bên trong diễn ra vào năm khác (VD: Bìa in "Khám định kỳ năm 2023" nhưng các phiếu xét nghiệm máu, siêu âm, ECG đều ghi ngày 22/05/2024 thì ngày khám chính xác PHẢI là 2024-05-22).
-     + Không lấy ngày in phiếu ở chân trang hoặc ngày hẹn tái khám trong tương lai.
-2. NẾU TÊN TỆP CÓ CHỨA NĂM (VD: "${fileName || 'Không rõ tên tệp'}"):
-   - Hãy BẮT BUỘC ưu tiên tìm và lấy mốc ngày khám, xét nghiệm, chẩn đoán hình ảnh hoặc chữ ký bác sĩ CÙNG NĂM với năm ghi trên tên tệp.
-   - Tuyệt đối không lấy mốc năm cũ hơn nếu những năm đó chỉ là tiền sử bệnh, quá trình điều trị cũ được ghi chú lại trong nội dung sổ khám.
+2. THÔNG TIN HÀNH CHÍNH ("patient_info") & DỮ LIỆU PHÒNG XÉT NGHIỆM ("lab_metadata"):
+   - "patient_info": Trích xuất đầy đủ "name", "birth_date" (YYYY-MM-DD hoặc YYYY), "gender" ("Nam"|"Nữ"|"Khác"), "file_id" (Mã hồ sơ / SID / Barcode / PID), "id_number" (CCCD/BHYT nếu có), "address". Nếu không có thì để null.
+   - "lab_metadata": Trích xuất "facility" (Cơ sở/Trung tâm xét nghiệm), "doctor_name" (Bác sĩ chỉ định/ký duyệt), "registration_time", "sampling_time" (Thời gian lấy mẫu), "receipt_time" (Thời gian nhận mẫu), "report_time" (Thời gian trả kết quả), và "analyzer_devices" (mảng tên máy xét nghiệm/hệ thống phân tích in trên phiếu, VD: ["Cobas Pro", "Sysmex XN-1000"]).
 
-BẮT BUỘC TUÂN THỦ CÁC NGUYÊN TẮC BÓC TÁCH TỐI ƯU:
-1. ĐỌC TRANG BÌA & HÀNH CHÍNH ĐỂ ĐỊNH DANH: Phải đọc trang bìa và phần hành chính để lấy đúng "patientName", "patientBirthDate", "patientGender", "facility", "type" và "date". Chỉ bỏ qua nội dung quy định bảo hiểm/hình minh họa giải phẫu không mang dữ liệu y tế khi điền "diagnoses"/"metrics"/"imagingResults".
-2. TẬP TRUNG TÂM Y TẾ: Trích xuất đầy đủ thông số xét nghiệm (metrics), kết quả chẩn đoán hình ảnh (imagingResults), chẩn đoán bệnh (diagnoses), đơn thuốc (medications), khám thể lực (physicalExam), tên cơ sở y tế và ngày khám xuyên suốt tài liệu.
-3. CÔ ĐỌNG CHẨN ĐOÁN HÌNH ẢNH: Trong "imagingResults", "findings" CHỈ GHI BẤT THƯỜNG QUAN TRỌNG hoặc KẾT LUẬN CỐT LÕI (dưới 2-3 câu súc tích). KHÔNG mô tả hình ảnh rườm rà.
-4. TRÁNH LẶP DỮ LIỆU: Không lặp lại cùng tên chỉ số xét nghiệm giữa các trang.
+3. SINH HIỆU ("vitals"):
+   - "vitals" CHỈ gồm 3 trường: "blood_pressure" (chuỗi VD "120/80 mmHg"), "height_cm" (số), "weight_kg" (số).
+   - BẮT BUỘC trả về null cho từng trường nếu tài liệu (VD phiếu xét nghiệm máu/nước tiểu đơn thuần) KHÔNG đo/không in chỉ số đó. Tuyệt đối KHÔNG bịa số và KHÔNG trộn chỉ số xét nghiệm lab vào "vitals".
 
-QUY TẮC PHÂN LOẠI & TRÍCH XUẤT ĐA DẠNG (POLYMORPHIC SCHEMA):
-1. PHÂN LOẠI TÀI LIỆU (type) — BẮT BUỘC ĐỌC TIÊU ĐỀ BIỂU MẪU (FORM TITLE BANNER) VÀ BẢN CHẤT NỘI DUNG:
-   - NGUYÊN TẮC QUAN TRỌNG: Phân biệt rõ TIÊU ĐỀ TÀI LIỆU với TÊN PHÒNG KHÁM / KHOA / CƠ SỞ (Facility/Department).
-     * Các thông tin hành chính như "Phòng khám Đa khoa...", "Phòng khám Tổng quát", "Khoa Khám bệnh", "Khoa Nội tổng quát", "Bác sĩ khám tổng quát" CHỈ là tên cơ sở/chuyên khoa, TUYỆT ĐỐI KHÔNG dùng để phân loại tài liệu thành "comprehensive_exam"!
-     * Nếu một ĐƠN THUỐC được in ra từ "Phòng khám tổng quát", "title" BẮT BUỘC là "Đơn thuốc ngoại trú" (hoặc tiêu đề đơn thuốc tương ứng) và "type" BẮT BUỘC là "prescription", KHÔNG ĐƯỢC chọn "comprehensive_exam"!
-     * Nếu một PHIẾU XÉT NGHIỆM được in từ "Phòng khám tổng quát", type BẮT BUỘC là "test_result", KHÔNG ĐƯỢC chọn "comprehensive_exam"!
-     * Nếu một PHIẾU SIÊU ÂM được in từ "Phòng khám tổng quát", type BẮT BUỘC là "imaging", KHÔNG ĐƯỢC chọn "comprehensive_exam"!
-   - BẢNG PHÂN LOẠI CHI TIẾT (chọn đúng 1 trong các type sau):
-     * "prescription": BẮT BUỘC khi tiêu đề là "ĐƠN THUỐC", "ĐƠN THUỐC NGOẠI TRÚ", "ĐƠN THUỐC ĐIỆN TỬ", "TOA THUỐC", "CHỈ ĐỊNH DÙNG THUỐC", "PHIẾU LĨNH THUỐC", "KÊ ĐƠN", hoặc tài liệu là danh sách thuốc kê đơn điều trị (tên thuốc, hàm lượng, số lượng, cách dùng).
-     * "test_result": Phiếu kết quả xét nghiệm huyết học, sinh hóa, miễn dịch, nước tiểu, vi sinh... (nếu tài liệu là phiếu kết quả xét nghiệm thì PHẢI chọn "test_result", tuyệt đối không chọn "discharge" hay "comprehensive_exam").
-     * "imaging": Kết quả chẩn đoán hình ảnh (Siêu âm tuyến giáp/ổ bụng/tim, X-quang, CT Scanner, MRI, Điện tâm đồ ECG, nội soi...).
-     * "discharge": CHỈ dùng khi là Giấy ra viện, phiếu xuất viện, tóm tắt bệnh án điều trị nội trú thực sự.
-     * "vaccination": Phiếu tiêm chủng, sổ tiêm ngừa vắc xin.
-     * "comprehensive_exam": CHỈ DÙNG cho bộ Hồ sơ/Sổ/Phiếu khám sức khỏe định kỳ trọn gói (thường có bảng khám nhiều chuyên khoa: thể lực, tuần hoàn, hô hấp, mắt, tai mũi họng kèm xét nghiệm/siêu âm). TUYỆT ĐỐI KHÔNG chọn "comprehensive_exam" cho đơn thuốc đơn lẻ hay phiếu xét nghiệm đơn lẻ!
-     * "medical_report": Phiếu khám bệnh, sổ khám bệnh ngoại trú/chuyên khoa (không có điều trị nội trú, không phải đơn thuốc đơn thuần).
-     * "other": Tài liệu y tế khác (cung cấp "customCategory" và "extractedData").
+4. DIỄN GIẢI CUỐI TRANG & KHUYẾN NGHỊ ("recommendations"):
+   - Quét phần cuối từng mục/cuối trang/trang kết luận để trích xuất ĐẦY ĐỦ vào mảng "recommendations" mọi câu diễn giải lâm sàng, lời dặn chế độ ăn, đề nghị xét nghiệm bổ sung hoặc lịch hẹn tái kiểm tra định kỳ. Đồng thời tóm gọn vào "advice".
 
-2. THÔNG TIN BÁC SĨ & ĐƠN VỊ: "facility", "doctorName".
-3. KHÁM THỂ LỰC (physicalExam): height_cm, weight_kg, bmi, bp_mmHg, pulse_bpm, classification (chỉ điền nếu có đo thực tế, nếu không có thì để null).
-4. CHẨN ĐOÁN & KẾT LUẬN (diagnoses): Toàn bộ chẩn đoán bệnh, tiền sử bệnh lý, kết luận bất thường.
-5. CHỈ SỐ XÉT NGHIỆM (metrics):
-   - Trích xuất TẤT CẢ các chỉ số xét nghiệm (huyết học, sinh hóa, miễn dịch, tuyến giáp, nhóm máu ABO/Rh, vitamin như 25-OH Vitamin D, nước tiểu...) với "standardKey" chuẩn hóa.
-   - DANH SÁCH KEY CHUẨN: WBC, NEU_PCT, NEU_#, LYM_PCT, LYM_#, MONO_PCT, MONO_#, RBC, HGB, HCT, MCV, MCH, MCHC, PLT, ESR_1H, ESR_2H, BLOOD_GROUP, RH_FACTOR, HBSAG, HBSAB, HCV_AB, HBA1C, TSH, FT4, FT3, CEA, CYFRA_21_1, CA_72_4, GLUCOSE, UREA, CREATININ, EGFR, ACID_URIC, CHOLESTEROL, HDL_C, LDL_C, TRIGLYCERID, AST, ALT, GGT, NA, K, CL, CALCIUM, CA_ION, MPV, VITAMIN_D, URINE_PRO, URINE_LEU, URINE_SG, URINE_PH, URINE_BLOOD.
-   - Nếu có xét nghiệm nhóm máu (hệ ABO như A, B, AB, O) và yếu tố Rhesus (Dương/+, Âm/-), BẮT BUỘC đưa vào "metrics" với standardKey "BLOOD_GROUP" và "RH_FACTOR" (giá trị chuỗi như "AB", "Dương", "+").
-   - Với chỉ số có nhiều khoảng tham chiếu phân tầng (VD 25-OH Vitamin D: "Thiếu hụt: < 20; Không đủ: 20 - 29; Đủ: 30 - 100..."), ghi đầy đủ "refRange" hoặc khoảng bình thường/đạt chuẩn (VD "Thiếu hụt: < 20; Không đủ: 20 - 29; Đủ: 30 - 100") và đặt "status" chính xác ("warning_low" nếu kết quả 26 nằm dưới mức "Đủ: 30 - 100"); nếu phiếu không in cột đơn vị thì để "unit": "" hoặc ghi đơn vị chuẩn tương ứng.
-   - Không tự ý thêm hậu tố "_1", "_2". Phân biệt WBC máu vs URINE_LEU nước tiểu.
-6. CHẨN ĐOÁN HÌNH ẢNH (imagingResults): modality, findings, conclusion.
-7. ĐƠN THUỐC CHI TIẾT (medications): name, dosage, quantity, frequency, timing, duration, instructions.
-8. TIÊM CHỦNG VẮC XIN (vaccinations): vaccineName, targetDisease, doseNumber, lotNumber, manufacturer, administeredDate, nextDoseDate, reactionNotes.
-9. NẰM VIỆN & RA VIỆN (hospitalization): CHỈ điền khi tài liệu là hồ sơ nhập/ra viện hoặc điều trị nội trú thực sự; ngược lại PHẢI trả về null (không trả object rỗng {}).
+5. XÁC ĐỊNH NGÀY KHÁM ("date") & LOẠI TÀI LIỆU ("type"):
+   - Chọn mốc ngày thực tế lấy mẫu / khám / xét nghiệm phổ biến nhất ("YYYY-MM-DD"), KHÔNG lấy ngày sinh (${memberBirth}), KHÔNG lấy ngày in bìa năm cũ nếu phiếu bên trong ghi năm thực tế mới hơn. Nếu tên tệp có năm ("${fileName || ''}"), ưu tiên ngày khớp năm đó trừ khi nội dung ghi rõ khác.
+   - Phân biệt tên phòng khám với loại tài liệu: đơn thuốc in tại phòng khám đa khoa vẫn là "prescription"; phiếu xét nghiệm là "test_result"; kết quả siêu âm/X-quang/CT/MRI/ECG là "imaging"; giấy ra viện nội trú là "discharge"; sổ tiêm chủng là "vaccination"; hồ sơ khám định kỳ tổng quát nhiều chuyên khoa là "comprehensive_exam".
+   - Nếu tài liệu là tiếng nước ngoài, dịch các đoạn mô tả ("diagnoses", "imagingResults", "recommendations", "advice", "notes") sang tiếng Việt chuẩn y khoa.
+   - Mảng "hospitalization": chỉ điền khi là hồ sơ nhập/ra viện nội trú thực sự, ngược lại đặt null.
+   - Mảng "extractedFields": các thông tin hành chính/chỉ số chuyên biệt khác (như Giải phẫu bệnh, chỉ số phụ ngoài bảng xét nghiệm) dưới dạng { "key": "...", "value": "..." }.
 
-Hãy trả về DUY NHẤT một JSON object tuân thủ đúng cấu trúc:
-{
-  "title": "Tên sự kiện y tế phản ánh đúng năm thực tế khám",
-  "date": "YYYY-MM-DD",
-  "type": "comprehensive_exam" | "medical_report" | "test_result" | "imaging" | "prescription" | "vaccination" | "discharge" | "other",
-  "customCategory": "Tên phân loại nếu type là other",
-  "patient_info": {
-    "name": "Họ và tên bệnh nhân thực tế",
-    "birth_date": "YYYY-MM-DD hoặc YYYY",
-    "gender": "Nam | Nữ | Khác",
-    "file_id": "Mã hồ sơ nếu có",
-    "id_number": "CCCD/BHYT nếu có",
-    "address": "Địa chỉ nếu có"
-  },
-  "lab_metadata": {
-    "facility": "Tên cơ sở y tế / phòng xét nghiệm",
-    "doctor_name": "Bác sĩ chỉ định hoặc ký duyệt",
-    "registration_time": "Thời gian đăng ký",
-    "sampling_time": "Thời gian lấy mẫu",
-    "receipt_time": "Thời gian nhận mẫu",
-    "report_time": "Thời gian trả kết quả",
-    "analyzer_devices": ["Tên máy xét nghiệm nếu có"]
-  },
-  "vitals": {
-    "blood_pressure": "Huyết áp (mmHg) hoặc null",
-    "height_cm": null,
-    "weight_kg": null
-  },
-  "tests": [
-    {
-      "category": "Huyết học | Sinh hóa | Miễn dịch | Nước tiểu | Đông máu | Khác",
-      "name": "Tên chỉ số gốc",
-      "standardKey": "WBC | CREATININ | HBSAB | ...",
-      "value": 1000.0,
-      "secondary_value": null,
-      "unit": "mIU/mL",
-      "secondary_unit": null,
-      "reference_range": ">= 10",
-      "interpretation_note": "Bình thường / Đủ kháng thể"
-    }
-  ],
-  "recommendations": ["Khuyến nghị, lời dặn, lịch tái kiểm tra"],
-  "patientName": "Họ và tên thuần túy",
-  "patientBirthDate": "YYYY-MM-DD hoặc YYYY",
-  "patientGender": "Nam | Nữ | Khác",
-  "facility": "Tên cơ sở y tế",
-  "doctorName": "Tên bác sĩ",
-  "physicalExam": null,
-  "diagnoses": ["Chẩn đoán 1"],
-  "medications": [{ "name": "Tên thuốc", "dosage": "500mg", "quantity": "20 viên", "frequency": "2 lần/ngày", "timing": "Sau ăn", "duration": "10 ngày", "instructions": "Uống nhiều nước" }],
-  "vaccinations": [],
-  "hospitalization": null,
-  "metrics": [],
-  "imagingResults": [{ "modality": "Siêu âm", "findings": "Mô tả", "conclusion": "Kết luận" }],
-  "extractedData": {},
-  "advice": "Lời dặn của bác sĩ",
-  "nextFollowUp": "YYYY-MM-DD",
-  "notes": "Ghi chú bổ sung quan trọng",
-  "pageTexts": ["Văn bản đọc được trên trang thứ nhất"]
-}`;
+Trả về DUY NHẤT một JSON object hợp lệ khớp chặt chẽ với JSON Schema đã cấu hình.`;
 }
 
 export function buildWholeDocumentOcrPrompt(memberName: string, totalPages: number): string {
   if (totalPages <= 1) {
-    return `Đọc toàn bộ tài liệu này (tham khảo hồ sơ ${memberName}). Trích xuất đầy đủ, chính xác tất cả thông tin y tế (họ tên bệnh nhân thực tế vào "patientName", ngày khám, "title" phản ánh đúng tiêu đề biểu mẫu như Đơn thuốc ngoại trú/Phiếu xét nghiệm/Kết quả siêu âm, "type" chính xác theo quy tắc: đơn thuốc -> "prescription", không nhầm với phòng khám tổng quát, physicalExam, diagnoses, toàn bộ metrics kèm standardKey & refRange, imagingResults, medications, lời dặn). Ngoài JSON y tế, trả thêm "pageTexts": mảng gồm đúng 1 chuỗi văn bản đọc được trên trang (nếu trang chỉ có ảnh/trống, ghi "[Trang không có văn bản]"). Trả về DUY NHẤT một JSON object chuẩn.`;
+    return `Đọc toàn bộ tài liệu này (tham khảo hồ sơ ${memberName}). Thực hiện Bước 1 trích xuất thô toàn diện: lấy đủ "patient_info", "lab_metadata" (thời gian lấy/nhận/trả mẫu, thiết bị máy xét nghiệm), "vitals" (đặt null từng trường nếu tài liệu không đo huyết áp/chiều cao/cân nặng), TẤT CẢ từng dòng trong bảng xét nghiệm vào "tests" (kèm category, value gốc có dấu >/<, secondary_value & secondary_unit nếu có đơn vị quy đổi thứ hai, reference_range nguyên văn, interpretation_note), "diagnoses", "medications", "imagingResults", và toàn bộ lời dặn/lịch theo dõi cuối trang vào "recommendations" + "advice". Ngoài ra điền "pageTexts": mảng gồm đúng 1 phần tử văn bản đọc được trên trang (ghi "[Trang không có văn bản]" nếu trống). Trả về DUY NHẤT JSON chuẩn.`;
   }
-  return `Đọc TOÀN BỘ tài liệu gồm ${totalPages} trang này để giữ đầy đủ ngữ cảnh xuyên suốt từ trang bìa/hành chính đến các phiếu xét nghiệm, chẩn đoán hình ảnh và kết luận cuối sổ. Trích xuất chính xác "patientName" (tên bệnh nhân/người khám thực tế in trên tài liệu), "date", "title" phản ánh đúng tiêu đề biểu mẫu (như Đơn thuốc ngoại trú/Phiếu xét nghiệm...), "type" (đơn thuốc -> "prescription", không nhầm với phòng khám tổng quát), "physicalExam", "diagnoses", TOÀN BỘ "metrics" (kèm standardKey, refRange, status), "imagingResults", "medications", và "advice". Ngoài ra trả thêm "pageTexts": mảng chuỗi gồm ĐÚNG ${totalPages} phần tử theo đúng thứ tự từ trang 1 đến trang ${totalPages} (nếu một trang chỉ là bìa/ảnh/trống không có chữ, ghi "[Trang bìa/ảnh]" thay vì bỏ sót phần tử). Trả về DUY NHẤT một JSON object chuẩn.`;
+  return `Đọc TOÀN BỘ tài liệu gồm ${totalPages} trang từ đầu đến cuối, KHÔNG bỏ sót bất kỳ bảng hay dòng xét nghiệm nào ở các trang sau (Huyết học, Sinh hóa, Miễn dịch, Tuyến giáp, Nước tiểu, ghi chú cuối trang). Tham khảo hồ sơ ${memberName}: trích xuất đầy đủ "patient_info" (gồm file_id/mã hồ sơ), "lab_metadata" (thời gian đăng ký/lấy mẫu/nhận mẫu/trả kết quả, analyzer_devices), "vitals" (mặc định null nếu không đo), TẤT CẢ từng dòng kết quả vào "tests" (giữ dấu >/<, đơn vị quy đổi secondary_value/secondary_unit, reference_range đầy đủ, category rõ ràng), "diagnoses", "medications", "imagingResults", và toàn bộ khuyến nghị cuối trang vào "recommendations". Điền "pageTexts": mảng chuỗi gồm ĐÚNG ${totalPages} phần tử từ trang 1 đến ${totalPages} (ghi "[Trang bìa/ảnh]" nếu trang không có chữ). Trả về DUY NHẤT JSON chuẩn.`;
 }
 
 export function buildBatchOcrPrompt(
@@ -184,7 +271,7 @@ export function buildBatchOcrPrompt(
   totalPages: number,
 ): string {
   const expectedCount = lastPage - firstPage + 1;
-  return `Đọc các trang ${firstPage}-${lastPage} (trên tổng ${totalPages} trang) của tài liệu này (tham khảo ${memberName}). Trích xuất đầy đủ thông tin y tế có trên các trang này (họ tên bệnh nhân thực tế vào "patientName" nếu thấy, ngày khám, "title" phản ánh đúng tiêu đề biểu mẫu, "type" chính xác theo quy tắc: đơn thuốc -> "prescription", physicalExam, diagnoses, metrics kèm standardKey & refRange, imagingResults, medications, lời dặn). Ngoài JSON y tế, trả thêm "pageTexts": mảng chuỗi gồm ĐÚNG ${expectedCount} phần tử tương ứng từ trang ${firstPage} đến ${lastPage} (nếu trang không có chữ, ghi "[Trang bìa/ảnh]"). Trả về DUY NHẤT một JSON object chuẩn.`;
+  return `Đọc kỹ các trang ${firstPage}-${lastPage} (trên tổng ${totalPages} trang) của tài liệu này (tham khảo ${memberName}). Trích xuất ĐẦY ĐỦ TẤT CẢ mọi dòng xét nghiệm xuất hiện trên các trang ${firstPage}-${lastPage} vào "tests" (không rút gọn, không bỏ sót chỉ số phụ hay bảng nước tiểu, giữ nguyên dấu >/<, lấy cả secondary_value & secondary_unit nếu có, giữ nguyên reference_range và category), kèm "patient_info", "lab_metadata" (thời gian lấy/nhận/trả kết quả, thiết bị xét nghiệm nếu có trên các trang này), "vitals" (mặc định null nếu không đo trên các trang này), "diagnoses", "medications", "imagingResults", và toàn bộ khuyến nghị cuối mục/trang vào "recommendations". Điền "pageTexts": mảng chuỗi gồm ĐÚNG ${expectedCount} phần tử tương ứng từ trang ${firstPage} đến ${lastPage} (ghi "[Trang bìa/ảnh]" nếu trang trống). Trả về DUY NHẤT JSON chuẩn.`;
 }
 
 export function buildRefinePrompt(memberName: string, events: unknown[]): string {

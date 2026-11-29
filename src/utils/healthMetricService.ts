@@ -53,25 +53,67 @@ const METRIC_DISPLAY_NAMES: Record<string, string> = {
   NEU_PCT: 'NEU%',
   LYM_PCT: 'LYM%',
   MONO_PCT: 'MONO%',
+  EOS_PCT: 'EOS%',
+  BASO_PCT: 'BASO%',
+  RDW_CV: 'RDW-CV',
+  PDW: 'PDW',
   ESR_1H: 'Máu lắng 1h',
   NA: 'Natri (Na⁺)',
   K: 'Kali (K⁺)',
   CL: 'Clo (Cl⁻)',
   BLOOD_GROUP: 'Nhóm máu',
   RH_FACTOR: 'Yếu tố Rh',
+  HBSAB: 'HBsAb',
+  HBSAG: 'HBsAg',
+  HCV_AB: 'Anti-HCV',
+  PCT: 'PCT',
+  BILIRUBIN_TOTAL: 'Bilirubin Toàn Phần',
+  BILIRUBIN_DIRECT: 'Bilirubin Trực Tiếp',
+  BILIRUBIN_INDIRECT: 'Bilirubin Gián Tiếp',
+  ALBUMIN: 'Albumin',
+  GLOBULIN: 'Globulin',
+  A_G_RATIO: 'Tỷ lệ A/G',
+  PROTEIN_TOTAL: 'Protein Toàn Phần',
+  CRP: 'CRP',
+  FERRITIN: 'Ferritin',
+  IRON: 'Sắt huyết thanh',
+  NON_HDL_C: 'Non-HDL-C',
+  URINE_SG: 'Tỉ Trọng (SG)',
+  URINE_PH: 'pH nước tiểu',
+  URINE_PRO: 'Đạm nước tiểu',
+  URINE_LEU: 'Bạch cầu niệu',
+  URINE_GLU: 'Đường niệu',
+  URINE_BLOOD: 'Hồng cầu niệu',
+  URINE_RBC_SED: 'Hồng cầu lắng cặn',
+  URINE_BIL: 'Bilirubin niệu',
+  URINE_UBG: 'Urobilinogen niệu',
+  URINE_KET: 'Ketone niệu',
+  URINE_NIT: 'Nitrit niệu',
+  URINE_ASC: 'Ascorbic Acid niệu',
+  AFP: 'AFP',
+  CEA: 'CEA',
+  CA_72_4: 'CA 72-4',
+  CA_125: 'CA 125',
+  CA_19_9: 'CA 19-9',
+  CYFRA_21_1: 'CYFRA 21-1',
   [VITAL_HEIGHT_KEY]: 'Chiều cao',
   [VITAL_WEIGHT_KEY]: 'Cân nặng',
   [VITAL_BP_KEY]: 'Huyết áp',
 };
 
 export function getHealthMetricStandardKey(metric: HealthMetric): string {
-  return standardizeMetricKey(metric.standardKey || metric.name, metric.unit, metric.name);
+  return standardizeMetricKey(
+    metric.standardKey || metric.name,
+    metric.unit,
+    metric.name,
+    metric.category || '',
+  );
 }
 
 export function formatFallbackMetricDisplayName(rawName: string): string {
   const cleaned = rawName
     .replace(/[*#]/g, '')
-    .replace(/^(?:định\s+lượng|xét\s+nghiệm|chỉ\s+số)\s+/i, '')
+    .replace(/^(?:(?:định\s+lượng|xét\s+nghiệm|chỉ\s+số)\s+)+/i, '')
     .replace(/\s*\[[^\]]+\]\s*/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -129,7 +171,12 @@ function normalizeMetricForChart(
     if (normalized === 'mg/dl') return { value, unit: 'mg/dL' };
   }
 
-  if (standardKey === 'CHOLESTEROL' || standardKey === 'HDL_C' || standardKey === 'LDL_C') {
+  if (
+    standardKey === 'CHOLESTEROL' ||
+    standardKey === 'HDL_C' ||
+    standardKey === 'LDL_C' ||
+    standardKey === 'NON_HDL_C'
+  ) {
     if (normalized === 'mg/dl') return { value: value * 0.02586, unit: 'mmol/L' };
     if (normalized === 'mmol/l') return { value, unit: 'mmol/L' };
   }
@@ -139,12 +186,38 @@ function normalizeMetricForChart(
     if (normalized === 'mmol/l') return { value, unit: 'mmol/L' };
   }
 
+  if (standardKey === 'UREA') {
+    if (normalized === 'mg/dl') return { value: Number((value * 0.1665).toFixed(2)), unit: 'mmol/L' };
+    if (normalized === 'mmol/l') return { value, unit: 'mmol/L' };
+  }
+
   if (standardKey === 'TSH' && (normalized === 'uiu/ml' || normalized === 'miu/l')) {
     return { value, unit: 'mIU/L' };
   }
 
+  if (standardKey === 'FT4') {
+    if (normalized === 'ng/dl') return { value: Number((value * 12.87).toFixed(2)), unit: 'pmol/L' };
+    if (normalized === 'ng/l' || normalized === 'pg/ml') return { value: Number((value * 1.287).toFixed(2)), unit: 'pmol/L' };
+    if (normalized === 'pmol/l') return { value, unit: 'pmol/L' };
+  }
+
+  if (standardKey === 'FT3') {
+    if (normalized === 'pg/ml' || normalized === 'ng/l') return { value: Number((value * 1.536).toFixed(2)), unit: 'pmol/L' };
+    if (normalized === 'pmol/l') return { value, unit: 'pmol/L' };
+  }
+
   if (standardKey === 'WBC' && (normalized === '10^9/l' || normalized === 'g/l')) {
     return { value, unit: '10⁹/L' };
+  }
+
+  if (standardKey === 'HGB') {
+    if (normalized === 'g/dl') return { value: Number((value * 10).toFixed(1)), unit: 'g/L' };
+    if (normalized === 'g/l') return { value, unit: 'g/L' };
+  }
+
+  if (standardKey === 'ALBUMIN') {
+    if (normalized === 'g/dl') return { value: Number((value * 10).toFixed(1)), unit: 'g/L' };
+    if (normalized === 'g/l') return { value, unit: 'g/L' };
   }
 
   if (standardKey === 'CALCIUM') {
@@ -155,6 +228,15 @@ function normalizeMetricForChart(
   if (standardKey === 'VITAMIN_D') {
     if (normalized === 'nmol/l') return { value: Number((value * 0.4006).toFixed(1)), unit: 'ng/mL' };
     if (normalized === 'ng/ml' || !normalized) return { value, unit: 'ng/mL' };
+  }
+
+  if (
+    standardKey === 'BILIRUBIN_TOTAL' ||
+    standardKey === 'BILIRUBIN_DIRECT' ||
+    standardKey === 'BILIRUBIN_INDIRECT'
+  ) {
+    if (normalized === 'mg/dl') return { value: Number((value * 17.104).toFixed(2)), unit: 'µmol/L' };
+    if (normalized === 'umol/l') return { value, unit: 'µmol/L' };
   }
 
   return { value, unit };
@@ -262,34 +344,122 @@ function extractVitalPointFromEvent(
   return undefined;
 }
 
+function normalizeMetricLabelForOptionKey(label: string): string {
+  return label
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[đĐ]/g, 'd')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function parseHealthEventChartDate(
+  rawDate?: string,
+  recordedAt?: string,
+): { date: string; timestampMs: number } | null {
+  const parseStringDate = (value?: string): { date: string; timestampMs: number } | null => {
+    if (typeof value !== 'string') return null;
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+
+    const isoMatch = /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:$|T|\s)/.exec(trimmed);
+    if (isoMatch) {
+      const year = Number(isoMatch[1]);
+      const month = Number(isoMatch[2]);
+      const day = Number(isoMatch[3]);
+      if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+        const isoDate = `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+        const ms = Date.parse(`${isoDate}T00:00:00.000Z`);
+        if (Number.isFinite(ms)) return { date: isoDate, timestampMs: ms };
+      }
+    }
+
+    const vnMatch = /^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$/.exec(trimmed);
+    if (vnMatch) {
+      const day = Number(vnMatch[1]);
+      const month = Number(vnMatch[2]);
+      const year = Number(vnMatch[3]);
+      if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+        const isoDate = `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+        const ms = Date.parse(`${isoDate}T00:00:00.000Z`);
+        if (Number.isFinite(ms)) return { date: isoDate, timestampMs: ms };
+      }
+    }
+
+    const parsed = new Date(trimmed);
+    if (Number.isFinite(parsed.getTime())) {
+      return {
+        date: parsed.toISOString().slice(0, 10),
+        timestampMs: parsed.getTime(),
+      };
+    }
+    return null;
+  };
+
+  return parseStringDate(rawDate) || parseStringDate(recordedAt);
+}
+
+function resolveTargetMetricNormalizedLabel(
+  standardKey: string,
+  timeline: HealthEvent[],
+): string {
+  if (METRIC_DISPLAY_NAMES[standardKey]) {
+    return normalizeMetricLabelForOptionKey(METRIC_DISPLAY_NAMES[standardKey]);
+  }
+  for (const event of timeline) {
+    for (const metric of event.metrics || []) {
+      if (getHealthMetricStandardKey(metric) === standardKey) {
+        return normalizeMetricLabelForOptionKey(getHealthMetricDisplayName(standardKey, metric.name));
+      }
+    }
+  }
+  return normalizeMetricLabelForOptionKey(getHealthMetricDisplayName(standardKey));
+}
+
+function doesMetricMatchTargetSeries(
+  metric: HealthMetric,
+  targetStandardKey: string,
+  targetNormalizedLabel: string,
+): boolean {
+  const itemKey = getHealthMetricStandardKey(metric);
+  if (itemKey === targetStandardKey) return true;
+  if (!targetNormalizedLabel) return false;
+  if (METRIC_DISPLAY_NAMES[itemKey] && METRIC_DISPLAY_NAMES[targetStandardKey]) {
+    return false;
+  }
+  const itemLabelNorm = normalizeMetricLabelForOptionKey(
+    getHealthMetricDisplayName(itemKey, metric.name),
+  );
+  return Boolean(itemLabelNorm && itemLabelNorm === targetNormalizedLabel);
+}
+
 export function buildHealthMetricChartData(
   timeline: HealthEvent[],
   standardKey: string,
 ): HealthMetricChartPoint[] {
   const pointsByDate = new Map<string, HealthMetricChartPoint>();
   const orderedEvents = [...timeline].sort((a, b) => {
-    const dateA = new Date(a.date).getTime();
-    const dateB = new Date(b.date).getTime();
-    const validDateA = Number.isFinite(dateA);
-    const validDateB = Number.isFinite(dateB);
-    if (validDateA && validDateB && dateA !== dateB) return dateA - dateB;
-    return new Date(a.recordedAt).getTime() - new Date(b.recordedAt).getTime();
+    const parsedA = parseHealthEventChartDate(a.date, a.recordedAt);
+    const parsedB = parseHealthEventChartDate(b.date, b.recordedAt);
+    const dateA = parsedA?.timestampMs ?? 0;
+    const dateB = parsedB?.timestampMs ?? 0;
+    if (dateA !== dateB) return dateA - dateB;
+    return new Date(a.recordedAt || 0).getTime() - new Date(b.recordedAt || 0).getTime();
   });
 
   const isVitalSeries =
     standardKey === VITAL_HEIGHT_KEY ||
     standardKey === VITAL_WEIGHT_KEY ||
     standardKey === VITAL_BP_KEY;
+  const targetNormalizedLabel = isVitalSeries
+    ? ''
+    : resolveTargetMetricNormalizedLabel(standardKey, orderedEvents);
 
   for (const event of orderedEvents) {
-    const eventDate = new Date(event.date);
-    const timestamp = Number.isFinite(eventDate.getTime())
-      ? eventDate
-      : new Date(event.recordedAt);
-    if (!Number.isFinite(timestamp.getTime())) continue;
-    const date = Number.isFinite(eventDate.getTime())
-      ? event.date.slice(0, 10)
-      : timestamp.toISOString().slice(0, 10);
+    const parsedDate = parseHealthEventChartDate(event.date, event.recordedAt);
+    if (!parsedDate) continue;
+    const date = parsedDate.date;
 
     if (isVitalSeries) {
       const vitalPoint = extractVitalPointFromEvent(event, standardKey);
@@ -304,15 +474,30 @@ export function buildHealthMetricChartData(
       continue;
     }
 
-    const metric = event.metrics.find(
-      (item) => getHealthMetricStandardKey(item) === standardKey,
+    const matchingMetrics = (event.metrics || []).filter((item) =>
+      doesMetricMatchTargetSeries(item, standardKey, targetNormalizedLabel),
     );
-    if (!metric) continue;
+    const numericCandidates = matchingMetrics
+      .map((item) => ({ item, rawValue: parseMetricValue(item.value) }))
+      .filter(
+        (entry): entry is { item: HealthMetric; rawValue: number } => entry.rawValue !== undefined,
+      );
+    if (numericCandidates.length === 0) continue;
 
-    const rawValue = parseMetricValue(metric.value);
-    if (rawValue === undefined) continue;
+    numericCandidates.sort((a, b) => {
+      const aExact = getHealthMetricStandardKey(a.item) === standardKey ? 1 : 0;
+      const bExact = getHealthMetricStandardKey(b.item) === standardKey ? 1 : 0;
+      if (aExact !== bExact) return bExact - aExact;
+      const aMeta = (a.item.unit ? 1 : 0) + (a.item.refRange ? 1 : 0);
+      const bMeta = (b.item.unit ? 1 : 0) + (b.item.refRange ? 1 : 0);
+      return bMeta - aMeta;
+    });
 
-    const normalized = normalizeMetricForChart(standardKey, rawValue, metric.unit);
+    const { item: metric, rawValue } = numericCandidates[0];
+    const effectiveKey = METRIC_DISPLAY_NAMES[standardKey]
+      ? standardKey
+      : getHealthMetricStandardKey(metric);
+    const normalized = normalizeMetricForChart(effectiveKey, rawValue, metric.unit || '');
     pointsByDate.set(date, {
       date,
       value: normalized.value,
@@ -350,47 +535,90 @@ function normalizeClinicalMetricValue(
   const source = normalizedUnit(unit);
   const target = normalizedUnit(targetUnit);
 
-  if (source === target) return value;
+  if (!target || source === target) return value;
   if (standardKey === 'ACID_URIC') {
     if (source === 'mmol/l' && target === 'umol/l') return value * 1000;
     if (source === 'mg/dl' && target === 'umol/l') return value * 59.48;
+    if (source === 'umol/l' && target === 'mg/dl') return value / 59.48;
+    if (source === 'umol/l' && target === 'mmol/l') return value / 1000;
   }
-  if (standardKey === 'CREATININ' && source === 'mg/dl' && target === 'umol/l') {
-    return value * 88.4;
+  if (standardKey === 'CREATININ') {
+    if (source === 'mg/dl' && target === 'umol/l') return value * 88.4;
+    if (source === 'umol/l' && target === 'mg/dl') return value / 88.4;
   }
-  if (standardKey === 'GLUCOSE' && source === 'mg/dl' && target === 'mmol/l') {
-    return value / 18.0182;
+  if (standardKey === 'GLUCOSE') {
+    if (source === 'mg/dl' && target === 'mmol/l') return value / 18.0182;
+    if (source === 'mmol/l' && target === 'mg/dl') return value * 18.0182;
+  }
+  if (standardKey === 'UREA') {
+    if (source === 'mg/dl' && target === 'mmol/l') return value * 0.1665;
+    if (source === 'mmol/l' && target === 'mg/dl') return value / 0.1665;
   }
   if (
-    (standardKey === 'CHOLESTEROL' || standardKey === 'HDL_C' || standardKey === 'LDL_C') &&
-    source === 'mg/dl' &&
-    target === 'mmol/l'
+    standardKey === 'CHOLESTEROL' ||
+    standardKey === 'HDL_C' ||
+    standardKey === 'LDL_C' ||
+    standardKey === 'NON_HDL_C'
   ) {
-    return value * 0.02586;
+    if (source === 'mg/dl' && target === 'mmol/l') return value * 0.02586;
+    if (source === 'mmol/l' && target === 'mg/dl') return value / 0.02586;
   }
-  if (standardKey === 'TRIGLYCERID' && source === 'mg/dl' && target === 'mmol/l') {
-    return value * 0.01129;
+  if (standardKey === 'TRIGLYCERID') {
+    if (source === 'mg/dl' && target === 'mmol/l') return value * 0.01129;
+    if (source === 'mmol/l' && target === 'mg/dl') return value / 0.01129;
   }
   if (
     standardKey === 'TSH' &&
     (source === 'uiu/ml' || source === 'miu/l') &&
-    target === 'miu/l'
+    (target === 'miu/l' || target === 'uiu/ml')
   ) {
     return value;
+  }
+  if (standardKey === 'FT4') {
+    if (source === 'ng/dl' && target === 'pmol/l') return value * 12.87;
+    if (source === 'pmol/l' && target === 'ng/dl') return value / 12.87;
+    if ((source === 'ng/l' || source === 'pg/ml') && target === 'pmol/l') return value * 1.287;
+    if (source === 'pmol/l' && (target === 'ng/l' || target === 'pg/ml')) return value / 1.287;
+  }
+  if (standardKey === 'FT3') {
+    if ((source === 'pg/ml' || source === 'ng/l') && target === 'pmol/l') return value * 1.536;
+    if (source === 'pmol/l' && (target === 'pg/ml' || target === 'ng/l')) return value / 1.536;
   }
   if (
     standardKey === 'WBC' &&
-    (source === '10^9/l' || source === 'g/l') &&
-    target === '10⁹/l'
+    (source === '10^9/l' || source === '10^3/ul' || source === 'g/l') &&
+    (target === '10⁹/l' || target === '10^9/l' || target === '10^3/ul' || target === 'g/l')
   ) {
     return value;
   }
-  if (standardKey === 'CALCIUM' && source === 'mg/dl' && target === 'mmol/l') {
-    return value * 0.2495;
+  if (standardKey === 'HGB' || standardKey === 'ALBUMIN' || standardKey === 'PROTEIN_TOTAL') {
+    if (source === 'g/dl' && target === 'g/l') return value * 10;
+    if (source === 'g/l' && target === 'g/dl') return value / 10;
   }
-  if (standardKey === 'VITAMIN_D' && target === 'ng/ml') {
-    if (source === 'nmol/l') return value * 0.4006;
-    if (!source) return value;
+  if (
+    standardKey === 'BILIRUBIN_TOTAL' ||
+    standardKey === 'BILIRUBIN_DIRECT' ||
+    standardKey === 'BILIRUBIN_INDIRECT'
+  ) {
+    if (source === 'mg/dl' && target === 'umol/l') return value * 17.104;
+    if (source === 'umol/l' && target === 'mg/dl') return value / 17.104;
+  }
+  if (standardKey === 'CALCIUM') {
+    if (source === 'mg/dl' && target === 'mmol/l') return value * 0.2495;
+    if (source === 'mmol/l' && target === 'mg/dl') return value / 0.2495;
+  }
+  if (standardKey === 'VITAMIN_D') {
+    if (source === 'nmol/l' && target === 'ng/ml') return value * 0.4006;
+    if (source === 'ng/ml' && target === 'nmol/l') return value / 0.4006;
+    if (!source && target === 'ng/ml') return value;
+  }
+  if (
+    (source === 'u/l' && target === 'iu/l') ||
+    (source === 'iu/l' && target === 'u/l') ||
+    (source === 'miu/ml' && target === 'iu/l') ||
+    (source === 'iu/l' && target === 'miu/ml')
+  ) {
+    return value;
   }
   return undefined;
 }
@@ -729,6 +957,8 @@ interface ParsedRefRange {
   unit: string;
 }
 
+const PROTECTIVE_RANGE_LABEL_RE =
+  /^(?:dat(?:\s+nguong)?\s+bao\s+ve|du\s+khang\s+the|co\s+mien\s+dich|mien\s+dich|protective|immune|protected|co\s+bao\s+ve)\s*[:\-]?\s*(.+)$/i;
 const NORMAL_RANGE_LABEL_RE =
   /^(?:du|dat|binh thuong|toi uu|ly tuong|mong muon|am tinh|khong phan ung|normal|optimal|sufficient|desirable|negative|non[- ]?reactive)\s*[:\-]?\s*(.+)$/i;
 const ABNORMAL_RANGE_LABEL_RE =
@@ -743,23 +973,47 @@ function normalizeRangeTextForLabelMatch(text: string): string {
     .trim();
 }
 
-function extractPrimaryReferenceClause(refRange: string): string | undefined {
+function extractPrimaryReferenceClause(
+  refRange: string,
+  gender?: 'male' | 'female' | 'other',
+): string | undefined {
   const trimmed = refRange.trim();
   if (!trimmed) return undefined;
 
-  // Split multi-band reference strings across newlines, semicolons, pipes, or after a numeric/closing-bracket token before a new "Label:"
+  // Split multi-band reference strings across newlines, semicolons, pipes, bullet/middots, or inline "Label:"
   const segments = trimmed
-    .split(/[\r\n;|]+/)
-    .flatMap((line) => line.split(/(?<=[\d\]\)])\s+(?=[A-Za-zÀ-ỹĐđ][^:\n]{0,24}:)/))
+    .split(/[\r\n;|·]+/)
+    .flatMap((line) => line.split(/(?<=[\d\]\)])\s+(?=[A-Za-zÀ-ỹĐđ][^:\n]{0,28}:)/))
     .map((segment) => segment.trim())
     .filter(Boolean);
 
   if (segments.length <= 1) {
     const singleNorm = normalizeRangeTextForLabelMatch(trimmed);
+    const protectiveMatch = singleNorm.match(PROTECTIVE_RANGE_LABEL_RE);
+    if (protectiveMatch) return protectiveMatch[1].trim();
     const normalMatch = singleNorm.match(NORMAL_RANGE_LABEL_RE);
     if (normalMatch) return normalMatch[1].trim();
     if (ABNORMAL_RANGE_LABEL_RE.test(singleNorm)) return undefined;
     return trimmed;
+  }
+
+  // Prefer gender-specific clause when gender is known (e.g., "Nam: 53 - 106", "Nữ: 44 - 97")
+  if (gender === 'male' || gender === 'female') {
+    const genderRe = gender === 'male' ? /^(?:nam|male|m)\s*[:\-]\s*(.+)$/i : /^(?:nu|female|f)\s*[:\-]\s*(.+)$/i;
+    for (const segment of segments) {
+      const norm = normalizeRangeTextForLabelMatch(segment);
+      const genderMatch = norm.match(genderRe);
+      if (genderMatch) return genderMatch[1].trim();
+    }
+  }
+
+  // Prefer protective immunity thresholds before general negative/normal lines (crucial for HBsAb >= 10)
+  for (const segment of segments) {
+    const norm = normalizeRangeTextForLabelMatch(segment);
+    const protectiveMatch = norm.match(PROTECTIVE_RANGE_LABEL_RE);
+    if (protectiveMatch) {
+      return protectiveMatch[1].trim();
+    }
   }
 
   for (const segment of segments) {
@@ -883,15 +1137,16 @@ export function resolveHealthMetricDisplayInfo(
   }
 
   const orderedEvents = [...timeline].sort((a, b) => {
-    const dateA = new Date(a.date || a.recordedAt).getTime();
-    const dateB = new Date(b.date || b.recordedAt).getTime();
-    return (Number.isFinite(dateA) ? dateA : 0) - (Number.isFinite(dateB) ? dateB : 0);
+    const dateA = parseHealthEventChartDate(a.date, a.recordedAt)?.timestampMs ?? 0;
+    const dateB = parseHealthEventChartDate(b.date, b.recordedAt)?.timestampMs ?? 0;
+    return dateA - dateB;
   });
 
+  const targetNormalizedLabel = resolveTargetMetricNormalizedLabel(standardKey, orderedEvents);
   const matchingMetrics: HealthMetric[] = [];
   for (const evt of orderedEvents) {
     for (const metric of evt.metrics || []) {
-      if (getHealthMetricStandardKey(metric) === standardKey) {
+      if (doesMetricMatchTargetSeries(metric, standardKey, targetNormalizedLabel)) {
         matchingMetrics.push(metric);
       }
     }
@@ -964,34 +1219,38 @@ export function extractAbnormalHealthMetricOptions(
   timeline: HealthEvent[],
   gender?: 'male' | 'female' | 'other',
 ): HealthMetricOption[] {
-  const labelByNormalized = new Map<string, HealthMetricOption>();
+  const optionByGroupKey = new Map<string, HealthMetricOption>();
   for (const event of timeline) {
     for (const metric of event.metrics || []) {
       const key = getHealthMetricStandardKey(metric);
       if (!key) continue;
       const { isAbnormal } = classifyHealthMetricForDisplay(metric, gender);
       if (isAbnormal) {
-        const label = getHealthMetricDisplayName(key, metric.name);
-        const normLabel = label.trim().toLowerCase();
-        if (!labelByNormalized.has(normLabel)) {
-          labelByNormalized.set(normLabel, { key, label });
+        const label = getHealthMetricDisplayName(key, metric.name).normalize('NFC');
+        const groupKey = normalizeMetricLabelForOptionKey(label) || key;
+        const existing = optionByGroupKey.get(groupKey);
+        if (!existing) {
+          optionByGroupKey.set(groupKey, { key, label });
+        } else if (!METRIC_DISPLAY_NAMES[existing.key] && METRIC_DISPLAY_NAMES[key]) {
+          optionByGroupKey.set(groupKey, { key, label });
         }
       }
     }
   }
-  return Array.from(labelByNormalized.values());
+  return Array.from(optionByGroupKey.values());
 }
 
 export function extractOverviewHealthMetricOptions(
   timeline: HealthEvent[],
   gender?: 'male' | 'female' | 'other',
 ): HealthMetricOption[] {
-  const optionsByLabel = new Map<string, HealthMetricOption>();
+  const optionsByGroupKey = new Map<string, HealthMetricOption>();
 
   const addOption = (opt: HealthMetricOption) => {
-    const normLabel = opt.label.trim().toLowerCase();
-    if (!optionsByLabel.has(normLabel)) {
-      optionsByLabel.set(normLabel, opt);
+    const label = opt.label.normalize('NFC');
+    const groupKey = normalizeMetricLabelForOptionKey(label) || opt.key;
+    if (!optionsByGroupKey.has(groupKey)) {
+      optionsByGroupKey.set(groupKey, { key: opt.key, label });
     }
   };
 
@@ -1014,7 +1273,7 @@ export function extractOverviewHealthMetricOptions(
     }
   }
 
-  return Array.from(optionsByLabel.values());
+  return Array.from(optionsByGroupKey.values());
 }
 
 export interface CategorizedHealthMetric {
@@ -1025,42 +1284,144 @@ export interface CategorizedHealthMetric {
 }
 
 const EXPLICIT_ABNORMAL_STATUS_RE = /^(?:critical(?:_high|_low)?|warning(?:_high|_low)?|high|low|abnormal|elevated|borderline|out_of_range|positive|cao|thấp|thap|bất\s*thường|bat\s*thuong|vượt\s*ngưỡng|vuot\s*nguong|dương\s*tính|duong\s*tinh|h|l|\+)$/i;
-const EXPLICIT_NORMAL_STATUS_RE = /^(?:normal|ok|within_range|negative|neg|bình\s*thường|binh\s*thuong|âm\s*tính|am\s*tinh|ổn\s*định|on\s*dinh|n)$/i;
+const EXPLICIT_CRITICAL_STATUS_RE = /^(?:critical(?:_high|_low)?)$/i;
+const EXPLICIT_NORMAL_STATUS_RE = /^(?:normal|ok|optimal|within_range|negative|neg|bình\s*thường|binh\s*thuong|âm\s*tính|am\s*tinh|ổn\s*định|on\s*dinh|đạt(?:\s+ngưỡng)?\s+bảo\s+vệ|dat(?:\s+nguong)?\s+bao\s+ve|n)$/i;
 
 const QUALITATIVE_ABNORMAL_VALUE_RE = /(?:dương\s*tính|duong\s*tinh|có\s*phát\s*hiện|co\s*phat\s*hien|có\s*phản\s*ứng|co\s*phan\s*ung|\bpositive\b|\breactive\b|^\s*\++\s*$)/i;
 const QUALITATIVE_NORMAL_VALUE_RE = /^(?:âm\s*tính|am\s*tinh|bình\s*thường|binh\s*thuong|không\s*phản\s*ứng|khong\s*phan\s*ung|không\s*phát\s*hiện|khong\s*phat\s*hien|negative|non[- ]?reactive|normal)$/i;
 
-function evaluateRefRangeStatus(value: number, refRange?: string): HealthMetricRangeStatus | undefined {
+function parseMetricNumericWithOperator(
+  rawValue: HealthMetric['value'],
+): { num: number; op?: '<' | '<=' | '>' | '>=' } | undefined {
+  if (typeof rawValue === 'number') {
+    return Number.isFinite(rawValue) ? { num: rawValue } : undefined;
+  }
+  if (typeof rawValue !== 'string') return undefined;
+  const trimmed = rawValue.trim();
+  if (!trimmed) return undefined;
+  const match = trimmed.match(/^(<=|>=|<|>|≤|≥)?\s*(-?\d+(?:[.,]\d+)?)/);
+  if (!match) return undefined;
+  const num = Number(match[2].replace(',', '.'));
+  if (!Number.isFinite(num)) return undefined;
+  let op: '<' | '<=' | '>' | '>=' | undefined;
+  if (match[1] === '<') op = '<';
+  else if (match[1] === '<=' || match[1] === '≤') op = '<=';
+  else if (match[1] === '>') op = '>';
+  else if (match[1] === '>=' || match[1] === '≥') op = '>=';
+  return { num, op };
+}
+
+function extractUnitFromClauseTail(tail: string): string {
+  const withoutParens = tail.replace(/\([^)]*\)/g, ' ').trim();
+  const unitMatch = withoutParens.match(/^([a-zA-Zµμ/%^0-9]+(?:\/[a-zA-Zµμ0-9^]+)?)/);
+  if (!unitMatch) return '';
+  const candidate = unitMatch[1].trim();
+  if (/^(?:nam|nu|nữ|male|female|to|den|đến|va|và|or)$/i.test(candidate)) return '';
+  return candidate;
+}
+
+function evaluateRefRangeStatus(
+  metric: HealthMetric,
+  gender?: 'male' | 'female' | 'other',
+): HealthMetricRangeStatus | undefined {
+  const refRange = metric.refRange;
   if (!refRange || typeof refRange !== 'string') return undefined;
-  const primaryClause = extractPrimaryReferenceClause(refRange);
+  const primaryClause = extractPrimaryReferenceClause(refRange, gender);
   if (!primaryClause) return undefined;
   const normalized = primaryClause.trim().replace(/,/g, '.');
   if (!normalized) return undefined;
 
-  const betweenMatch = normalized.match(/(-?\d+(?:\.\d+)?)\s*(?:-|–|~|to|đến)\s*(-?\d+(?:\.\d+)?)/i);
+  const parsedPrimary = parseMetricNumericWithOperator(metric.value);
+  if (!parsedPrimary) return undefined;
+
+  const stdKey = getHealthMetricStandardKey(metric);
+
+  const resolveComparableValue = (
+    targetUnit: string,
+  ): { num: number; op?: '<' | '<=' | '>' | '>=' } | undefined => {
+    const cleanTargetUnit = normalizedUnit(targetUnit);
+    const cleanPrimaryUnit = normalizedUnit(metric.unit || '');
+
+    // If reference clause includes a unit and secondaryValue uses that exact unit, prefer secondaryValue directly
+    if (cleanTargetUnit && metric.secondaryValue !== undefined && metric.secondaryUnit) {
+      const cleanSecUnit = normalizedUnit(metric.secondaryUnit);
+      if (cleanSecUnit === cleanTargetUnit) {
+        const parsedSec = parseMetricNumericWithOperator(metric.secondaryValue);
+        if (parsedSec) return parsedSec;
+      }
+    }
+
+    if (!cleanTargetUnit || !cleanPrimaryUnit || cleanTargetUnit === cleanPrimaryUnit) {
+      return parsedPrimary;
+    }
+
+    const converted = normalizeClinicalMetricValue(
+      stdKey,
+      parsedPrimary.num,
+      metric.unit || '',
+      targetUnit,
+    );
+    if (converted !== undefined) {
+      return { num: converted, op: parsedPrimary.op };
+    }
+    return undefined;
+  };
+
+  const betweenMatch = normalized.match(
+    /(-?\d+(?:\.\d+)?)\s*(?:-|–|~|to|đến)\s*(-?\d+(?:\.\d+)?)(.*)$/i,
+  );
   if (betweenMatch) {
     const min = Number(betweenMatch[1]);
     const max = Number(betweenMatch[2]);
     if (Number.isFinite(min) && Number.isFinite(max) && min <= max) {
-      if (value < min) return 'warning_low';
-      if (value > max) return 'warning_high';
+      const clauseUnit = extractUnitFromClauseTail(betweenMatch[3] || '');
+      const comparable = resolveComparableValue(clauseUnit);
+      if (!comparable) return undefined;
+      if (comparable.op === '<' || comparable.op === '<=') {
+        if (comparable.num <= min) return 'warning_low';
+        return undefined;
+      }
+      if (comparable.op === '>' || comparable.op === '>=') {
+        if (comparable.num >= max) return 'warning_high';
+        return undefined;
+      }
+      if (comparable.num < min) return 'warning_low';
+      if (comparable.num > max) return 'warning_high';
       return 'normal';
     }
   }
 
-  const upperMatch = normalized.match(/^(?:<=|<|≤|dưới|nhỏ hơn)\s*(-?\d+(?:\.\d+)?)/i);
+  const upperMatch = normalized.match(/^(<=|<|≤|dưới|nhỏ hơn)\s*(-?\d+(?:\.\d+)?)(.*)$/i);
   if (upperMatch) {
-    const max = Number(upperMatch[1]);
+    const max = Number(upperMatch[2]);
     if (Number.isFinite(max)) {
-      return value > max ? 'warning_high' : 'normal';
+      const clauseUnit = extractUnitFromClauseTail(upperMatch[3] || '');
+      const comparable = resolveComparableValue(clauseUnit);
+      if (!comparable) return undefined;
+      if (comparable.op === '<' || comparable.op === '<=') {
+        return comparable.num <= max ? 'normal' : undefined;
+      }
+      if (comparable.op === '>' || comparable.op === '>=') {
+        return comparable.num >= max ? 'warning_high' : undefined;
+      }
+      return comparable.num > max ? 'warning_high' : 'normal';
     }
   }
 
-  const lowerMatch = normalized.match(/^(?:>=|>|≥|trên|lớn hơn)\s*(-?\d+(?:\.\d+)?)/i);
+  const lowerMatch = normalized.match(/^(>=|>|≥|trên|lớn hơn)\s*(-?\d+(?:\.\d+)?)(.*)$/i);
   if (lowerMatch) {
-    const min = Number(lowerMatch[1]);
+    const min = Number(lowerMatch[2]);
     if (Number.isFinite(min)) {
-      return value < min ? 'warning_low' : 'normal';
+      const clauseUnit = extractUnitFromClauseTail(lowerMatch[3] || '');
+      const comparable = resolveComparableValue(clauseUnit);
+      if (!comparable) return undefined;
+      if (comparable.op === '>' || comparable.op === '>=') {
+        return comparable.num >= min ? 'normal' : undefined;
+      }
+      if (comparable.op === '<' || comparable.op === '<=') {
+        return comparable.num <= min ? 'warning_low' : undefined;
+      }
+      return comparable.num < min ? 'warning_low' : 'normal';
     }
   }
 
@@ -1076,43 +1437,57 @@ export function classifyHealthMetricForDisplay(
     return { rangeStatus: 'normal', isAbnormal: false };
   }
   if (stdKey === 'HBSAB') {
-    const val = parseMetricValue(metric.value);
-    if (val !== undefined && val >= 10) {
+    const parsed = parseMetricNumericWithOperator(metric.value);
+    if (parsed && parsed.num >= 10 && parsed.op !== '<' && parsed.op !== '<=') {
+      return { rangeStatus: 'normal', isAbnormal: false };
+    }
+    const textVal = normalizeRangeTextForLabelMatch(String(metric.value)).toLowerCase();
+    if (
+      textVal.includes('bao ve') ||
+      textVal.includes('mien dich') ||
+      textVal.includes('duong tinh') ||
+      textVal.includes('positive') ||
+      textVal.includes('reactive')
+    ) {
       return { rangeStatus: 'normal', isAbnormal: false };
     }
   }
-  if (stdKey === 'HBSAG') {
-    const textVal = String(metric.value).toLowerCase();
-    if (textVal.includes('khong') || textVal.includes('am') || textVal.includes('non') || textVal.includes('neg') || textVal.includes('khong phan ung')) {
+  if (stdKey === 'HBSAG' || stdKey === 'HCV_AB') {
+    const textVal = normalizeRangeTextForLabelMatch(String(metric.value)).toLowerCase();
+    if (textVal.includes('khong') || textVal.includes('am') || textVal.includes('non') || textVal.includes('neg')) {
       return { rangeStatus: 'normal', isAbnormal: false };
     }
   }
   if (stdKey === 'PCT') {
     const val = parseMetricValue(metric.value);
-    if (val !== undefined && val >= 0.10 && val <= 0.60) {
+    if (val !== undefined && val >= 0.1 && val <= 0.6) {
       return { rangeStatus: 'normal', isAbnormal: false };
     }
   }
 
   const rawStatus = metric.status?.trim();
-  if (rawStatus && EXPLICIT_ABNORMAL_STATUS_RE.test(rawStatus)) {
-    const inferred: HealthMetricRangeStatus = /low|thấp|thap|^l$/i.test(rawStatus)
-      ? 'warning_low'
-      : /critical/i.test(rawStatus)
-        ? 'critical_high'
-        : 'warning_high';
-    return { rangeStatus: inferred, isAbnormal: true };
+  if (rawStatus && EXPLICIT_CRITICAL_STATUS_RE.test(rawStatus)) {
+    return {
+      rangeStatus: /low/i.test(rawStatus) ? 'critical_low' : 'critical_high',
+      isAbnormal: true,
+    };
   }
 
-  // Respect the lab's own reference range first when it flags a measurement out-of-range
-  const numericValue = parseMetricValue(metric.value);
-  const refStatus =
-    numericValue !== undefined ? evaluateRefRangeStatus(numericValue, metric.refRange) : undefined;
+  // Step 2: Evaluate explicit lab reference range (unit-aware and gender-aware) BEFORE guessing from text flags
+  const refStatus = evaluateRefRangeStatus(metric, gender);
   if (refStatus === 'warning_low' || refStatus === 'warning_high') {
     return { rangeStatus: refStatus, isAbnormal: true };
   }
+  if (refStatus === 'normal') {
+    return { rangeStatus: 'normal', isAbnormal: false };
+  }
 
-  const baseStatus = getHealthMetricRangeStatus(metric, gender);
+  // Step 3: Check explicit catalog range using normalized units when lab refRange wasn't present/conclusive
+  const parsedNumeric = parseMetricNumericWithOperator(metric.value);
+  const baseStatus = getHealthMetricRangeStatus(
+    metric.refRange ? { ...metric, status: undefined } : metric,
+    gender,
+  );
   if (
     baseStatus === 'critical_high' ||
     baseStatus === 'critical_low' ||
@@ -1122,7 +1497,8 @@ export function classifyHealthMetricForDisplay(
     return { rangeStatus: baseStatus, isAbnormal: true };
   }
 
-  if (numericValue === undefined && typeof metric.value === 'string') {
+  // Step 4: Qualitative text measurement (e.g. "Dương tính" vs "Âm tính")
+  if (!parsedNumeric && typeof metric.value === 'string') {
     const rawTextValue = metric.value.trim();
     if (QUALITATIVE_ABNORMAL_VALUE_RE.test(rawTextValue)) {
       return { rangeStatus: 'warning_high', isAbnormal: true };
@@ -1132,11 +1508,20 @@ export function classifyHealthMetricForDisplay(
     }
   }
 
+  if (baseStatus === 'normal') {
+    return { rangeStatus: 'normal', isAbnormal: false };
+  }
+
   if (rawStatus && EXPLICIT_NORMAL_STATUS_RE.test(rawStatus)) {
     return { rangeStatus: 'normal', isAbnormal: false };
   }
-  if (refStatus === 'normal' || baseStatus === 'normal') {
-    return { rangeStatus: 'normal', isAbnormal: false };
+
+  // Step 5: Fallback to explicit abnormal text flag only when neither lab refRange nor catalog proved normal
+  if (rawStatus && EXPLICIT_ABNORMAL_STATUS_RE.test(rawStatus)) {
+    const inferred: HealthMetricRangeStatus = /low|thấp|thap|^l$/i.test(rawStatus)
+      ? 'warning_low'
+      : 'warning_high';
+    return { rangeStatus: inferred, isAbnormal: true };
   }
 
   return { rangeStatus: baseStatus, isAbnormal: false };

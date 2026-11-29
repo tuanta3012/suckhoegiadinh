@@ -10,6 +10,7 @@ import {
   buildBatchOcrPrompt,
   buildHealthExtractionSystemInstruction,
   buildWholeDocumentOcrPrompt,
+  HEALTH_DOCUMENT_EXTRACTION_RESPONSE_SCHEMA,
 } from './healthAiPrompts';
 import {
   cleanExtractedJson,
@@ -46,6 +47,26 @@ export interface RunUnifiedOcrOptions {
     totalPages: number;
   }) => void;
   onProgress?: (message: string) => void;
+}
+
+function isUsableOcrExtractionRecord(parsed: Record<string, unknown>): boolean {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+  const keys = Object.keys(parsed);
+  if (keys.length === 0) return false;
+  const hasClinicalData =
+    (Array.isArray(parsed.metrics) && parsed.metrics.length > 0) ||
+    (Array.isArray(parsed.diagnoses) && parsed.diagnoses.length > 0) ||
+    (Array.isArray(parsed.medications) && parsed.medications.length > 0) ||
+    (Array.isArray(parsed.imagingResults) && parsed.imagingResults.length > 0) ||
+    (Array.isArray(parsed.vaccinations) && parsed.vaccinations.length > 0) ||
+    (Array.isArray(parsed.recommendations) && parsed.recommendations.length > 0) ||
+    (Array.isArray(parsed.pageTexts) && parsed.pageTexts.length > 0) ||
+    (Array.isArray(parsed.contentIndexPages) && parsed.contentIndexPages.length > 0);
+  const hasDocumentHeader =
+    (typeof parsed.title === 'string' && parsed.title.trim().length > 0) ||
+    (typeof parsed.date === 'string' && parsed.date.trim().length > 0) ||
+    (typeof parsed.type === 'string' && parsed.type.trim().length > 0);
+  return hasClinicalData || hasDocumentHeader;
 }
 
 export async function runUnifiedHealthDocumentOcr(
@@ -93,6 +114,97 @@ export async function runUnifiedHealthDocumentOcr(
     batchCount: plan.batches.length,
   });
 
+  const executeOcrPromptWithValidationRetry = async (params: {
+    batch: PdfPageBatch;
+    promptText: string;
+    pinnedProjectId?: string;
+    shouldStopRetrying?: (error: unknown) => boolean;
+  }): Promise<{
+    parsedJson: Record<string, unknown>;
+    modelUsed: string;
+    projectId: string;
+  }> => {
+    let useStructuredSchema = Boolean(HEALTH_DOCUMENT_EXTRACTION_RESPONSE_SCHEMA);
+    let lastParseError: unknown;
+
+    for (let validationAttempt = 0; validationAttempt < 2; validationAttempt++) {
+      const promptWithRepairHint =
+        validationAttempt === 0
+          ? params.promptText
+          : `${params.promptText}\n\nLƯU Ý BỔ SUNG: Phản hồi trước bị lỗi hoặc thiếu cấu trúc JSON hợp lệ. Hãy trả về DUY NHẤT một JSON object hoàn chỉnh, hợp lệ, không cắt ngang.`;
+
+      try {
+        const { text, modelUsed, projectId } = await executeGeminiWithPool({
+          task: 'digitization',
+          contents: [
+            { inlineData: { mimeType: effectiveMime, data: params.batch.base64Data } },
+            { text: promptWithRepairHint },
+          ],
+          systemInstruction,
+          responseMimeType: 'application/json',
+          ...(useStructuredSchema
+            ? { responseSchema: HEALTH_DOCUMENT_EXTRACTION_RESPONSE_SCHEMA }
+            : {}),
+          timeoutMs: GEMINI_TIMEOUTS.ocrTotalMs,
+          signal: options.signal,
+          onProgress: options.onProgress,
+          clientGeminiKeys: options.clientGeminiKeys,
+          requestContext: options.requestContext,
+          requestId: options.requestId,
+          preferredProjectId: params.pinnedProjectId,
+          shouldStopRetrying: params.shouldStopRetrying,
+        });
+
+        const parsedJson = cleanExtractedJson(parseRobustJson(text));
+        if (!isUsableOcrExtractionRecord(parsedJson)) {
+          throw new Error('JSON trích xuất thiếu trường nội dung tối thiểu.');
+        }
+        return { parsedJson, modelUsed, projectId };
+      } catch (err) {
+        if (options.signal?.aborted || isRequestCancelledError(err, options.signal)) {
+          throw err;
+        }
+        const errDetails = describeGeminiError(err);
+        if (useStructuredSchema && errDetails.status === 400 && validationAttempt === 0) {
+          useStructuredSchema = false;
+          digitizationLogger.log(
+            'warn',
+            'worker',
+            `Schema OCR trả về 400 cho trang ${params.batch.firstPage}-${params.batch.lastPage}; tự động thử lại ở chế độ JSON chuẩn.`,
+            { fileName: fileNameStr, firstPage: params.batch.firstPage, lastPage: params.batch.lastPage },
+          );
+          continue;
+        }
+        const isJsonOrSchemaValidationError =
+          !errDetails.status &&
+          !errDetails.isInvalidKey &&
+          !errDetails.isRateLimit &&
+          !errDetails.isTransient &&
+          validationAttempt === 0;
+        if (isJsonOrSchemaValidationError) {
+          lastParseError = err;
+          digitizationLogger.log(
+            'warn',
+            'worker',
+            `JSON trích xuất cho trang ${params.batch.firstPage}-${params.batch.lastPage} chưa hợp lệ; tự động gửi lại 1 lần để đảm bảo đủ dữ liệu.`,
+            {
+              fileName: fileNameStr,
+              firstPage: params.batch.firstPage,
+              lastPage: params.batch.lastPage,
+              reason: err instanceof Error ? err.message : String(err),
+            },
+          );
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    throw lastParseError instanceof Error
+      ? lastParseError
+      : new Error('Không thể chuẩn hóa dữ liệu JSON từ phản hồi OCR.');
+  };
+
   const executeBatchList = async (
     batches: PdfPageBatch[],
     isWholeDocumentPass: boolean,
@@ -132,24 +244,12 @@ export async function runUnifiedHealthDocumentOcr(
             },
           );
 
-          const { text, modelUsed, projectId } = await executeGeminiWithPool({
-            task: 'digitization',
-            contents: [
-              { inlineData: { mimeType: effectiveMime, data: batch.base64Data } },
-              { text: promptText },
-            ],
-            systemInstruction,
-            responseMimeType: 'application/json',
-            timeoutMs: GEMINI_TIMEOUTS.ocrTotalMs,
-            signal: options.signal,
-            onProgress: options.onProgress,
-            clientGeminiKeys: options.clientGeminiKeys,
-            requestContext: options.requestContext,
-            requestId: options.requestId,
-            preferredProjectId: undefined,
+          const { parsedJson, modelUsed, projectId } = await executeOcrPromptWithValidationRetry({
+            batch,
+            promptText,
+            pinnedProjectId: undefined,
           });
 
-          const parsedJson = cleanExtractedJson(parseRobustJson(text));
           modelNameSet.add(modelUsed);
           orderedResults[i] = {
             firstPage: batch.firstPage,
@@ -209,21 +309,10 @@ export async function runUnifiedHealthDocumentOcr(
         { fileName: fileNameStr, totalPages: plan.totalPages, mode: isWholeDocumentPass ? 'whole_file' : 'chunked' },
       );
 
-      const { text, modelUsed, projectId } = await executeGeminiWithPool({
-        task: 'digitization',
-        contents: [
-          { inlineData: { mimeType: effectiveMime, data: batch.base64Data } },
-          { text: promptText },
-        ],
-        systemInstruction,
-        responseMimeType: 'application/json',
-        timeoutMs: GEMINI_TIMEOUTS.ocrTotalMs,
-        signal: options.signal,
-        onProgress: options.onProgress,
-        clientGeminiKeys: options.clientGeminiKeys,
-        requestContext: options.requestContext,
-        requestId: options.requestId,
-        preferredProjectId,
+      const { parsedJson, modelUsed, projectId } = await executeOcrPromptWithValidationRetry({
+        batch,
+        promptText,
+        pinnedProjectId: preferredProjectId,
         shouldStopRetrying:
           isWholeDocumentPass && effectiveMime === 'application/pdf' && plan.totalPages > 1
             ? (error) => shouldFallbackToBatchedPdfOcr(error, plan.totalPages)
@@ -231,7 +320,6 @@ export async function runUnifiedHealthDocumentOcr(
       });
       preferredProjectId = projectId;
 
-      const parsedJson = cleanExtractedJson(parseRobustJson(text));
       const labeledModel = `${modelUsed} [${projectId}]`;
       modelNames.push(modelUsed);
 
@@ -284,7 +372,7 @@ export async function runUnifiedHealthDocumentOcr(
       throw error;
     }
 
-    const fallbackBatchPages = Math.min(8, Math.max(4, Math.ceil(plan.totalPages / 2)));
+    const fallbackBatchPages = Math.min(5, Math.max(4, Math.ceil(plan.totalPages / 2)));
     digitizationLogger.log(
       'warn',
       'worker',

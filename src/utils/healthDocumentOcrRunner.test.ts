@@ -28,6 +28,7 @@ vi.mock('./healthAiPrompts', () => ({
   buildBatchOcrPrompt: (_name: string, first: number, last: number) => `pages:${first}-${last}`,
   buildHealthExtractionSystemInstruction: () => 'instruction',
   buildWholeDocumentOcrPrompt: () => 'whole-document',
+  HEALTH_DOCUMENT_EXTRACTION_RESPONSE_SCHEMA: { type: 'OBJECT' },
 }));
 
 import { runUnifiedHealthDocumentOcr } from './healthDocumentOcrRunner';
@@ -178,6 +179,41 @@ describe('runUnifiedHealthDocumentOcr', () => {
     expect(mocks.executeGeminiWithPool.mock.calls[1][0].preferredProjectId).toBeUndefined();
     expect(result.mode).toBe('chunked');
     expect(result.processedPages).toBe(4);
+  });
+
+  it('retries once when OCR returns unparseable or empty JSON and succeeds on retry', async () => {
+    mocks.planPdfOcrBatches.mockResolvedValue({
+      mode: 'whole_file',
+      totalPages: 1,
+      batches: [{ firstPage: 1, lastPage: 1, base64Data: 'page-1-data' }],
+    });
+    mocks.executeGeminiWithPool
+      .mockResolvedValueOnce({
+        text: 'not valid json {{{',
+        modelUsed: 'gemini-3.5-flash-lite',
+        projectId: 'account-1',
+      })
+      .mockResolvedValueOnce({
+        text: JSON.stringify({
+          title: 'Kết quả xét nghiệm',
+          tests: [{ category: 'Sinh hóa', name: 'Glucose', value: '5.1', unit: 'mmol/L' }],
+          pageTexts: ['Trang 1'],
+        }),
+        modelUsed: 'gemini-3.5-flash-lite',
+        projectId: 'account-1',
+      });
+
+    const result = await runUnifiedHealthDocumentOcr({
+      base64Data: 'img-data',
+      mimeType: 'image/jpeg',
+      fileName: 'lab.jpg',
+      interBatchDelayMs: 0,
+    });
+
+    expect(mocks.executeGeminiWithPool).toHaveBeenCalledTimes(2);
+    expect(result.extracted.title).toBe('Kết quả xét nghiệm');
+    expect(Array.isArray(result.extracted.metrics)).toBe(true);
+    expect((result.extracted.metrics as Array<{ standardKey?: string }>)[0]?.standardKey).toBe('GLUCOSE');
   });
 });
 

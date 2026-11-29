@@ -33,7 +33,14 @@ function isHealthMetric(value: unknown): value is HealthMetric {
       isNonEmptyString(value.name) &&
       ((typeof value.value === 'number' && Number.isFinite(value.value)) ||
         (typeof value.value === 'string' && value.value.trim().length > 0)) &&
-      typeof value.unit === 'string',
+      typeof value.unit === 'string' &&
+      (value.category === undefined || typeof value.category === 'string') &&
+      (value.secondaryValue === undefined ||
+        (typeof value.secondaryValue === 'number' && Number.isFinite(value.secondaryValue)) ||
+        typeof value.secondaryValue === 'string') &&
+      (value.secondaryUnit === undefined || typeof value.secondaryUnit === 'string') &&
+      (value.interpretationNote === undefined || typeof value.interpretationNote === 'string') &&
+      (value.needsAttention === undefined || typeof value.needsAttention === 'boolean'),
   );
 }
 
@@ -71,6 +78,10 @@ function isHealthEvent(value: unknown): value is HealthEvent {
       Array.isArray(value.metrics) &&
       value.metrics.every(isHealthMetric) &&
       (value.imagingResults === undefined || (Array.isArray(value.imagingResults) && value.imagingResults.every(isImagingResult))) &&
+      (value.patientInfo === undefined || isJsonRecord(value.patientInfo)) &&
+      (value.labMetadata === undefined || isJsonRecord(value.labMetadata)) &&
+      (value.vitals === undefined || isJsonRecord(value.vitals)) &&
+      (value.recommendations === undefined || (Array.isArray(value.recommendations) && value.recommendations.every((item) => typeof item === 'string'))) &&
       isNonEmptyString(value.recordedAt) &&
       ['facility', 'advice', 'nextFollowUp', 'notes', 'patientName', 'patientBirthDate', 'patientGender'].every(
         (key) => value[key] === undefined || typeof value[key] === 'string',
@@ -578,12 +589,16 @@ function normalizeTimelineSignature(timeline: HealthEvent[]): string {
         date: item.date,
         facility: item.facility || '',
         doctorName: item.doctorName || '',
+        patientInfo: item.patientInfo || null,
+        labMetadata: item.labMetadata || null,
+        vitals: item.vitals || null,
         diagnoses: item.diagnoses || [],
         medications: item.medications || [],
         metrics: item.metrics || [],
         imagingResults: item.imagingResults || [],
         vaccinations: item.vaccinations || [],
         hospitalization: item.hospitalization || null,
+        recommendations: item.recommendations || [],
         advice: item.advice || '',
         nextFollowUp: item.nextFollowUp || '',
         notes: item.notes || '',
@@ -814,7 +829,7 @@ export function summarizeTimeline(
         if (resolvedValue === undefined) continue;
 
         const rawKey = metric.standardKey || metric.name || '';
-        const stdKey = standardizeMetricKey(rawKey, metric.unit || '', metric.name);
+        const stdKey = standardizeMetricKey(rawKey, metric.unit || '', metric.name, metric.category || '');
         if (!stdKey) continue;
 
         const previous = latestMetrics[stdKey];
@@ -982,6 +997,18 @@ function sanitizeTimelineEvent(raw: any): HealthEvent | null {
       })
     : [];
   const hospitalization = cleanHospitalizationRecord(raw.hospitalization);
+  const patientInfo = isJsonRecord(raw.patientInfo) ? raw.patientInfo : undefined;
+  const labMetadata = isJsonRecord(raw.labMetadata) ? raw.labMetadata : undefined;
+  const vitals = isJsonRecord(raw.vitals)
+    ? {
+        bloodPressure: typeof raw.vitals.bloodPressure === 'string' && raw.vitals.bloodPressure.trim() ? raw.vitals.bloodPressure.trim() : null,
+        heightCm: typeof raw.vitals.heightCm === 'number' && Number.isFinite(raw.vitals.heightCm) ? raw.vitals.heightCm : null,
+        weightKg: typeof raw.vitals.weightKg === 'number' && Number.isFinite(raw.vitals.weightKg) ? raw.vitals.weightKg : null,
+      }
+    : undefined;
+  const recommendations = Array.isArray(raw.recommendations)
+    ? raw.recommendations.filter((item: unknown): item is string => typeof item === 'string' && item.trim().length > 0).map((item: string) => item.trim())
+    : undefined;
   return cleanAndDeduplicateEventData({
     id: String(raw.id || `event_${crypto.randomUUID().slice(0, 8)}`),
     sourceFileId: String(raw.sourceFileId || 'legacy_source'),
@@ -1000,7 +1027,11 @@ function sanitizeTimelineEvent(raw: any): HealthEvent | null {
     facility: raw.facility ? String(raw.facility) : undefined,
     doctorName: raw.doctorName ? String(raw.doctorName) : undefined,
     customCategory: raw.customCategory ? String(raw.customCategory) : undefined,
+    ...(patientInfo ? { patientInfo } : {}),
+    ...(labMetadata ? { labMetadata } : {}),
+    ...(vitals ? { vitals } : {}),
     physicalExam,
+    ...(recommendations && recommendations.length > 0 ? { recommendations } : {}),
     advice: raw.advice ? String(raw.advice) : undefined,
     nextFollowUp: raw.nextFollowUp ? String(raw.nextFollowUp) : undefined,
     notes: raw.notes ? String(raw.notes) : undefined,

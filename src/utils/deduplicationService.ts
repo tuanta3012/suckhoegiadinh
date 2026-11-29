@@ -5,7 +5,10 @@ import type {
   HealthProfile,
   HealthSource,
   ImagingResult,
+  LabMetadata,
   Medication,
+  PatientMetadata,
+  VitalsSnapshot,
 } from '../types';
 import { cleanHospitalizationRecord } from './healthEventType';
 import { standardizeMetricKey } from './healthRecordService';
@@ -514,13 +517,142 @@ export function normalizeModalityKey(modality: string): string {
 function resolveCanonicalMetricKey(metric: Partial<HealthMetric>): string {
   const name = metric.name?.trim() || '';
   const unit = metric.unit?.trim() || '';
+  const category = metric.category?.trim() || '';
   const normalizedName = normalizeMetricName(name);
   if (metric.standardKey && metric.standardKey.trim()) {
-    return standardizeMetricKey(metric.standardKey.trim(), unit, name);
+    return standardizeMetricKey(metric.standardKey.trim(), unit, name, category);
   }
-  const stdFromName = standardizeMetricKey(normalizedName || name, unit, name);
+  const stdFromName = standardizeMetricKey(normalizedName || name, unit, name, category);
   const rawUpper = (normalizedName || name).trim().toUpperCase();
   return stdFromName && stdFromName !== rawUpper ? stdFromName : (normalizedName || stdFromName);
+}
+
+function parseScalarAndUnitForDedup(
+  rawValInput: unknown,
+  rawUnitInput: unknown,
+): { value: number | string; unit: string } | undefined {
+  let unit = typeof rawUnitInput === 'string' ? rawUnitInput.trim() : '';
+  if (typeof rawValInput === 'number' && Number.isFinite(rawValInput)) {
+    return { value: rawValInput, unit };
+  }
+  if (typeof rawValInput !== 'string') return undefined;
+  const rawVal = rawValInput.trim();
+  if (!rawVal) return undefined;
+
+  const comparatorMatch = rawVal.match(
+    /^([><]=?)\s*(-?\d+(?:[.,]\d+)?)(?:\s+([a-zA-Zµμ/%^0-9]+(?:\/[a-zA-Zµμ0-9^]+)?))?$/,
+  );
+  if (comparatorMatch) {
+    if (!unit && comparatorMatch[3] && !/^[HLhl*]+$/.test(comparatorMatch[3])) {
+      unit = comparatorMatch[3].trim();
+    }
+    return { value: `${comparatorMatch[1]} ${comparatorMatch[2].replace(',', '.')}`, unit };
+  }
+
+  const numericMatch = rawVal.match(/^(-?\d+(?:[.,]\d+)?)\s*([a-zA-Zµμ/%^0-9]+(?:\/[a-zA-Zµμ0-9^]+)?)?$/);
+  if (numericMatch) {
+    const parsed = Number(numericMatch[1].replace(',', '.'));
+    if (Number.isFinite(parsed)) {
+      if (!unit && numericMatch[2] && !/^[HLhl*]+$/.test(numericMatch[2])) {
+        unit = numericMatch[2].trim();
+      }
+      return { value: parsed, unit };
+    }
+  }
+  return { value: rawVal, unit };
+}
+
+function mergeMetricRecord(existing: HealthMetric, incoming: HealthMetric): HealthMetric {
+  const keepExistingNumeric =
+    typeof existing.value === 'number' && Number.isFinite(existing.value);
+  const preferIncomingNumeric =
+    !keepExistingNumeric && typeof incoming.value === 'number' && Number.isFinite(incoming.value);
+
+  const existingUnitLower = (existing.unit || '').trim().toLowerCase();
+  const incomingUnitLower = (incoming.unit || '').trim().toLowerCase();
+  let secondaryValue = existing.secondaryValue ?? incoming.secondaryValue;
+  let secondaryUnit = existing.secondaryUnit || incoming.secondaryUnit;
+  if (
+    secondaryValue === undefined &&
+    existingUnitLower &&
+    incomingUnitLower &&
+    existingUnitLower !== incomingUnitLower
+  ) {
+    secondaryValue = incoming.value;
+    secondaryUnit = incoming.unit;
+  }
+
+  return {
+    ...incoming,
+    ...existing,
+    name: existing.name.length >= incoming.name.length ? existing.name : incoming.name,
+    category: existing.category || incoming.category,
+    value: preferIncomingNumeric ? incoming.value : existing.value,
+    unit: existing.unit || incoming.unit || '',
+    ...(secondaryValue !== undefined ? { secondaryValue } : {}),
+    ...(secondaryUnit ? { secondaryUnit } : {}),
+    standardKey: existing.standardKey || incoming.standardKey,
+    refRange: existing.refRange || incoming.refRange,
+    status: existing.status || incoming.status,
+    interpretationNote: existing.interpretationNote || incoming.interpretationNote,
+    needsAttention:
+      existing.needsAttention !== undefined ? existing.needsAttention : incoming.needsAttention,
+  };
+}
+
+function mergePatientInfoPair(primary?: PatientMetadata, secondary?: PatientMetadata): PatientMetadata | undefined {
+  if (!primary && !secondary) return undefined;
+  const merged: PatientMetadata = {
+    ...(primary?.name || secondary?.name ? { name: primary?.name || secondary?.name } : {}),
+    ...(primary?.birthDate || secondary?.birthDate ? { birthDate: primary?.birthDate || secondary?.birthDate } : {}),
+    ...(primary?.gender || secondary?.gender ? { gender: primary?.gender || secondary?.gender } : {}),
+    ...(primary?.fileId || secondary?.fileId ? { fileId: primary?.fileId || secondary?.fileId } : {}),
+    ...(primary?.idNumber || secondary?.idNumber ? { idNumber: primary?.idNumber || secondary?.idNumber } : {}),
+    ...(primary?.address || secondary?.address ? { address: primary?.address || secondary?.address } : {}),
+  };
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
+function mergeLabMetadataPair(primary?: LabMetadata, secondary?: LabMetadata): LabMetadata | undefined {
+  if (!primary && !secondary) return undefined;
+  const devices = Array.from(
+    new Set([...(primary?.analyzerDevices || []), ...(secondary?.analyzerDevices || [])].filter(Boolean)),
+  );
+  const merged: LabMetadata = {
+    ...(primary?.facility || secondary?.facility ? { facility: primary?.facility || secondary?.facility } : {}),
+    ...(primary?.doctorName || secondary?.doctorName ? { doctorName: primary?.doctorName || secondary?.doctorName } : {}),
+    ...(primary?.registrationTime || secondary?.registrationTime ? { registrationTime: primary?.registrationTime || secondary?.registrationTime } : {}),
+    ...(primary?.samplingTime || secondary?.samplingTime ? { samplingTime: primary?.samplingTime || secondary?.samplingTime } : {}),
+    ...(primary?.receiptTime || secondary?.receiptTime ? { receiptTime: primary?.receiptTime || secondary?.receiptTime } : {}),
+    ...(primary?.reportTime || secondary?.reportTime ? { reportTime: primary?.reportTime || secondary?.reportTime } : {}),
+    ...(devices.length > 0 ? { analyzerDevices: devices } : {}),
+  };
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
+function mergeVitalsPair(primary?: VitalsSnapshot, secondary?: VitalsSnapshot): VitalsSnapshot | undefined {
+  if (!primary && !secondary) return undefined;
+  return {
+    bloodPressure: primary?.bloodPressure ?? secondary?.bloodPressure ?? null,
+    heightCm: primary?.heightCm ?? secondary?.heightCm ?? null,
+    weightKg: primary?.weightKg ?? secondary?.weightKg ?? null,
+  };
+}
+
+function deduplicateRecommendationsList(recommendations?: string[]): string[] | undefined {
+  if (!Array.isArray(recommendations) || recommendations.length === 0) return undefined;
+  const seen = new Set<string>();
+  const cleaned: string[] = [];
+  for (const item of recommendations) {
+    if (typeof item !== 'string') continue;
+    const text = item.trim().replace(/^[-*•+]\s*/, '').trim();
+    if (!text) continue;
+    const norm = removeVietnameseAccents(normalizeMedicalText(text));
+    if (!norm || seen.has(norm)) continue;
+    seen.add(norm);
+    cleaned.push(text);
+  }
+  return cleaned.length > 0 ? cleaned : undefined;
 }
 
 /**
@@ -546,47 +678,37 @@ export function cleanAndDeduplicateEventData<T extends Partial<HealthEvent>>(eve
     for (const m of event.metrics) {
       const name = m.name?.trim() || '';
       if (!name) continue;
-      let normalizedValue: number | string | undefined;
-      let unit = typeof m.unit === 'string' ? m.unit.trim() : '';
-      if (typeof m.value === 'number' && Number.isFinite(m.value)) {
-        normalizedValue = m.value;
-      } else if (typeof m.value === 'string') {
-        const rawVal = m.value.trim();
-        if (rawVal) {
-          const numericMatch = rawVal.match(/^(-?\d+(?:[.,]\d+)?)\s*([a-zA-Zµμ/%^0-9]+(?:\/[a-zA-Zµμ0-9^]+)?)?$/);
-          if (numericMatch) {
-            const parsed = Number(numericMatch[1].replace(',', '.'));
-            if (Number.isFinite(parsed)) {
-              normalizedValue = parsed;
-              if (!unit && numericMatch[2] && !/^[HLhl*]+$/.test(numericMatch[2])) {
-                unit = numericMatch[2].trim();
-              }
-            }
-          }
-          if (normalizedValue === undefined) {
-            normalizedValue = rawVal;
-          }
-        }
-      }
-      if (normalizedValue === undefined) continue;
+      const parsedPrimary = parseScalarAndUnitForDedup(m.value, m.unit);
+      if (!parsedPrimary) continue;
+      const parsedSecondary =
+        m.secondaryValue !== undefined
+          ? parseScalarAndUnitForDedup(m.secondaryValue, m.secondaryUnit)
+          : undefined;
+      const category = typeof m.category === 'string' && m.category.trim() ? m.category.trim() : undefined;
 
       let stdKey = m.standardKey ? m.standardKey.trim().toUpperCase() : undefined;
       if (stdKey) {
-        stdKey = standardizeMetricKey(stdKey, unit, name);
+        stdKey = standardizeMetricKey(stdKey, parsedPrimary.unit, name, category || '');
       }
 
-      const key = resolveCanonicalMetricKey({ ...m, name, unit, value: normalizedValue, standardKey: stdKey });
+      const normalizedMetric: HealthMetric = {
+        ...m,
+        ...(category ? { category } : {}),
+        name,
+        value: parsedPrimary.value,
+        unit: parsedPrimary.unit,
+        ...(parsedSecondary ? { secondaryValue: parsedSecondary.value } : {}),
+        ...(parsedSecondary?.unit ? { secondaryUnit: parsedSecondary.unit } : {}),
+        standardKey: stdKey || m.standardKey,
+        refRange: m.refRange,
+      };
+
+      const key = resolveCanonicalMetricKey(normalizedMetric);
       const existing = metricMap.get(key);
-      if (!existing || (!existing.refRange && m.refRange) || (!existing.unit && unit)) {
-        metricMap.set(key, {
-          ...(existing || {}),
-          ...m,
-          name,
-          value: normalizedValue,
-          unit: unit || existing?.unit || '',
-          standardKey: stdKey || existing?.standardKey,
-          refRange: m.refRange || existing?.refRange,
-        });
+      if (!existing) {
+        metricMap.set(key, normalizedMetric);
+      } else {
+        metricMap.set(key, mergeMetricRecord(existing, normalizedMetric));
       }
     }
     cleanedMetrics = Array.from(metricMap.values());
@@ -631,9 +753,10 @@ export function cleanAndDeduplicateEventData<T extends Partial<HealthEvent>>(eve
     cleanedImagingResults = Array.from(imgMap.values());
   }
 
-  // 5. Khử trùng lặp Lời dặn & Ghi chú (Advice & Notes)
+  // 5. Khử trùng lặp Lời dặn & Ghi chú (Advice & Notes) & Khuyến nghị
   const cleanedAdvice = typeof event.advice === 'string' ? deduplicateAdviceText(event.advice) : event.advice;
   const cleanedNotes = typeof event.notes === 'string' ? deduplicateAdviceText(event.notes) : event.notes;
+  const cleanedRecommendations = deduplicateRecommendationsList(event.recommendations);
 
   return {
     ...event,
@@ -641,6 +764,7 @@ export function cleanAndDeduplicateEventData<T extends Partial<HealthEvent>>(eve
     medications: cleanedMedications ?? event.medications,
     metrics: cleanedMetrics ?? event.metrics,
     imagingResults: cleanedImagingResults ?? event.imagingResults,
+    ...(cleanedRecommendations ? { recommendations: cleanedRecommendations } : {}),
     advice: cleanedAdvice,
     notes: cleanedNotes,
   };
@@ -961,15 +1085,59 @@ function isComplementaryEpisodePair(leftType?: HealthEvent['type'], rightType?: 
   );
 }
 
+function parseNumericMetricForComparison(value: unknown): number | null {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'string') {
+    const cleaned = value.trim().replace(/^[><]=?\s*/, '').replace(',', '.');
+    if (!cleaned || !/^-?\d+(?:\.\d+)?$/.test(cleaned)) return null;
+    const parsed = Number(cleaned);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
 function collectMetricSignatureSet(event: Partial<HealthEvent>): Set<string> {
   const metricSet = new Set<string>();
   for (const metric of event.metrics || []) {
-    if (!metric || typeof metric.value !== 'number' || !Number.isFinite(metric.value)) continue;
+    if (!metric) continue;
+    const numericValue = parseNumericMetricForComparison(metric.value);
+    if (numericValue === null) continue;
     const key = resolveCanonicalMetricKey(metric);
     if (!key) continue;
-    metricSet.add(`metric:${key}:${Number(metric.value).toFixed(2)}`);
+    metricSet.add(`metric:${key}:${numericValue.toFixed(2)}`);
   }
   return metricSet;
+}
+
+function countConflictingCanonicalMetrics(
+  leftEvent: Partial<HealthEvent>,
+  rightEvent: Partial<HealthEvent>,
+): number {
+  const collectByCanonicalKey = (event: Partial<HealthEvent>): Map<string, number> => {
+    const map = new Map<string, number>();
+    for (const metric of event.metrics || []) {
+      if (!metric) continue;
+      const numericValue = parseNumericMetricForComparison(metric.value);
+      if (numericValue === null) continue;
+      const key = resolveCanonicalMetricKey(metric);
+      if (!key || map.has(key)) continue;
+      map.set(key, numericValue);
+    }
+    return map;
+  };
+
+  const leftMap = collectByCanonicalKey(leftEvent);
+  const rightMap = collectByCanonicalKey(rightEvent);
+  let conflicts = 0;
+  for (const [key, leftVal] of leftMap.entries()) {
+    const rightVal = rightMap.get(key);
+    if (rightVal === undefined) continue;
+    const tolerance = Math.max(0.05, 0.02 * Math.max(Math.abs(leftVal), Math.abs(rightVal)));
+    if (Math.abs(leftVal - rightVal) > tolerance) {
+      conflicts += 1;
+    }
+  }
+  return conflicts;
 }
 
 /**
@@ -1036,6 +1204,10 @@ export function detectDuplicateEvent(
       score += 40;
       reasons.push(`Cùng ngày khám (${incomingDate})`);
     } else if (withinEpisodeWindow) {
+      const conflictingMetricCount = countConflictingCanonicalMetrics(event, incoming);
+      if (conflictingMetricCount > 0 && !sameSourceFile) {
+        continue;
+      }
       const hasStrongEpisodeLink =
         containment !== 'none' ||
         (sharedMetricCount >= 4 && (facilityMatch || isComplementaryEpisodePair(event.type, incoming.type)));
@@ -1176,19 +1348,15 @@ export function mergeHealthEvents(
     ...(secondary.medications || []),
   ]);
 
-  // 3. Gộp chỉ số đo (Metrics) - Chuẩn hóa key để không trùng tên biến thể
+  // 3. Gộp chỉ số đo (Metrics) - Chuẩn hóa key để không trùng tên biến thể, bảo toàn giá trị gốc & đơn vị quy đổi
   const metricMap = new Map<string, HealthMetric>();
   for (const m of [...primary.metrics, ...secondary.metrics]) {
     const key = resolveCanonicalMetricKey(m);
     const current = metricMap.get(key);
-    if (!current || (!current.refRange && m.refRange) || (!current.standardKey && m.standardKey)) {
-      metricMap.set(key, {
-        ...current,
-        ...m,
-        name: current?.name && current.name.length >= m.name.length ? current.name : m.name,
-        standardKey: m.standardKey || current?.standardKey,
-        refRange: m.refRange || current?.refRange,
-      });
+    if (!current) {
+      metricMap.set(key, m);
+    } else {
+      metricMap.set(key, mergeMetricRecord(current, m));
     }
   }
 
@@ -1333,6 +1501,14 @@ export function mergeHealthEvents(
         }
       : undefined;
 
+  const mergedPatientInfo = mergePatientInfoPair(primary.patientInfo, secondary.patientInfo);
+  const mergedLabMetadata = mergeLabMetadataPair(primary.labMetadata, secondary.labMetadata);
+  const mergedVitals = mergeVitalsPair(primary.vitals, secondary.vitals);
+  const mergedRecommendations = deduplicateRecommendationsList([
+    ...(primary.recommendations || []),
+    ...(secondary.recommendations || []),
+  ]);
+
   return cleanAndDeduplicateEventData({
     ...primary,
     id: cleanExisting.id,
@@ -1343,6 +1519,9 @@ export function mergeHealthEvents(
     type: resolvedType,
     facility: pickBetterFacility(primary.facility, secondary.facility),
     doctorName: pickBetterDoctorName(primary.doctorName, secondary.doctorName),
+    ...(mergedPatientInfo ? { patientInfo: mergedPatientInfo } : {}),
+    ...(mergedLabMetadata ? { labMetadata: mergedLabMetadata } : {}),
+    ...(mergedVitals ? { vitals: mergedVitals } : {}),
     additionalSources: mergedSources.length > 1 ? mergedSources : primary.additionalSources,
     physicalExam: mergedPhysicalExam,
     diagnoses: mergedDiagnoses,
@@ -1353,6 +1532,7 @@ export function mergeHealthEvents(
     hospitalization: cleanHospitalizationRecord(primary.hospitalization) ||
       cleanHospitalizationRecord(secondary.hospitalization),
     ...(mergedExtractedData ? { extractedData: mergedExtractedData } : {}),
+    ...(mergedRecommendations ? { recommendations: mergedRecommendations } : {}),
     advice: mergedAdvice,
     notes: mergedNotes,
     nextFollowUp: pickBetterNextFollowUp(primary.nextFollowUp, secondary.nextFollowUp),
@@ -1438,7 +1618,11 @@ export function compareStructuredEventContainment(
     return 'none';
   }
 
-  // Khác ngày trong cùng đợt khám (<= 14 ngày): kiểm tra chặt theo chỉ số định lượng trùng & cơ sở y tế / vai trò hồ sơ
+  // Khác ngày trong cùng đợt khám (<= 14 ngày): kiểm tra chặt theo chỉ số định lượng trùng & cơ sở y tế / vai trò hồ sơ.
+  // Nếu có chỉ số trùng tên nhưng giá trị đo khác nhau ở hai ngày khác nhau -> đây là diễn biến theo thời gian, không gộp!
+  if (countConflictingCanonicalMetrics(leftEvent, rightEvent) > 0) {
+    return 'none';
+  }
   const leftMetricItems = collectMetricSignatureSet(leftEvent);
   const rightMetricItems = collectMetricSignatureSet(rightEvent);
   let sharedMetrics = 0;
@@ -1593,4 +1777,101 @@ export function consolidateTimelineEvents(timeline: HealthEvent[]): {
     absorbedEventIds,
     mergedEventIdMap,
   };
+}
+
+/**
+ * Bảo toàn toàn bộ dữ liệu định lượng, sinh hiệu, hình ảnh, thuốc và tệp gốc khi AI chuẩn hóa danh pháp sự kiện
+ * (tránh AI vô tình cắt bớt hoặc làm mất chỉ số tích lũy qua các mốc khám).
+ */
+export function preserveOrganizedEventClinicalData(
+  original: HealthEvent,
+  organized: HealthEvent,
+): HealthEvent {
+  const originalMetrics = Array.isArray(original.metrics) ? original.metrics : [];
+  const organizedMetrics = Array.isArray(organized.metrics) ? organized.metrics : [];
+  const mergedMetricMap = new Map<string, HealthMetric>();
+
+  for (const origMetric of originalMetrics) {
+    const key = resolveCanonicalMetricKey(origMetric);
+    if (!key) continue;
+    mergedMetricMap.set(key, origMetric);
+  }
+
+  for (const orgMetric of organizedMetrics) {
+    if (!orgMetric || typeof orgMetric.name !== 'string' || !orgMetric.name.trim()) continue;
+    const key = resolveCanonicalMetricKey(orgMetric);
+    if (!key) continue;
+    const existing = mergedMetricMap.get(key);
+    if (!existing) {
+      mergedMetricMap.set(key, orgMetric);
+    } else {
+      mergedMetricMap.set(key, {
+        ...mergeMetricRecord(existing, orgMetric),
+        name: orgMetric.name.trim() || existing.name,
+        standardKey: orgMetric.standardKey || existing.standardKey,
+      });
+    }
+  }
+
+  const mergedPhysicalExam =
+    original.physicalExam || organized.physicalExam
+      ? {
+          height_cm: original.physicalExam?.height_cm ?? organized.physicalExam?.height_cm,
+          weight_kg: original.physicalExam?.weight_kg ?? organized.physicalExam?.weight_kg,
+          bmi: original.physicalExam?.bmi ?? organized.physicalExam?.bmi,
+          bp_mmHg: original.physicalExam?.bp_mmHg || organized.physicalExam?.bp_mmHg,
+          pulse_bpm: original.physicalExam?.pulse_bpm ?? organized.physicalExam?.pulse_bpm,
+          classification:
+            organized.physicalExam?.classification || original.physicalExam?.classification,
+        }
+      : undefined;
+
+  const mergedPatientInfo = mergePatientInfoPair(original.patientInfo, organized.patientInfo);
+  const mergedLabMetadata = mergeLabMetadataPair(original.labMetadata, organized.labMetadata);
+  const mergedVitals = mergeVitalsPair(original.vitals, organized.vitals);
+  const mergedRecommendations = deduplicateRecommendationsList([
+    ...(original.recommendations || []),
+    ...(organized.recommendations || []),
+  ]);
+
+  return cleanAndDeduplicateEventData({
+    ...original,
+    ...organized,
+    id: original.id,
+    sourceFileId: original.sourceFileId,
+    sourceFileName: original.sourceFileName,
+    ...(original.additionalSources ? { additionalSources: original.additionalSources } : {}),
+    date:
+      typeof organized.date === 'string' && organized.date.trim()
+        ? organized.date.trim()
+        : original.date,
+    recordedAt: original.recordedAt,
+    ...(mergedPatientInfo ? { patientInfo: mergedPatientInfo } : {}),
+    ...(mergedLabMetadata ? { labMetadata: mergedLabMetadata } : {}),
+    ...(mergedVitals ? { vitals: mergedVitals } : {}),
+    physicalExam: mergedPhysicalExam,
+    metrics: Array.from(mergedMetricMap.values()),
+    diagnoses:
+      Array.isArray(organized.diagnoses) && organized.diagnoses.length > 0
+        ? organized.diagnoses
+        : original.diagnoses,
+    medications:
+      Array.isArray(organized.medications) && organized.medications.length > 0
+        ? organized.medications
+        : original.medications,
+    imagingResults:
+      Array.isArray(organized.imagingResults) && organized.imagingResults.length > 0
+        ? organized.imagingResults
+        : original.imagingResults,
+    vaccinations:
+      Array.isArray(organized.vaccinations) && organized.vaccinations.length > 0
+        ? organized.vaccinations
+        : original.vaccinations,
+    hospitalization: original.hospitalization || organized.hospitalization,
+    extractedData: original.extractedData || organized.extractedData,
+    ...(mergedRecommendations ? { recommendations: mergedRecommendations } : {}),
+    patientName: original.patientName || organized.patientName,
+    patientBirthDate: original.patientBirthDate || organized.patientBirthDate,
+    patientGender: original.patientGender || organized.patientGender,
+  });
 }

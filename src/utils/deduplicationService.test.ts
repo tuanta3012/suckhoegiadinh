@@ -11,6 +11,7 @@ import {
   normalizeMedicalText,
   normalizeMedicationName,
   normalizeMetricName,
+  preserveOrganizedEventClinicalData,
 } from './deduplicationService';
 import type { HealthEvent, HealthProfile } from '../types';
 
@@ -796,6 +797,99 @@ describe('Deduplication Service', () => {
       const consolidated = consolidateTimelineEvents([hospitalARx, hospitalBRx]);
       expect(consolidated.mergedCount).toBe(0);
       expect(consolidated.timeline).toHaveLength(2);
+    });
+
+    it('preserves separate dates within 14 days when overlapping lab metrics have different measured values', () => {
+      const visit1: HealthEvent = {
+        id: 'ev_visit_nov18',
+        sourceFileId: 'file_nov18',
+        sourceFileName: 'xn_1811.pdf',
+        type: 'test_result',
+        title: 'Xét nghiệm theo dõi gan mật',
+        date: '2026-11-18',
+        facility: 'Phòng khám Bệnh viện Đại học Y Dược 1',
+        diagnoses: ['Theo dõi tăng bilirubin máu'],
+        medications: [],
+        metrics: [
+          { name: 'AST', standardKey: 'AST', value: 25, unit: 'U/L' },
+          { name: 'ALT', standardKey: 'ALT', value: 22, unit: 'U/L' },
+          { name: 'Creatinin', standardKey: 'CREATININ', value: 80, unit: 'µmol/L' },
+          { name: 'Glucose', standardKey: 'GLUCOSE', value: 5.1, unit: 'mmol/L' },
+          { name: 'Bilirubin Gián Tiếp', standardKey: 'BILIRUBIN_INDIRECT', value: 3.2, unit: 'µmol/L', refRange: '3.4 - 13.7' },
+        ],
+        recordedAt: '2026-11-18T09:00:00Z',
+      };
+
+      const visit2: HealthEvent = {
+        id: 'ev_visit_nov29',
+        sourceFileId: 'file_nov29',
+        sourceFileName: 'xn_2911.pdf',
+        type: 'comprehensive_exam',
+        title: 'Tái khám kiểm tra men gan và sắc tố mật',
+        date: '2026-11-29',
+        facility: 'Phòng khám Bệnh viện Đại học Y Dược 1',
+        diagnoses: ['Theo dõi tăng bilirubin máu'],
+        medications: [],
+        metrics: [
+          { name: 'AST', standardKey: 'AST', value: 25, unit: 'U/L' },
+          { name: 'ALT', standardKey: 'ALT', value: 22, unit: 'U/L' },
+          { name: 'Creatinin', standardKey: 'CREATININ', value: 80, unit: 'µmol/L' },
+          { name: 'Glucose', standardKey: 'GLUCOSE', value: 5.1, unit: 'mmol/L' },
+          { name: 'Bilirubin Gián Tiếp', standardKey: 'BILIRUBIN_INDIRECT', value: 6.0, unit: 'µmol/L', refRange: '3.4 - 13.7' },
+        ],
+        recordedAt: '2026-11-29T09:00:00Z',
+      };
+
+      expect(compareStructuredEventContainment(visit1, visit2)).toBe('none');
+      expect(detectDuplicateEvent([visit1], visit2)).toBeNull();
+      const consolidated = consolidateTimelineEvents([visit1, visit2]);
+      expect(consolidated.mergedCount).toBe(0);
+      expect(consolidated.timeline).toHaveLength(2);
+      expect(consolidated.timeline.map((e) => e.date)).toEqual(['2026-11-18', '2026-11-29']);
+    });
+
+    it('preserves primary numeric metric values when enriching missing refRange from duplicate entries and AI refinement', () => {
+      const cleaned = cleanAndDeduplicateEventData({
+        metrics: [
+          { name: 'Bilirubin Gián Tiếp', value: 6.0, unit: 'µmol/L' },
+          { name: 'Bilirubin gián tiếp', value: 3.2, unit: 'µmol/L', refRange: '3.4 - 13.7' },
+        ],
+      });
+      expect(cleaned.metrics).toHaveLength(1);
+      expect(cleaned.metrics![0].value).toBe(6.0);
+      expect(cleaned.metrics![0].refRange).toBe('3.4 - 13.7');
+
+      const original: HealthEvent = {
+        id: 'ev_orig',
+        sourceFileId: 'file_orig',
+        sourceFileName: 'lab.pdf',
+        type: 'test_result',
+        title: 'Xét nghiệm máu',
+        date: '2026-11-18',
+        diagnoses: ['Theo dõi bilirubin'],
+        medications: [],
+        metrics: [
+          { name: 'Bilirubin gián tiếp', value: 3.2, unit: 'µmol/L', refRange: '3.4 - 13.7' },
+          { name: 'Vitamin D', standardKey: 'VITAMIN_D', value: 24, unit: 'ng/mL' },
+        ],
+        physicalExam: { height_cm: 145, weight_kg: 38 },
+        recordedAt: '2026-11-18T08:00:00Z',
+      };
+      const aiOrganized: HealthEvent = {
+        ...original,
+        title: 'Phiếu kết quả xét nghiệm máu',
+        // Simulate AI dropping Vitamin D and changing date to empty
+        date: '',
+        physicalExam: undefined,
+        metrics: [{ name: 'Bilirubin Gián Tiếp', standardKey: 'BILIRUBIN_INDIRECT', value: 99, unit: 'µmol/L' }],
+      };
+
+      const preserved = preserveOrganizedEventClinicalData(original, aiOrganized);
+      expect(preserved.date).toBe('2026-11-18');
+      expect(preserved.physicalExam).toEqual({ height_cm: 145, weight_kg: 38 });
+      expect(preserved.metrics).toHaveLength(2);
+      expect(preserved.metrics.find((m) => m.standardKey === 'BILIRUBIN_INDIRECT')?.value).toBe(3.2);
+      expect(preserved.metrics.find((m) => m.standardKey === 'VITAMIN_D')?.value).toBe(24);
     });
   });
 });

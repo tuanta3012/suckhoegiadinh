@@ -186,6 +186,7 @@ import {
   detectDuplicateEvent,
   cleanAndDeduplicateEventData,
   mergeHealthEvents,
+  preserveOrganizedEventClinicalData,
 } from '../utils/deduplicationService';
 import { compareDocumentContainment, createDocumentContentIndex } from '../utils/documentContainment';
 import {
@@ -394,10 +395,16 @@ interface OcrPrefetchEntry {
 }
 interface OcrPrefetchJob {
   itemToken: string;
-  file: File;
+  file?: File;
+  loadFile?: (signal: AbortSignal) => Promise<File>;
+  estimatedBytes?: number;
   member: FamilyMember;
   isAutoDetect: boolean;
   entry: OcrPrefetchEntry;
+}
+interface QueuedSourceItem {
+  member: FamilyMember;
+  source: HealthSource;
 }
 
 function getOcrParallelLimits(): {
@@ -420,6 +427,14 @@ function estimatePrefetchFileBytes(file: File): number {
   const isImage =
     file.type.startsWith('image/') || /\.(jpe?g|png|webp|heic|heif)$/i.test(file.name);
   return isImage ? Math.min(file.size, 1.5 * 1024 * 1024) : file.size;
+}
+
+function estimatePrefetchJobBytes(job: OcrPrefetchJob): number {
+  if (job.file) return estimatePrefetchFileBytes(job.file);
+  if (typeof job.estimatedBytes === 'number' && job.estimatedBytes > 0) {
+    return job.estimatedBytes;
+  }
+  return 1024 * 1024;
 }
 
 function createOcrPrefetchEntry(): OcrPrefetchEntry {
@@ -1100,6 +1115,7 @@ export function HealthDashboard({
   const [showGoogleCalendarSyncModal, setShowGoogleCalendarSyncModal] = useState(false);
   const [isRefining, setIsRefining] = useState(false);
   const [uploadQueue, setUploadQueue] = useState<File[]>([]);
+  const [sourceQueue, setSourceQueue] = useState<QueuedSourceItem[]>([]);
   const [queueStatus, setQueueStatus] = useState<{ current: number; total: number } | null>(null);
   const queueStatusRef = useRef<{ current: number; total: number } | null>(null);
   const batchFailureCountRef = useRef(0);
@@ -1177,6 +1193,7 @@ export function HealthDashboard({
   );
   const selectedMemberIdRef = useRef<string>(selectedMemberId);
   const uploadQueueRef = useRef<File[]>([]);
+  const sourceQueueRef = useRef<QueuedSourceItem[]>([]);
   const pendingUploadIdsRef = useRef<Array<string | undefined>>([]);
   const processingPendingUploadIdsRef = useRef(new Set<string>());
   const queueOcrPrefetchEntriesRef = useRef(new Map<string, OcrPrefetchEntry>());
@@ -1369,19 +1386,25 @@ export function HealthDashboard({
             targetMember,
             currentProfile.timeline,
           );
-          const originalIds = new Set(currentProfile.timeline.map((event) => event.id));
+          const originalEventsMap = new Map(currentProfile.timeline.map((event) => [event.id, event]));
           const proposedIds = organizedTimeline.map((event) => event.id);
           if (
-            organizedTimeline.length !== originalIds.size ||
-            new Set(proposedIds).size !== originalIds.size ||
-            proposedIds.some((id) => !originalIds.has(id))
+            organizedTimeline.length !== originalEventsMap.size ||
+            new Set(proposedIds).size !== originalEventsMap.size ||
+            proposedIds.some((id) => !originalEventsMap.has(id))
           ) {
             throw new Error('AI trả về danh sách sự kiện không khớp hồ sơ gốc; chưa ghi đè dữ liệu.');
           }
+          const preservedTimeline = organizedTimeline.map((organizedEvent) =>
+            preserveOrganizedEventClinicalData(
+              originalEventsMap.get(organizedEvent.id)!,
+              organizedEvent,
+            ),
+          );
 
           const pipelineNow = new Date().toISOString();
           const consolidatedAfterAi = consolidateProfileWithTombstones(
-            { ...currentProfile, timeline: organizedTimeline },
+            { ...currentProfile, timeline: preservedTimeline },
             pipelineNow,
           );
           const refinedProfile = consolidatedAfterAi.profile;
@@ -1489,28 +1512,35 @@ export function HealthDashboard({
       const reservedBytes = reservesActiveFileSlot ? activeQueuePrimaryFileSizeRef.current : 0;
       const availableJobIndex = queueOcrPrefetchJobsRef.current.findIndex(
         (job) =>
-          activeQueueOcrPrefetchBytesRef.current + reservedBytes + estimatePrefetchFileBytes(job.file) <=
+          activeQueueOcrPrefetchBytesRef.current + reservedBytes + estimatePrefetchJobBytes(job) <=
           maxParallelBytes,
       );
       if (availableJobIndex < 0) break;
       const [job] = queueOcrPrefetchJobsRef.current.splice(availableJobIndex, 1);
       if (job.entry.controller.signal.aborted) continue;
 
-      let trackedBytes = estimatePrefetchFileBytes(job.file);
+      let trackedBytes = estimatePrefetchJobBytes(job);
       activeQueueOcrPrefetchesRef.current++;
       activeQueueOcrPrefetchBytesRef.current += trackedBytes;
 
       void (async () => {
-        let preparedFile = job.file;
-        try {
-          if (job.file.type.includes('pdf') || job.file.name.toLowerCase().endsWith('.pdf')) {
-            const compressed = await compressPdfIfNeeded(job.file);
-            preparedFile = compressed.file;
-          } else {
-            preparedFile = await compressImageIfNeeded(job.file);
-          }
-        } catch {
+        let preparedFile: File;
+        if (job.file) {
           preparedFile = job.file;
+          try {
+            if (job.file.type.includes('pdf') || job.file.name.toLowerCase().endsWith('.pdf')) {
+              const compressed = await compressPdfIfNeeded(job.file);
+              preparedFile = compressed.file;
+            } else {
+              preparedFile = await compressImageIfNeeded(job.file);
+            }
+          } catch {
+            preparedFile = job.file;
+          }
+        } else if (job.loadFile) {
+          preparedFile = await job.loadFile(job.entry.controller.signal);
+        } else {
+          throw new Error('Không tìm thấy dữ liệu tệp để xử lý OCR.');
         }
         job.entry.processedFile = preparedFile;
         const delta = preparedFile.size - trackedBytes;
@@ -1563,6 +1593,26 @@ export function HealthDashboard({
     }
     drainQueueOcrPrefetchJobs();
   }
+  function startSourceQueueOcrPrefetch(
+    items: QueuedSourceItem[],
+    runId: number,
+    isAutoDetect: boolean,
+  ) {
+    for (const [index, item] of items.slice(1).entries()) {
+      const itemToken = `${runId}:${index + 2}`;
+      const entry = createOcrPrefetchEntry();
+      queueOcrPrefetchEntriesRef.current.set(itemToken, entry);
+      queueOcrPrefetchJobsRef.current.push({
+        itemToken,
+        loadFile: (signal) => loadExistingSourceAsFile(item.source, signal),
+        estimatedBytes: item.source.fileSize || 1024 * 1024,
+        member: item.member,
+        isAutoDetect,
+        entry,
+      });
+    }
+    drainQueueOcrPrefetchJobs();
+  }
   function cancelPrefetchedOcr(itemToken: string) {
     const entry = queueOcrPrefetchEntriesRef.current.get(itemToken);
     if (!entry) return;
@@ -1600,6 +1650,7 @@ export function HealthDashboard({
     activeQueueItemTokenRef.current = null;
 
     const queue = uploadQueueRef.current;
+    const remainingSourceQueue = sourceQueueRef.current;
     const currentStatus = queueStatusRef.current;
     if (!currentStatus) return;
 
@@ -1637,6 +1688,33 @@ export function HealthDashboard({
         pendingUploadId,
         queueContext: nextQueueContext,
       });
+    } else if (remainingSourceQueue.length > 0) {
+      const [nextItem, ...restSources] = remainingSourceQueue;
+      sourceQueueRef.current = restSources;
+      setSourceQueue(restSources);
+      const nextCurrent = currentStatus.current + 1;
+      const nextStatus = { current: nextCurrent, total: currentStatus.total };
+      updateQueueStatus(nextStatus);
+      activeQueuePrimaryFileSizeRef.current = nextItem.source.fileSize || 0;
+      drainQueueOcrPrefetchJobs();
+      const nextItemToken = `${expectedContext.runId}:${nextCurrent}`;
+      activeQueueItemTokenRef.current = nextItemToken;
+      const nextQueueContext: QueueItemContext = {
+        runId: expectedContext.runId,
+        itemToken: nextItemToken,
+      };
+      digitizationLogger.log(
+        'info',
+        'queue_advance',
+        `Hàng đợi OCR chuyển sang tệp ${nextCurrent}/${currentStatus.total}: "${nextItem.source.fileName}"`,
+        { index: nextCurrent, total: currentStatus.total, fileName: nextItem.source.fileName, memberId: nextItem.member.id },
+      );
+      showToast(
+        `Đang xử lý OCR tệp ${nextCurrent}/${currentStatus.total} (${nextItem.source.fileName})...`,
+        'info',
+      );
+      notifyBatchProgress(nextItem.source.fileName, nextItem.member.name, 'Chuẩn bị OCR');
+      void beginExistingSourceOcr(nextItem.member, nextItem.source, nextQueueContext);
     } else {
       const finalTotal = currentStatus.total || 1;
       const failedCount = batchFailureCountRef.current;
@@ -1645,8 +1723,10 @@ export function HealthDashboard({
       updatedQueueMemberIdsRef.current.clear();
       cancelAllQueueOcrPrefetches();
       uploadQueueRef.current = [];
+      sourceQueueRef.current = [];
       pendingUploadIdsRef.current = [];
       setUploadQueue([]);
+      setSourceQueue([]);
       activeQueueRunIdRef.current = null;
       activeQueueItemTokenRef.current = null;
       completedQueueTokensRef.current.clear();
@@ -1904,6 +1984,228 @@ export function HealthDashboard({
       pendingUploadId: firstPendingId,
       queueContext: firstQueueContext,
     });
+  }
+  async function loadExistingSourceAsFile(
+    source: HealthSource,
+    signal?: AbortSignal,
+  ): Promise<File> {
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new Error('Người dùng đã dừng tác vụ OCR.');
+    }
+    let rawFile: File;
+    if (source.driveFileId.startsWith('local_file_')) {
+      rawFile = await fileFromLocalSource(
+        source.driveFileId,
+        offlineOwnerKey || 'apk-local-device',
+      );
+    } else {
+      const token = await getValidGoogleAccessToken();
+      if (!token) {
+        throw new Error('Phiên Google Drive đã hết hạn hoặc chưa được cấp quyền.');
+      }
+      const response = await fetch(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(source.driveFileId)}?alt=media&supportsAllDrives=true`,
+        {
+          headers: { Authorization: `Bearer ${token}` },
+          signal,
+        },
+      );
+      if (!response.ok) {
+        throw new Error(`Không thể tải tệp từ Google Drive (HTTP ${response.status}).`);
+      }
+      const blob = await response.blob();
+      rawFile = new File([blob], source.fileName, {
+        type: source.mimeType || blob.type || 'application/octet-stream',
+      });
+    }
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new Error('Người dùng đã dừng tác vụ OCR.');
+    }
+    if (rawFile.size > MAX_UPLOAD_BYTES) {
+      throw new Error('Tệp vượt quá giới hạn cho phép 30 MB.');
+    }
+    try {
+      if (rawFile.type.includes('pdf') || rawFile.name.toLowerCase().endsWith('.pdf')) {
+        const compressed = await compressPdfIfNeeded(rawFile);
+        return compressed.file;
+      }
+      return await compressImageIfNeeded(rawFile);
+    } catch {
+      return rawFile;
+    }
+  }
+  async function beginExistingSourceOcr(
+    member: FamilyMember,
+    source: HealthSource,
+    queueContext: QueueItemContext,
+  ): Promise<void> {
+    if (
+      activeQueueRunIdRef.current !== queueContext.runId ||
+      activeQueueItemTokenRef.current !== queueContext.itemToken
+    ) {
+      return;
+    }
+    const prefetchEntry = queueOcrPrefetchEntriesRef.current.get(queueContext.itemToken);
+    const opToken = queueContext.itemToken;
+    const ocrController = startActiveOcrController();
+    beginUploadOp(opToken);
+    setDigitizationError('');
+    setTrackerState({
+      isOpen: false,
+      file: new File([], source.fileName, {
+        type: source.mimeType || 'application/octet-stream',
+      }),
+      memberId: member.id,
+      step: 'reading_document',
+      progressPercent: 15,
+      progressMessage: `Đang tải và số hóa OCR "${source.fileName}"...`,
+      driveFile: {
+        id: source.driveFileId,
+        name: source.fileName,
+        mimeType: source.mimeType,
+        createdTime: source.uploadedAt,
+      },
+      modelUsed: 'gemini-3.5-flash-lite',
+      partialExtracted: {},
+      error: null,
+      totalPages: source.totalPages,
+      processedPages: 0,
+      queueContext,
+    });
+    notifyBatchProgress(source.fileName, member.name, 'Đang tải tài liệu', 15);
+    try {
+      const file = prefetchEntry
+        ? prefetchEntry.processedFile ||
+          new File([], source.fileName, {
+            type: source.mimeType || 'application/octet-stream',
+          })
+        : await loadExistingSourceAsFile(source, ocrController.signal);
+      if (ocrController.signal.aborted) {
+        return;
+      }
+      setTrackerState((prev) => ({
+        ...prev,
+        file,
+        progressPercent: prefetchEntry ? 45 : 30,
+        progressMessage: `Đang chạy AI OCR cho "${source.fileName}"...`,
+      }));
+      notifyBatchProgress(source.fileName, member.name, 'Đang quét OCR', prefetchEntry ? 45 : 30);
+      await runDocumentExtraction(
+        file,
+        member,
+        source.driveFileId,
+        undefined,
+        queueContext,
+        prefetchEntry?.promise,
+        ocrController.signal,
+      );
+    } catch (error) {
+      if (isOcrCancelledError(error, ocrController.signal)) {
+        setTrackerState((prev) => ({
+          ...prev,
+          isOpen: false,
+          error: null,
+          progressMessage: 'Đã dừng tác vụ OCR.',
+        }));
+      } else {
+        batchFailureCountRef.current += 1;
+        const msg = error instanceof Error ? error.message : 'Không thể tải hoặc số hóa tài liệu.';
+        persistOcrRecoveryJob(source.driveFileId, 'interrupted', 15, source.fileName);
+        showToast(`Lỗi OCR "${source.fileName}": ${msg}`, 'error');
+        setTrackerState((prev) => ({
+          ...prev,
+          step: 'error',
+          progressMessage: 'Lỗi trong quá trình xử lý',
+          error: msg,
+        }));
+        if (
+          activeQueueRunIdRef.current === queueContext.runId &&
+          activeQueueItemTokenRef.current === queueContext.itemToken &&
+          queueStatusRef.current !== null
+        ) {
+          queueErrorAdvanceTimerRef.current = window.setTimeout(() => {
+            setTrackerState((prev) => ({ ...prev, isOpen: false }));
+            processNextInQueue(queueContext);
+          }, 1200);
+        }
+      }
+    } finally {
+      clearActiveOcrController(ocrController);
+      endUploadOp(opToken);
+    }
+  }
+  async function startMemberSourcesOcrQueue(
+    items: QueuedSourceItem[],
+    scopedMember?: FamilyMember,
+  ): Promise<void> {
+    if (items.length === 0) return;
+    if (
+      queueStatusRef.current ||
+      activeQueueRunIdRef.current !== null ||
+      isUploadingRef.current
+    ) {
+      showToast('Đang có hàng đợi xử lý tài liệu chạy. Hãy đợi hoàn tất hoặc bấm "Dừng xử lý".', 'info');
+      return;
+    }
+    const hasRemoteDriveSource = items.some(
+      (item) => !item.source.driveFileId.startsWith('local_file_'),
+    );
+    const isOnlineNow = typeof navigator === 'undefined' || navigator.onLine;
+    if (hasRemoteDriveSource && (!driveAuthorized || !isOnlineNow)) {
+      showToast(
+        !isOnlineNow
+          ? 'Không có kết nối mạng để tải tài liệu từ Google Drive để OCR.'
+          : 'Hãy kết nối Google Drive trước khi OCR các tài liệu lưu trên Drive.',
+        'error',
+      );
+      return;
+    }
+    if (queueErrorAdvanceTimerRef.current !== null) {
+      window.clearTimeout(queueErrorAdvanceTimerRef.current);
+      queueErrorAdvanceTimerRef.current = null;
+    }
+    const runId = Date.now();
+    const firstItemToken = `${runId}:1`;
+    activeQueueRunIdRef.current = runId;
+    activeQueueItemTokenRef.current = firstItemToken;
+    completedQueueTokensRef.current.clear();
+    updatedQueueMemberIdsRef.current.clear();
+    const firstQueueContext: QueueItemContext = { runId, itemToken: firstItemToken };
+    const [firstItem, ...remainingItems] = items;
+    uploadQueueRef.current = [];
+    pendingUploadIdsRef.current = [];
+    setUploadQueue([]);
+    sourceQueueRef.current = remainingItems;
+    setSourceQueue(remainingItems);
+    updatePickedMemberIdForBatch(scopedMember?.id);
+    batchStagingMemberIdRef.current = scopedMember?.id || firstItem.member.id;
+    activeQueuePrimaryFileSizeRef.current = firstItem.source.fileSize || 0;
+    batchFailureCountRef.current = 0;
+    queueStartedAtRef.current = Date.now();
+    setQueueElapsedSeconds(0);
+    updateQueueStatus({ current: 1, total: items.length });
+
+    const isAutoDetect = !scopedMember;
+    showToast(
+      scopedMember
+        ? `Đã xếp ${items.length} tài liệu của ${scopedMember.name}; bắt đầu OCR theo hàng đợi.`
+        : `Đã xếp ${items.length} tài liệu; bắt đầu OCR theo hàng đợi.`,
+      'info',
+    );
+    void requestNotificationPermission();
+    void updateBatchNotificationProgress({
+      current: 1,
+      total: items.length,
+      fileName: firstItem.source.fileName,
+      memberName: scopedMember?.name || firstItem.member.name,
+      phase: 'Chuẩn bị OCR',
+    });
+    startSourceQueueOcrPrefetch(items, runId, isAutoDetect);
+    void beginExistingSourceOcr(firstItem.member, firstItem.source, firstQueueContext);
   }
   async function getPendingUpload(operationId: string): Promise<PendingUpload | undefined> {
     if (!supportsDurableOfflineQueue() || !offlineOwnerKey) return undefined;
@@ -2568,7 +2870,9 @@ export function HealthDashboard({
       setPendingLocalUploadCount(0);
       setPendingUploadFiles([]);
       setUploadQueue([]);
+      setSourceQueue([]);
       uploadQueueRef.current = [];
+      sourceQueueRef.current = [];
       pendingUploadIdsRef.current = [];
       setChatMessages([]);
       setChatInput('');
@@ -4675,7 +4979,9 @@ export function HealthDashboard({
           updateQueueStatus(null);
           batchStagingMemberIdRef.current = undefined;
           setUploadQueue([]);
+          setSourceQueue([]);
           uploadQueueRef.current = [];
+          sourceQueueRef.current = [];
           pendingUploadIdsRef.current = [];
           endUploadOp(opToken);
           return;
@@ -4688,7 +4994,9 @@ export function HealthDashboard({
         updateQueueStatus(null);
         batchStagingMemberIdRef.current = undefined;
         setUploadQueue([]);
+        setSourceQueue([]);
         uploadQueueRef.current = [];
+        sourceQueueRef.current = [];
         pendingUploadIdsRef.current = [];
         endUploadOp(opToken);
         return;
@@ -5237,6 +5545,7 @@ export function HealthDashboard({
         activeQueueRunIdRef.current !== null ||
         activeUploadOpRef.current !== null ||
         uploadQueueRef.current.length > 0 ||
+        sourceQueueRef.current.length > 0 ||
         processingPendingUploadIdsRef.current.size > 0 ||
         (typeof navigator !== 'undefined' && !navigator.onLine)
       ) return;
@@ -5290,7 +5599,7 @@ export function HealthDashboard({
       window.removeEventListener('online', onOnline);
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [driveAuthorized, isUploading, uploadQueue.length, userEmail, workspace?.rootFolderId, showToast]);
+  }, [driveAuthorized, isUploading, uploadQueue.length, sourceQueue.length, userEmail, workspace?.rootFolderId, showToast]);
   function applyExtractionProgress(update: ExtractionProgressUpdate) {
     setTrackerState((prev) => {
       const nextStep: TrackerStep =
@@ -6213,6 +6522,9 @@ export function HealthDashboard({
       facility: extracted.facility,
       doctorName: extracted.doctorName,
       customCategory: extracted.customCategory,
+      ...(extracted.patientInfo ? { patientInfo: extracted.patientInfo } : {}),
+      ...(extracted.labMetadata ? { labMetadata: extracted.labMetadata } : {}),
+      ...(extracted.vitals ? { vitals: extracted.vitals } : {}),
       physicalExam: extracted.physicalExam,
       diagnoses: extracted.diagnoses || [],
       medications: extracted.medications || [],
@@ -6220,6 +6532,7 @@ export function HealthDashboard({
       imagingResults: extracted.imagingResults || [],
       vaccinations: extracted.vaccinations || [],
       hospitalization: cleanHospitalizationRecord(extracted.hospitalization),
+      ...(extracted.recommendations?.length ? { recommendations: extracted.recommendations } : {}),
       advice: extracted.advice,
       nextFollowUp: extracted.nextFollowUp,
       notes: extracted.notes,
@@ -6381,8 +6694,10 @@ export function HealthDashboard({
     setIsUploading(false);
     processingPendingUploadIdsRef.current.clear();
     uploadQueueRef.current = [];
+    sourceQueueRef.current = [];
     pendingUploadIdsRef.current = [];
     setUploadQueue([]);
+    setSourceQueue([]);
     updateQueueStatus(null);
     updatePickedMemberIdForBatch(undefined);
     batchStagingMemberIdRef.current = undefined;
@@ -6973,6 +7288,9 @@ export function HealthDashboard({
       facility: String(form.get('facility') || '').trim() || undefined,
       doctorName: extracted.doctorName,
       customCategory: extracted.customCategory,
+      ...(extracted.patientInfo ? { patientInfo: extracted.patientInfo } : {}),
+      ...(extracted.labMetadata ? { labMetadata: extracted.labMetadata } : {}),
+      ...(extracted.vitals ? { vitals: extracted.vitals } : {}),
       physicalExam: extracted.physicalExam,
       diagnoses: splitLines(String(form.get('diagnoses') || '')),
       medications: parseMedicationLines(String(form.get('medications') || '')),
@@ -6980,6 +7298,7 @@ export function HealthDashboard({
       imagingResults: extracted.imagingResults || [],
       vaccinations: extracted.vaccinations || [],
       hospitalization: cleanHospitalizationRecord(extracted.hospitalization),
+      ...(extracted.recommendations?.length ? { recommendations: extracted.recommendations } : {}),
       advice: String(form.get('advice') || '').trim() || undefined,
       nextFollowUp: String(form.get('nextFollowUp') || '').trim() || undefined,
       notes: String(form.get('notes') || '').trim() || undefined,
@@ -7547,9 +7866,15 @@ export function HealthDashboard({
       ) {
         throw new Error('AI trả về danh sách sự kiện không khớp hồ sơ gốc. Không có dữ liệu nào được thay đổi.');
       }
+      const preservedTimeline = organizedTimeline.map((organizedEvent) =>
+        preserveOrganizedEventClinicalData(
+          currentEvents.get(organizedEvent.id)!,
+          organizedEvent,
+        ),
+      );
       const refineNow = new Date().toISOString();
       const { profile: updatedProfile, mergedCount } = consolidateProfileWithTombstones(
-        { ...selectedProfile, timeline: organizedTimeline },
+        { ...selectedProfile, timeline: preservedTimeline },
         refineNow,
       );
       const saved = await saveHealthProfile(selectedMember.profileFileId, updatedProfile);
@@ -8974,6 +9299,30 @@ export function HealthDashboard({
                                 )}
                               </div>
                             )}
+                            {(event.patientInfo?.fileId ||
+                              event.labMetadata?.samplingTime ||
+                              event.labMetadata?.reportTime ||
+                              (event.labMetadata?.analyzerDevices && event.labMetadata.analyzerDevices.length > 0)) && (
+                              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-0.5 text-[11px] text-slate-500">
+                                {event.patientInfo?.fileId && (
+                                  <span>
+                                    Mã HS: <strong className="text-slate-700">{event.patientInfo.fileId}</strong>
+                                  </span>
+                                )}
+                                {event.labMetadata?.samplingTime && (
+                                  <span className="inline-flex items-center gap-1">
+                                    <Clock className="w-3 h-3 text-slate-400 shrink-0" />
+                                    Lấy mẫu: {event.labMetadata.samplingTime}
+                                  </span>
+                                )}
+                                {event.labMetadata?.reportTime && (
+                                  <span>Trả KQ: {event.labMetadata.reportTime}</span>
+                                )}
+                                {event.labMetadata?.analyzerDevices && event.labMetadata.analyzerDevices.length > 0 && (
+                                  <span>Thiết bị: {event.labMetadata.analyzerDevices.join(', ')}</span>
+                                )}
+                              </div>
+                            )}
                           </div>
                           {/* Diagnoses List */}
                           {event.diagnoses.length > 0 && (
@@ -9181,6 +9530,16 @@ export function HealthDashboard({
                                       <HighlightedKeywordText text={String(met.value)} keyword={timelineKeyword} />
                                     </strong>{' '}
                                     <HighlightedKeywordText text={met.unit} keyword={timelineKeyword} />
+                                    {met.secondaryValue !== undefined && met.secondaryValue !== '' && (
+                                      <span className="ml-1 text-[11px] font-medium opacity-85">
+                                        (
+                                        <HighlightedKeywordText
+                                          text={`${met.secondaryValue}${met.secondaryUnit ? ` ${met.secondaryUnit}` : ''}`}
+                                          keyword={timelineKeyword}
+                                        />
+                                        )
+                                      </span>
+                                    )}
                                     {isWarning && met.refRange ? (
                                       <span className="ml-1 text-[11px] font-normal opacity-80">
                                         (<HighlightedKeywordText text={met.refRange} keyword={timelineKeyword} />)
@@ -9403,32 +9762,50 @@ export function HealthDashboard({
                               </div>
                             );
                           })()}
-                          {/* Doctor's Advice, Notes & Next Follow-up */}
-                          {(event.advice || event.notes || event.nextFollowUp) && (
-                            <div className="pt-2 border-t border-slate-100 text-xs space-y-1">
-                              {event.advice && (
-                                <p className="text-slate-700 break-words">
-                                  <strong>Lời dặn:</strong>{' '}
-                                  <HighlightedKeywordText text={event.advice} keyword={timelineKeyword} />
-                                </p>
-                              )}
-                              {event.notes && (
-                                <p className="text-slate-600 break-words">
-                                  <strong>Ghi chú:</strong>{' '}
-                                  <HighlightedKeywordText text={event.notes} keyword={timelineKeyword} />
-                                </p>
-                              )}
-                              {event.nextFollowUp && (
-                                <div className="font-semibold text-amber-800 flex items-center gap-1.5">
-                                  <Calendar className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                                  <span>
-                                    Hẹn tái khám:{' '}
-                                    <HighlightedKeywordText text={formatDateVN(event.nextFollowUp)} keyword={timelineKeyword} />
-                                  </span>
-                                </div>
-                              )}
-                            </div>
-                          )}
+                          {/* Doctor's Advice, Recommendations, Notes & Next Follow-up */}
+                          {(event.advice || (event.recommendations && event.recommendations.length > 0) || event.notes || event.nextFollowUp) && (() => {
+                            const adviceNorm = (event.advice || '').trim().toLowerCase();
+                            const extraRecommendations = (event.recommendations || []).filter(
+                              (rec) => rec.trim() && !adviceNorm.includes(rec.trim().toLowerCase()),
+                            );
+                            return (
+                              <div className="pt-2 border-t border-slate-100 text-xs space-y-1">
+                                {event.advice && (
+                                  <p className="text-slate-700 break-words whitespace-pre-line">
+                                    <strong>Lời dặn:</strong>{' '}
+                                    <HighlightedKeywordText text={event.advice} keyword={timelineKeyword} />
+                                  </p>
+                                )}
+                                {extraRecommendations.length > 0 && (
+                                  <div className="text-slate-700 break-words">
+                                    <strong>Khuyến nghị & theo dõi:</strong>
+                                    <ul className="list-disc pl-4 mt-0.5 space-y-0.5">
+                                      {extraRecommendations.map((rec, recIdx) => (
+                                        <li key={recIdx}>
+                                          <HighlightedKeywordText text={rec} keyword={timelineKeyword} />
+                                        </li>
+                                      ))}
+                                    </ul>
+                                  </div>
+                                )}
+                                {event.notes && (
+                                  <p className="text-slate-600 break-words">
+                                    <strong>Ghi chú:</strong>{' '}
+                                    <HighlightedKeywordText text={event.notes} keyword={timelineKeyword} />
+                                  </p>
+                                )}
+                                {event.nextFollowUp && (
+                                  <div className="font-semibold text-amber-800 flex items-center gap-1.5">
+                                    <Calendar className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                                    <span>
+                                      Hẹn tái khám:{' '}
+                                      <HighlightedKeywordText text={formatDateVN(event.nextFollowUp)} keyword={timelineKeyword} />
+                                    </span>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })()}
                         </div>
                       );
                     })
@@ -9913,15 +10290,15 @@ export function HealthDashboard({
               {/* Status Details Row */}
               <div className="grid grid-cols-2 gap-2 py-1.5 px-3 bg-slate-50 rounded-2xl border border-slate-200 text-[11px]">
                 <div className="text-slate-600 font-medium truncate">
-                  <span className="text-slate-500 font-normal">Trang xử lý: </span>
-                  <span className="text-emerald-700 font-bold">
-                    {trackerState.processedPages || 1}/{trackerState.totalPages || 1}
+                  <span className="text-slate-500 font-normal">Tài liệu: </span>
+                  <span className="text-emerald-700 font-bold tabular-nums">
+                    {queueStatus.current}/{queueStatus.total}
                   </span>
                 </div>
                 <div className="text-slate-600 font-medium truncate text-right">
                   <span className="text-slate-500 font-normal">Tiếp theo: </span>
                   <span className="text-slate-800 font-semibold truncate">
-                    {uploadQueue.length > 0 ? uploadQueue[0].name : 'Hoàn tất...'}
+                    {uploadQueue[0]?.name || sourceQueue[0]?.source.fileName || 'Hoàn tất...'}
                   </span>
                 </div>
               </div>
@@ -10241,8 +10618,6 @@ export function HealthDashboard({
           modelUsed={trackerState.modelUsed}
           partialExtracted={trackerState.partialExtracted}
           error={trackerState.error}
-          totalPages={trackerState.totalPages}
-          processedPages={trackerState.processedPages}
           onReview={() => {
             if (trackerState.driveFile) {
               setDigitizationDraft({
@@ -10347,11 +10722,7 @@ export function HealthDashboard({
         localOwnerKey={offlineOwnerKey || 'apk-local-device'}
         isBatchBusy={Boolean(queueStatus) || isUploading}
         onClose={() => setShowRawFilesModal(false)}
-        onRefreshWorkspace={async () => {
-          if (workspace) {
-            await reloadProfiles(workspace);
-          }
-        }}
+        onRunOcrForAllSources={startMemberSourcesOcrQueue}
         onCancelOcr={handleCancelActiveOcr}
         onRunOcrForSource={async (member, source) => {
           if (queueStatusRef.current || activeQueueRunIdRef.current !== null || isUploadingRef.current) {
@@ -10995,7 +11366,7 @@ function parseMetricLines(
   const sourceByIdentity = new Map<string, HealthEvent['metrics'][number]>();
   for (const src of sourceMetrics) {
     if (!src?.name) continue;
-    const stdKey = standardizeMetricKey(src.standardKey || src.name, src.unit || '', src.name);
+    const stdKey = standardizeMetricKey(src.standardKey || src.name, src.unit || '', src.name, src.category || '');
     if (stdKey) sourceByIdentity.set(stdKey, src);
     sourceByIdentity.set(sanitizeMetricName(src.name).toLowerCase(), src);
   }
@@ -11006,21 +11377,31 @@ function parseMetricLines(
       if (!name || !rawValue) return [];
       const cleanedName = sanitizeMetricName(name);
       const numericCandidate = rawValue.replace(',', '.');
-      const parsedNum = Number(numericCandidate);
+      const parsedNum = /^-?\d+(?:\.\d+)?$/.test(numericCandidate) ? Number(numericCandidate) : Number.NaN;
       const metricValue: number | string = Number.isFinite(parsedNum) ? parsedNum : rawValue.trim();
       const matchedSource =
         sourceByIdentity.get(standardizeMetricKey(cleanedName, unit || '', cleanedName)) ||
         sourceByIdentity.get(cleanedName.toLowerCase());
+      const sameValue = Boolean(matchedSource && String(metricValue) === String(matchedSource.value));
       return [{
+        ...(matchedSource?.category ? { category: matchedSource.category } : {}),
         name: cleanedName,
         ...(matchedSource?.standardKey ? { standardKey: matchedSource.standardKey } : {}),
         value: metricValue,
         unit: unit || matchedSource?.unit || '',
+        ...(sameValue && matchedSource?.secondaryValue !== undefined
+          ? { secondaryValue: matchedSource.secondaryValue }
+          : {}),
+        ...(sameValue && matchedSource?.secondaryUnit ? { secondaryUnit: matchedSource.secondaryUnit } : {}),
         ...(explicitRefRange || matchedSource?.refRange
           ? { refRange: explicitRefRange || matchedSource?.refRange }
           : {}),
-        ...(matchedSource?.status && String(metricValue) === String(matchedSource.value)
-          ? { status: matchedSource.status }
+        ...(sameValue && matchedSource?.status ? { status: matchedSource.status } : {}),
+        ...(sameValue && matchedSource?.interpretationNote
+          ? { interpretationNote: matchedSource.interpretationNote }
+          : {}),
+        ...(sameValue && matchedSource?.needsAttention !== undefined
+          ? { needsAttention: matchedSource.needsAttention }
           : {}),
       }];
     });

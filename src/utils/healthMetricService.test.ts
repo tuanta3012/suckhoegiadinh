@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { HealthEvent, HealthMetric } from '../types';
-import { standardizeMetricKey } from './healthRecordService';
+import { parseRobustJson, standardizeMetricKey } from './healthRecordService';
 import {
   buildHealthMetricChartData,
   extractAbnormalHealthMetricOptions,
@@ -476,5 +476,147 @@ describe('Overview vital signs (height, weight, blood pressure)', () => {
 
     expect(abnormal).toEqual([]);
     expect(normal).toHaveLength(2);
+  });
+
+  it('deduplicates Bilirubin Indirect and Urine SG variants into single pills while aggregating every timeline point', () => {
+    expect(standardizeMetricKey('Xét nghiệm Bilirubin gián tiếp (Huyết thanh)', 'µmol/L', 'Xét nghiệm Bilirubin gián tiếp (Huyết thanh)')).toBe('BILIRUBIN_INDIRECT');
+    expect(standardizeMetricKey('I-Bil', 'µmol/L', 'Bilirubin G.T')).toBe('BILIRUBIN_INDIRECT');
+    expect(standardizeMetricKey('SG', '', 'Tỉ Trọng (SG)')).toBe('URINE_SG');
+
+    const timeline: HealthEvent[] = [
+      makeEvent('15/05/2025', [
+        {
+          name: 'Xét nghiệm Bilirubin gián tiếp (Huyết thanh)',
+          standardKey: 'XET_NGHIEM_BILIRUBIN_GT',
+          value: 3.1,
+          unit: 'µmol/L',
+          refRange: '3.4 - 13.7',
+        },
+        {
+          name: 'Tỉ Trọng (SG)',
+          standardKey: 'SG',
+          value: 1.032,
+          unit: '',
+          refRange: '1.005 - 1.030',
+        },
+      ], '2026-11-29T10:00:00.000Z'),
+      makeEvent('2026-11-29', [
+        {
+          // NFD accented variant that visually renders identically to NFC
+          name: 'Bilirubin Gián Tiếp'.normalize('NFD'),
+          standardKey: 'BILIRUBIN_INDIRECT',
+          value: 6.0,
+          unit: 'µmol/L',
+          refRange: '3.4 - 13.7',
+        },
+        {
+          name: 'Tỷ trọng nước tiểu (SG)',
+          standardKey: 'URINE_SG',
+          value: 1.02,
+          unit: '',
+          refRange: '1.005 - 1.030',
+        },
+      ], '2026-11-29T11:20:00.000Z'),
+    ];
+
+    const options = extractOverviewHealthMetricOptions(timeline, 'male');
+    expect(options).toEqual([
+      { key: 'BILIRUBIN_INDIRECT', label: 'Bilirubin Gián Tiếp' },
+      { key: 'URINE_SG', label: 'Tỉ Trọng (SG)' },
+    ]);
+
+    expect(buildHealthMetricChartData(timeline, 'BILIRUBIN_INDIRECT')).toEqual([
+      { date: '2025-05-15', value: 3.1, unit: 'µmol/L', facility: '' },
+      { date: '2026-11-29', value: 6.0, unit: 'µmol/L', facility: '' },
+    ]);
+    expect(buildHealthMetricChartData(timeline, 'URINE_SG')).toEqual([
+      { date: '2025-05-15', value: 1.032, unit: '', facility: '' },
+      { date: '2026-11-29', value: 1.02, unit: '', facility: '' },
+    ]);
+  });
+
+  it('aggregates all timeline dates for unmapped metrics whose keys differ but display labels match', () => {
+    const timeline: HealthEvent[] = [
+      makeEvent('2025-03-10', [
+        {
+          name: 'Chỉ số đặc hiệu ABC [Huyết Thanh]',
+          standardKey: 'CHI_SO_DAC_HIEU_ABC_HUYET_THANH',
+          value: 14,
+          unit: 'U/L',
+          refRange: '0 - 10',
+        },
+      ]),
+      makeEvent('2026-03-10', [
+        {
+          name: 'Định lượng Chỉ số đặc hiệu ABC',
+          standardKey: 'DINH_LUONG_CHI_SO_DAC_HIEU_ABC',
+          value: 9,
+          unit: 'U/L',
+          refRange: '0 - 10',
+        },
+      ]),
+    ];
+
+    const options = extractAbnormalHealthMetricOptions(timeline, 'male');
+    expect(options).toHaveLength(1);
+    const chartPoints = buildHealthMetricChartData(timeline, options[0].key);
+    expect(chartPoints).toEqual([
+      { date: '2025-03-10', value: 14, unit: 'U/L', facility: '' },
+      { date: '2026-03-10', value: 9, unit: 'U/L', facility: '' },
+    ]);
+    const info = resolveHealthMetricDisplayInfo(options[0].key, timeline, 'male');
+    expect(info.normalRangeText).toBe('0 - 10 U/L');
+  });
+
+  it('classifies protective HBsAb > 1000 and in-range FT4 (with unit conversion) as normal while flagging AST = 55 (< 37)', () => {
+    const hbsabProtective: HealthMetric = {
+      name: 'HBsAb (Anti-HBs)',
+      standardKey: 'HBSAB',
+      value: '> 1000',
+      unit: 'mIU/mL',
+      refRange: '< 10: Âm tính; >= 10: Đạt ngưỡng bảo vệ',
+      status: 'Dương tính',
+    };
+    const ft4Normal: HealthMetric = {
+      name: 'FT4',
+      standardKey: 'FT4',
+      value: 13.05,
+      unit: 'pmol/L',
+      refRange: '9.01-19.05',
+      status: 'high',
+    };
+    const ft4Converted: HealthMetric = {
+      name: 'FT4',
+      standardKey: 'FT4',
+      value: 1.15,
+      unit: 'ng/dL',
+      refRange: '9.01-19.05 pmol/L',
+    };
+    const astElevated: HealthMetric = {
+      name: 'AST (GOT)',
+      standardKey: 'AST',
+      value: 55,
+      unit: 'U/L',
+      refRange: '< 37',
+    };
+
+    const { abnormal, normal } = partitionHealthMetricsForDisplay(
+      [hbsabProtective, ft4Normal, ft4Converted, astElevated],
+      'male',
+    );
+    expect(abnormal.map((item) => item.metric.name)).toEqual(['AST (GOT)']);
+    expect(normal.map((item) => item.metric.name)).toEqual([
+      'HBsAb (Anti-HBs)',
+      'FT4',
+      'FT4',
+    ]);
+  });
+
+  it('repairs truncated multi-page OCR JSON cleanly via parseRobustJson', () => {
+    const truncatedJson =
+      '{"title":"Phiếu xét nghiệm Diag","date":"2026-02-03","metrics":[{"name":"WBC","value":6.5,"unit":"10^9/L"},{"name":"RBC","value":4.8,"unit":"T/L"';
+    const parsed = parseRobustJson(truncatedJson) as { title?: string; metrics?: Array<{ name: string }> };
+    expect(parsed.title).toBe('Phiếu xét nghiệm Diag');
+    expect(parsed.metrics?.map((m) => m.name)).toEqual(['WBC', 'RBC']);
   });
 });

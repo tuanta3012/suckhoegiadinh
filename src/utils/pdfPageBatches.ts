@@ -8,9 +8,9 @@ export interface PdfPageBatch {
 
 export class PdfPageBatchError extends Error {}
 
-export const WHOLE_PDF_MAX_PAGES = 30;
+export const WHOLE_PDF_MAX_PAGES = 6;
 export const WHOLE_PDF_MAX_BASE64_CHARS = 18 * 1024 * 1024; // ~13.5 MB binary, safely under Gemini's 20 MB inline payload cap
-export const FALLBACK_MAX_BATCH_PAGES = 10;
+export const FALLBACK_MAX_BATCH_PAGES = 5;
 
 function base64ToUint8Array(base64: string): Uint8Array {
   const binaryString = atob(base64);

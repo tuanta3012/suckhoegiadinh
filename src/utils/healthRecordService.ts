@@ -43,9 +43,9 @@ const METRIC_STANDARDIZATION_MAP: Array<{
   { standardKey: 'HDL_C', aliases: ['hdl', 'hdl c', 'hdl cholesterol', 'hdl cholesterol c'] },
   { standardKey: 'LDL_C', aliases: ['ldl', 'ldl c', 'ldl cholesterol', 'ldl cholesterol c'] },
   { standardKey: 'TRIGLYCERID', aliases: ['triglycerid', 'triglyceride', 'triglycerides', 'triglycerid toan phan'] },
-  { standardKey: 'AST', aliases: ['ast', 'got', 'sgot', 'aspartate aminotransferase'] },
-  { standardKey: 'ALT', aliases: ['alt', 'gpt', 'sgpt', 'alanine aminotransferase'] },
-  { standardKey: 'GGT', aliases: ['ggt', 'gamma gt', 'gamma glutamyl transferase'] },
+  { standardKey: 'AST', aliases: ['ast', 'got', 'sgot', 'ast got', 'ast sgot', 'got ast', 'sgot ast', 'dinh luong ast', 'aspartate aminotransferase'] },
+  { standardKey: 'ALT', aliases: ['alt', 'gpt', 'sgpt', 'alt gpt', 'alt sgpt', 'gpt alt', 'sgpt alt', 'dinh luong alt', 'alanine aminotransferase'] },
+  { standardKey: 'GGT', aliases: ['ggt', 'gamma gt', 'dinh luong ggt', 'gamma glutamyl transferase'] },
   { standardKey: 'FT4', aliases: ['ft4', 'dinh luong ft4', 'free t4', 'free thyroxine', 'dinh luong free thyroxine', 'thyroxine tu do', 't4 tu do'] },
   { standardKey: 'FT3', aliases: ['ft3', 'dinh luong ft3', 'free t3', 'free triiodothyronine', 'triiodothyronine tu do', 't3 tu do'] },
   { standardKey: 'CA_ION', aliases: ['ca ion', 'canxi ion hoa', 'canxi ion', 'ionized calcium', 'ca2', 'ca 2'] },
@@ -61,9 +61,40 @@ const METRIC_STANDARDIZATION_MAP: Array<{
   { standardKey: 'CL', aliases: ['cl', 'clo', 'clorua', 'chloride', 'cl huyet thanh', 'dinh luong clo'] },
   { standardKey: 'BLOOD_GROUP', aliases: ['nhom mau', 'nhom mau abo', 'nhom mau he abo', 'nhom mau abo rhesus', 'nhom mau abo rh', 'blood group', 'blood type', 'abo'] },
   { standardKey: 'RH_FACTOR', aliases: ['rh', 'rhesus', 'rhesus factor', 'yeu to rh', 'yeu to rhesus', 'nhom mau rh', 'khang nguyen d', 'rh d', 'rhd'] },
-  { standardKey: 'HBSAB', aliases: ['hbsab', 'anti hbs', 'dinh luong hbsab', 'khang the viem gan b', 'anti hbs quantitative'] },
+  { standardKey: 'HBSAB', aliases: ['hbsab', 'hbs ab', 'anti hbs', 'anti hbsab', 'anti hbs ab', 'anti hbs ag', 'dinh luong hbsab', 'dinh luong anti hbs', 'khang the viem gan b', 'khang the hbs', 'anti hbs quantitative'] },
   { standardKey: 'HBSAG', aliases: ['hbsag', 'viem gan b hbsag', 'khang nguyen hbsag', 'hbsag qualitative', 'hbsag mien dich'] },
+  { standardKey: 'HCV_AB', aliases: ['anti hcv', 'hcv ab', 'khang the viem gan c', 'anti hcv qualitative'] },
   { standardKey: 'PCT', aliases: ['pct', 'the tich khoi tieu cau', 'plateletcrit', 'pct tieu cau'] },
+  { standardKey: 'RDW_CV', aliases: ['rdw cv', 'rdw', 'do phan bo hong cau', 'red cell distribution width'] },
+  { standardKey: 'RDW_SD', aliases: ['rdw sd', 'red cell distribution width sd'] },
+  { standardKey: 'PDW', aliases: ['pdw', 'do phan bo tieu cau', 'platelet distribution width'] },
+  { standardKey: 'NEU_PCT', aliases: ['neu pct', 'neut pct', 'ty le bach cau trung tinh', 'bach cau trung tinh pct', 'neutrophil pct', 'neutrophils pct'] },
+  { standardKey: 'LYM_PCT', aliases: ['lym pct', 'lymph pct', 'ty le bach cau lympho', 'lymphocytes pct'] },
+  { standardKey: 'MONO_PCT', aliases: ['mono pct', 'ty le bach cau mono', 'monocytes pct'] },
+  { standardKey: 'EOS_PCT', aliases: ['eos pct', 'ty le bach cau ai toan', 'eosinophils pct'] },
+  { standardKey: 'BASO_PCT', aliases: ['baso pct', 'ty le bach cau ai kiem', 'basophils pct'] },
+  { standardKey: 'BILIRUBIN_TOTAL', aliases: ['bilirubin toan phan', 'total bilirubin', 'tbil', 't bil', 'bilirubin tp', 'bilirubin t p', 'dinh luong bilirubin toan phan', 'dinh luong bilirubin tp', 'bilirubin total'] },
+  { standardKey: 'BILIRUBIN_DIRECT', aliases: ['bilirubin truc tiep', 'direct bilirubin', 'dbil', 'd bil', 'bilirubin tt', 'bilirubin t t', 'bilirubin lien hop', 'dinh luong bilirubin truc tiep', 'dinh luong bilirubin tt', 'bilirubin direct'] },
+  { standardKey: 'BILIRUBIN_INDIRECT', aliases: ['bilirubin gian tiep', 'indirect bilirubin', 'ibil', 'i bil', 'bilirubin gt', 'bilirubin g t', 'bilirubin tu do', 'dinh luong bilirubin gian tiep', 'dinh luong bilirubin gt', 'bilirubin indirect'] },
+  { standardKey: 'ALBUMIN', aliases: ['albumin', 'dinh luong albumin', 'serum albumin', 'alb'] },
+  { standardKey: 'GLOBULIN', aliases: ['globulin', 'dinh luong globulin', 'serum globulin'] },
+  { standardKey: 'A_G_RATIO', aliases: ['ty le a g', 'ti le a g', 'a g ratio', 'albumin globulin ratio'] },
+  { standardKey: 'PROTEIN_TOTAL', aliases: ['protein toan phan', 'total protein', 'dam toan phan', 'dinh luong protein toan phan'] },
+  { standardKey: 'CRP', aliases: ['crp', 'crp hs', 'hs crp', 'c reactive protein', 'dinh luong crp', 'dinh luong crp hs'] },
+  { standardKey: 'FERRITIN', aliases: ['ferritin', 'dinh luong ferritin', 'serum ferritin'] },
+  { standardKey: 'IRON', aliases: ['sat', 'sat huyet thanh', 'iron', 'serum iron', 'fe', 'dinh luong sat', 'dinh luong sat huyet thanh'] },
+  { standardKey: 'NON_HDL_C', aliases: ['non hdl', 'non hdl c', 'non hdl cholesterol', 'cholesterol khong hdl'] },
+  { standardKey: 'URINE_SG', aliases: ['ti trong', 'ty trong', 'ti trong sg', 'ty trong sg', 'ti trong nuoc tieu', 'ty trong nuoc tieu', 'specific gravity', 'urine sg', 'sg'] },
+  { standardKey: 'URINE_PH', aliases: ['ph nuoc tieu', 'do ph nuoc tieu', 'urine ph'] },
+  { standardKey: 'URINE_UBG', aliases: ['urobilinogen', 'ubg', 'uro', 'urobilinogen nuoc tieu', 'urine urobilinogen'] },
+  { standardKey: 'URINE_KET', aliases: ['ketone', 'ketones', 'xeton', 'the ceton', 'ket', 'ketone nuoc tieu', 'urine ketone'] },
+  { standardKey: 'URINE_BIL', aliases: ['bilirubin nuoc tieu', 'sac to mat nuoc tieu', 'urine bilirubin'] },
+  { standardKey: 'URINE_NIT', aliases: ['nitrit', 'nitrite', 'nit', 'nitrit nuoc tieu', 'urine nitrite'] },
+  { standardKey: 'URINE_PRO', aliases: ['protein nuoc tieu', 'dam nuoc tieu', 'urine protein'] },
+  { standardKey: 'URINE_GLU', aliases: ['glucose nuoc tieu', 'duong nuoc tieu', 'duong nieu', 'urine glucose'] },
+  { standardKey: 'URINE_LEU', aliases: ['bach cau nieu', 'bach cau nuoc tieu', 'leukocytes urine', 'urine leu'] },
+  { standardKey: 'URINE_BLOOD', aliases: ['mau nuoc tieu', 'hong cau nieu', 'urine blood', 'blood urine'] },
+  { standardKey: 'URINE_ASC', aliases: ['ascorbic acid', 'vitamin c nuoc tieu', 'urine asc'] },
 ];
 
 const METRIC_ALIAS_TO_KEY = new Map(
@@ -72,14 +103,24 @@ const METRIC_ALIAS_TO_KEY = new Map(
   ),
 );
 
+const METRIC_ALIAS_ENTRIES = Array.from(METRIC_ALIAS_TO_KEY.entries()).sort(
+  (left, right) => right[0].length - left[0].length,
+);
+
 function findCanonicalMetricKey(value: string): string | undefined {
   const normalized = normalizeMetricLabel(value);
   if (!normalized) return undefined;
   const exact = METRIC_ALIAS_TO_KEY.get(normalized);
   if (exact) return exact;
 
-  for (const [alias, standardKey] of METRIC_ALIAS_TO_KEY) {
-    // Prevent short ambiguous tokens (e.g. 'ca', 'na', 'k', 'cl') from prefix-matching unrelated tests like CA 72-4
+  const withoutParens = normalizeMetricLabel(value.replace(/\([^)]*\)/g, ' ').replace(/\[[^\]]*\]/g, ' '));
+  if (withoutParens) {
+    const exactStripped = METRIC_ALIAS_TO_KEY.get(withoutParens);
+    if (exactStripped) return exactStripped;
+  }
+
+  for (const [alias, standardKey] of METRIC_ALIAS_ENTRIES) {
+    // Prevent short ambiguous tokens (e.g. 'ca', 'na', 'k', 'cl', 'sg') from prefix/substring-matching unrelated tests like CA 72-4
     if (alias.length < 4 && !alias.includes(' ')) continue;
     if (
       standardKey === 'CALCIUM' &&
@@ -87,7 +128,25 @@ function findCanonicalMetricKey(value: string): string | undefined {
     ) {
       continue;
     }
-    if (normalized.startsWith(`${alias} `) || normalized.endsWith(` ${alias}`)) return standardKey;
+    if (
+      standardKey === 'ALBUMIN' &&
+      (normalized.includes('microalbumin') || /\bacr\b/.test(normalized) || normalized.includes('creatinin'))
+    ) {
+      continue;
+    }
+    if (
+      standardKey === 'CREATININ' &&
+      (normalized.includes('thanh thai') || normalized.includes('clearance') || normalized.includes('albumin') || /\bacr\b/.test(normalized))
+    ) {
+      continue;
+    }
+    if (
+      normalized.startsWith(`${alias} `) ||
+      normalized.endsWith(` ${alias}`) ||
+      (alias.length >= 6 && normalized.includes(` ${alias} `))
+    ) {
+      return standardKey;
+    }
   }
   return undefined;
 }
@@ -306,10 +365,16 @@ export function prepareDataForDeepDive(member: any, profile: any) {
  * Chuẩn hóa Key chỉ số xét nghiệm (StandardKey Normalization)
  * Giải quyết các biến thể hậu tố số đếm (NEU_1, LYM_1...) và phân định Máu vs Nước tiểu.
  */
-export function standardizeMetricKey(rawKey: string, unit: string, metricName: string = ''): string {
+export function standardizeMetricKey(
+  rawKey: string,
+  unit: string,
+  metricName: string = '',
+  category: string = '',
+): string {
   let key = rawKey.trim().toUpperCase();
   const lowerUnit = (unit || '').trim().toLowerCase();
   const normalizedName = normalizeMetricLabel(metricName || '');
+  const normalizedCategory = normalizeMetricLabel(category || '');
   const lowerName = (metricName || '').trim().toLowerCase();
   const compactKey = key.replace(/[_\s-]+/g, ' ').trim();
   const canonicalAliases: Record<string, string> = {
@@ -331,6 +396,10 @@ export function standardizeMetricKey(rawKey: string, unit: string, metricName: s
 
   const isUrineContext =
     key.startsWith('URINE_') ||
+    normalizedCategory.includes('nuoc tieu') ||
+    normalizedCategory.includes('urine') ||
+    normalizedCategory.includes('urinalysis') ||
+    normalizedCategory.includes('can lang') ||
     normalizedName.includes('nuoc tieu') ||
     normalizedName.includes('urine') ||
     normalizedName.includes('can lang') ||
@@ -350,37 +419,174 @@ export function standardizeMetricKey(rawKey: string, unit: string, metricName: s
     key = key.replace(/(_|\s)*\d+$/, '_#');
   } else if (/^(NEU|LYM|MONO|EOS|BASO)$/.test(key)) {
     if (!lowerUnit.includes('%') && (lowerUnit.includes('g/l') || lowerUnit.includes('10^9') || !lowerUnit)) {
-       key = `${key}_#`;
+      key = `${key}_#`;
     } else if (lowerUnit.includes('%')) {
-       key = `${key}_PCT`;
+      key = `${key}_PCT`;
     }
   }
 
   // 2. Phân định Máu vs Nước tiểu
   if (isUrineContext) {
-    // Chuẩn hóa các key phổ biến trong nước tiểu
-    if (key === 'WBC' || key === 'LEU' || lowerName.includes('bạch cầu')) return 'URINE_LEU';
-    if (key === 'RBC' || key === 'ERY' || lowerName.includes('hồng cầu')) return 'URINE_RBC_SED';
-    if (key === 'PRO' || key === 'PROTEIN' || lowerName.includes('đạm') || /\b(?:pro|protein)\b/i.test(normalizedName)) return 'URINE_PRO';
-    if (key === 'GLUCOSE' || key === 'GLU' || lowerName.includes('đường')) return 'URINE_GLU';
-    if (key === 'BIL' || lowerName.includes('sắc tố mật')) return 'URINE_BIL';
-    if (key === 'NIT' || lowerName.includes('nitrit')) return 'URINE_NIT';
-    if (key === 'KET' || lowerName.includes('xeton')) return 'URINE_KET';
-    if (key === 'SG' || lowerName.includes('tỷ trọng')) return 'URINE_SG';
-    if (key === 'PH' || lowerName.includes('độ ph')) return 'URINE_PH';
-    
+    if (key === 'WBC' || key === 'LEU' || lowerName.includes('bạch cầu') || normalizedName.includes('leukocyte')) {
+      return 'URINE_LEU';
+    }
+    if (
+      key === 'BLD' ||
+      key === 'BLOOD' ||
+      lowerName.includes('máu') ||
+      normalizedName.includes('blood') ||
+      normalizedName.includes('huyet sac to')
+    ) {
+      return normalizedName.includes('can') || normalizedName.includes('sed') || lowerUnit.includes('/hpf')
+        ? 'URINE_RBC_SED'
+        : 'URINE_BLOOD';
+    }
+    if (key === 'RBC' || key === 'ERY' || lowerName.includes('hồng cầu') || normalizedName.includes('erythrocyte')) {
+      return 'URINE_RBC_SED';
+    }
+    if (key === 'PRO' || key === 'PROTEIN' || lowerName.includes('đạm') || /\b(?:pro|protein)\b/i.test(normalizedName)) {
+      return 'URINE_PRO';
+    }
+    if (key === 'GLUCOSE' || key === 'GLU' || lowerName.includes('đường') || /\b(?:glu|glucose)\b/i.test(normalizedName)) {
+      return 'URINE_GLU';
+    }
+    if (key === 'BIL' || key === 'BILIRUBIN' || lowerName.includes('sắc tố mật') || normalizedName.includes('bilirubin')) {
+      return 'URINE_BIL';
+    }
+    if (key === 'UBG' || key === 'URO' || normalizedName.includes('urobilinogen')) {
+      return 'URINE_UBG';
+    }
+    if (key === 'NIT' || lowerName.includes('nitrit') || normalizedName.includes('nitrite')) {
+      return 'URINE_NIT';
+    }
+    if (key === 'KET' || lowerName.includes('xeton') || normalizedName.includes('keton')) {
+      return 'URINE_KET';
+    }
+    if (
+      key === 'SG' ||
+      lowerName.includes('tỷ trọng') ||
+      lowerName.includes('tỉ trọng') ||
+      normalizedName.includes('specific gravity')
+    ) {
+      return 'URINE_SG';
+    }
+    if (key === 'PH' || lowerName.includes('ph')) {
+      return 'URINE_PH';
+    }
+    if (key === 'ASC' || normalizedName.includes('ascorbic') || normalizedName.includes('vitamin c')) {
+      return 'URINE_ASC';
+    }
+    if (normalizedName.includes('mau sac') || normalizedName.includes('color')) {
+      return 'URINE_COLOR';
+    }
+    if (normalizedName.includes('do trong') || normalizedName.includes('do duc') || normalizedName.includes('clarity') || normalizedName.includes('turbidity')) {
+      return 'URINE_CLARITY';
+    }
+
     // Xử lý cụ thể lỗi AST vs Trụ (Casts)
     if ((key === 'AST' || key === 'TRỤ' || key === 'CASTS') && (lowerName.includes('trụ') || lowerName.includes('cast'))) {
       return 'URINE_CASTS';
     }
-    
-    // Thêm tiền tố URINE_ cho các chỉ số khác trong nước tiểu
-    if (!key.startsWith('URINE_') && !['PH', 'SG', 'NIT', 'KET', 'BIL', 'UBG'].includes(key)) {
-      return `URINE_${key}`;
+
+    if (!key.startsWith('URINE_')) {
+      return `URINE_${key.replace(/\s+/g, '_')}`;
     }
   }
 
   return key;
+}
+
+/**
+ * Cố gắng vá JSON bị cắt cụt giữa chừng do giới hạn token đầu ra (Structural Truncation Repair)
+ */
+export function repairTruncatedJson(raw: string): string | null {
+  const start = raw.indexOf('{');
+  if (start === -1) return null;
+  const source = raw.slice(start);
+
+  const stack: string[] = [];
+  let inString = false;
+  let escaped = false;
+  let lastValidEnd = -1;
+
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      stack.push('}');
+    } else if (ch === '[') {
+      stack.push(']');
+    } else if (ch === '}' || ch === ']') {
+      if (stack.length > 0 && stack[stack.length - 1] === ch) {
+        stack.pop();
+        lastValidEnd = i + 1;
+        if (stack.length === 0) {
+          return source.slice(0, lastValidEnd);
+        }
+      }
+    }
+  }
+
+  // Strip trailing partial key/value after last complete comma or value
+  let candidate = source;
+  if (inString) {
+    // Drop unclosed trailing string or incomplete property if inside an object/array
+    const lastComma = candidate.lastIndexOf(',');
+    const lastBrace = Math.max(candidate.lastIndexOf('}'), candidate.lastIndexOf(']'));
+    const cutAt = Math.max(lastComma, lastBrace);
+    if (cutAt > 0) {
+      candidate = candidate.slice(0, candidate[cutAt] === ',' ? cutAt : cutAt + 1);
+    } else {
+      candidate = `${candidate.replace(/\\+$/, '')}"`;
+    }
+  }
+
+  // Remove dangling trailing colon/property/comma before closing containers
+  candidate = candidate
+    .replace(/,\s*"[^"]*"\s*:\s*$/, '')
+    .replace(/,\s*"[^"]*"\s*$/, '')
+    .replace(/[{[]\s*"[^"]*"\s*:\s*$/, (m) => m[0])
+    .replace(/,\s*$/, '');
+
+  // Recompute stack on repaired candidate and close all open structures
+  const closeStack: string[] = [];
+  let strOpen = false;
+  let esc = false;
+  for (let i = 0; i < candidate.length; i++) {
+    const ch = candidate[i];
+    if (strOpen) {
+      if (esc) esc = false;
+      else if (ch === '\\') esc = true;
+      else if (ch === '"') strOpen = false;
+      continue;
+    }
+    if (ch === '"') strOpen = true;
+    else if (ch === '{') closeStack.push('}');
+    else if (ch === '[') closeStack.push(']');
+    else if ((ch === '}' || ch === ']') && closeStack.length > 0 && closeStack[closeStack.length - 1] === ch) {
+      closeStack.pop();
+    }
+  }
+  if (strOpen) {
+    candidate = `${candidate.replace(/\\+$/, '')}"`;
+  }
+  candidate = candidate.replace(/,\s*$/, '');
+  while (closeStack.length > 0) {
+    candidate += closeStack.pop();
+  }
+  return candidate;
 }
 
 /**
@@ -389,7 +595,7 @@ export function standardizeMetricKey(rawKey: string, unit: string, metricName: s
  */
 export function parseRobustJson(text: string): Record<string, any> {
   let cleaned = text.trim();
-  
+
   // 1. Loại bỏ Markdown code blocks
   if (cleaned.includes('```json')) {
     cleaned = cleaned.split('```json')[1].split('```')[0].trim();
@@ -400,8 +606,21 @@ export function parseRobustJson(text: string): Record<string, any> {
   try {
     // 2. Thử parse trực tiếp
     return JSON.parse(cleaned);
-  } catch (e) {
-    // 3. Xử lý lỗi cắt cụt (Truncated JSON) - Thử tìm khối JSON hợp lệ cuối cùng
+  } catch {
+    // 3. Thử vá cấu trúc JSON bị cắt cụt (arrays/objects mở dở)
+    const repaired = repairTruncatedJson(cleaned);
+    if (repaired) {
+      try {
+        const parsed = JSON.parse(repaired);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsed;
+        }
+      } catch {
+        // Tiếp tục fallback bên dưới
+      }
+    }
+
+    // 4. Thử tìm khối JSON hợp lệ cuối cùng
     const lastBrace = cleaned.lastIndexOf('}');
     if (lastBrace !== -1) {
       try {
@@ -411,17 +630,17 @@ export function parseRobustJson(text: string): Record<string, any> {
       }
     }
 
-    // 4. Regex fallback để tìm cặp { ... } cân bằng nhất
+    // 5. Regex fallback để tìm cặp { ... } cân bằng nhất
     const match = cleaned.match(/\{[\s\S]*\}/);
     if (match) {
       try {
         return JSON.parse(match[0]);
-      } catch (innerErr) {
+      } catch {
         digitizationLogger.log('error', 'parser', 'Không thể cứu vãn JSON payload');
         throw new Error('Dữ liệu AI trả về không đúng định dạng JSON.');
       }
     }
-    
+
     throw new Error('Không tìm thấy khối dữ liệu JSON hợp lệ trong phản hồi.');
   }
 }

@@ -1,9 +1,11 @@
+import type { HealthMetric, LabMetadata, PatientMetadata, VitalsSnapshot } from '../types';
 import {
   cleanAndDeduplicateDiagnoses,
   cleanAndDeduplicateMedications,
   deduplicateAdviceText,
   normalizeModalityKey,
 } from './deduplicationService';
+import { classifyHealthMetricForDisplay } from './healthMetricService';
 import { standardizeMetricKey } from './healthRecordService';
 import { classifyHealthEventType, cleanHospitalizationRecord } from './healthEventType';
 import {
@@ -26,6 +28,177 @@ function isRecord(value: unknown): value is JsonRecord {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function isPlaceholderFieldValue(value: unknown): boolean {
+  if (typeof value !== 'string') return true;
+  const trimmed = value.trim();
+  if (!trimmed) return true;
+  if (/^[-–—.?]+$/.test(trimmed)) return true;
+  const normalized = normalizeVietnamese(trimmed);
+  return ['na', 'n a', 'unknown', 'khong ro', 'chua ro', 'khong co', 'null', 'undefined', 'none'].includes(
+    normalized,
+  );
+}
+
+function cleanOptionalString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || isPlaceholderFieldValue(trimmed)) return undefined;
+  return trimmed;
+}
+
+function cleanOptionalNumber(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return value;
+  }
+  if (typeof value === 'string') {
+    const cleaned = value.trim().replace(',', '.');
+    if (/^\d+(?:\.\d+)?$/.test(cleaned)) {
+      const parsed = Number(cleaned);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+  }
+  return null;
+}
+
+function normalizeGenderForRange(gender?: unknown): 'male' | 'female' | 'other' | undefined {
+  if (typeof gender !== 'string') return undefined;
+  const norm = normalizeVietnamese(gender);
+  if (!norm) return undefined;
+  if (norm === 'male' || norm === 'nam' || norm === 'm') return 'male';
+  if (norm === 'female' || norm === 'nu' || norm === 'f') return 'female';
+  return 'other';
+}
+
+function parseRawMetricScalarAndUnit(
+  rawValue: unknown,
+  rawUnit: unknown,
+): { value: number | string; unit: string } | undefined {
+  let unit = cleanOptionalString(rawUnit) || '';
+
+  if (typeof rawValue === 'number' && Number.isFinite(rawValue)) {
+    return { value: rawValue, unit };
+  }
+
+  if (typeof rawValue !== 'string') return undefined;
+  const rawVal = rawValue.trim();
+  if (!rawVal || isPlaceholderFieldValue(rawVal)) return undefined;
+
+  const comparatorWithUnit = rawVal.match(
+    /^([><]=?)\s*(-?\d+(?:[.,]\d+)?)(?:\s+([a-zA-Zµμ/%^0-9]+(?:\/[a-zA-Zµμ0-9^]+)?))?$/,
+  );
+  if (comparatorWithUnit) {
+    const op = comparatorWithUnit[1];
+    const numStr = comparatorWithUnit[2].replace(',', '.');
+    const inlineUnit = comparatorWithUnit[3];
+    if (!unit && inlineUnit && !/^[HLhl*]+$/.test(inlineUnit)) {
+      unit = inlineUnit.trim();
+    }
+    return { value: `${op} ${numStr}`, unit };
+  }
+
+  const numericWithUnit = rawVal.match(
+    /^(-?\d+(?:[.,]\d+)?)\s*([a-zA-Zµμ/%^0-9]+(?:\/[a-zA-Zµμ0-9^]+)?)?$/,
+  );
+  if (numericWithUnit) {
+    const parsedNum = Number(numericWithUnit[1].replace(',', '.'));
+    if (Number.isFinite(parsedNum)) {
+      if (!unit && numericWithUnit[2] && !/^[HLhl*]+$/.test(numericWithUnit[2])) {
+        unit = numericWithUnit[2].trim();
+      }
+      return { value: parsedNum, unit };
+    }
+  }
+
+  return { value: rawVal, unit };
+}
+
+function normalizePatientMetadata(raw: unknown): PatientMetadata | undefined {
+  if (!isRecord(raw)) return undefined;
+  const name = cleanOptionalString(raw.name);
+  const sanitizedName =
+    name && isRecognizablePatientName(name) ? sanitizeOcrPatientName(name) : name;
+  const info: PatientMetadata = {
+    ...(sanitizedName ? { name: sanitizedName } : {}),
+    ...(cleanOptionalString(raw.birth_date ?? raw.birthDate)
+      ? { birthDate: cleanOptionalString(raw.birth_date ?? raw.birthDate) }
+      : {}),
+    ...(cleanOptionalString(raw.gender) ? { gender: cleanOptionalString(raw.gender) } : {}),
+    ...(cleanOptionalString(raw.file_id ?? raw.fileId)
+      ? { fileId: cleanOptionalString(raw.file_id ?? raw.fileId) }
+      : {}),
+    ...(cleanOptionalString(raw.id_number ?? raw.idNumber)
+      ? { idNumber: cleanOptionalString(raw.id_number ?? raw.idNumber) }
+      : {}),
+    ...(cleanOptionalString(raw.address) ? { address: cleanOptionalString(raw.address) } : {}),
+  };
+  return Object.keys(info).length > 0 ? info : undefined;
+}
+
+function normalizeLabMetadata(raw: unknown): LabMetadata | undefined {
+  if (!isRecord(raw)) return undefined;
+  const rawDevices = Array.isArray(raw.analyzer_devices)
+    ? raw.analyzer_devices
+    : Array.isArray(raw.analyzerDevices)
+      ? raw.analyzerDevices
+      : [];
+  const analyzerDevices = Array.from(
+    new Set(
+      rawDevices
+        .map((item) => cleanOptionalString(item))
+        .filter((item): item is string => Boolean(item)),
+    ),
+  );
+
+  const meta: LabMetadata = {
+    ...(cleanOptionalString(raw.facility) ? { facility: cleanOptionalString(raw.facility) } : {}),
+    ...(cleanOptionalString(raw.doctor_name ?? raw.doctorName)
+      ? { doctorName: cleanOptionalString(raw.doctor_name ?? raw.doctorName) }
+      : {}),
+    ...(cleanOptionalString(raw.registration_time ?? raw.registrationTime)
+      ? { registrationTime: cleanOptionalString(raw.registration_time ?? raw.registrationTime) }
+      : {}),
+    ...(cleanOptionalString(raw.sampling_time ?? raw.samplingTime)
+      ? { samplingTime: cleanOptionalString(raw.sampling_time ?? raw.samplingTime) }
+      : {}),
+    ...(cleanOptionalString(raw.receipt_time ?? raw.receiptTime)
+      ? { receiptTime: cleanOptionalString(raw.receipt_time ?? raw.receiptTime) }
+      : {}),
+    ...(cleanOptionalString(raw.report_time ?? raw.reportTime)
+      ? { reportTime: cleanOptionalString(raw.report_time ?? raw.reportTime) }
+      : {}),
+    ...(analyzerDevices.length > 0 ? { analyzerDevices } : {}),
+  };
+  return Object.keys(meta).length > 0 ? meta : undefined;
+}
+
+function normalizeVitalsSnapshot(raw: unknown): VitalsSnapshot | undefined {
+  if (!isRecord(raw)) return undefined;
+  const bloodPressure = cleanOptionalString(raw.blood_pressure ?? raw.bloodPressure) || null;
+  const heightCm = cleanOptionalNumber(raw.height_cm ?? raw.heightCm);
+  const weightKg = cleanOptionalNumber(raw.weight_kg ?? raw.weightKg);
+  return {
+    bloodPressure,
+    heightCm,
+    weightKg,
+  };
+}
+
+function cleanRecommendationsList(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<string>();
+  const cleaned: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const text = item.trim().replace(/^[-*•+]\s*/, '').trim();
+    if (!text || isPlaceholderFieldValue(text)) continue;
+    const norm = normalizeVietnamese(text);
+    if (!norm || seen.has(norm)) continue;
+    seen.add(norm);
+    cleaned.push(text);
+  }
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
 export function cleanExtractedJson(value: unknown): JsonRecord {
   if (!isRecord(value)) throw new Error('Phản hồi Gemini không phải một JSON object.');
   const result = { ...value };
@@ -36,103 +209,197 @@ export function cleanExtractedJson(value: unknown): JsonRecord {
 
   if (Array.isArray(result.medications)) {
     result.medications = cleanAndDeduplicateMedications(
-      result.medications.filter(isRecord) as any
+      result.medications.filter(isRecord) as any,
     );
   }
 
-  if (isRecord(result.patient_info)) {
-    if (!result.patientName && typeof result.patient_info.name === 'string') result.patientName = result.patient_info.name;
-    if (!result.patientBirthDate && typeof result.patient_info.birth_date === 'string') result.patientBirthDate = result.patient_info.birth_date;
-    if (!result.patientGender && typeof result.patient_info.gender === 'string') result.patientGender = result.patient_info.gender;
+  const normalizedPatientInfo =
+    normalizePatientMetadata(result.patientInfo) || normalizePatientMetadata(result.patient_info);
+  delete result.patient_info;
+  if (normalizedPatientInfo) {
+    result.patientInfo = normalizedPatientInfo;
+    if (isPlaceholderFieldValue(result.patientName) && normalizedPatientInfo.name) {
+      result.patientName = normalizedPatientInfo.name;
+    }
+    if (isPlaceholderFieldValue(result.patientBirthDate) && normalizedPatientInfo.birthDate) {
+      result.patientBirthDate = normalizedPatientInfo.birthDate;
+    }
+    if (isPlaceholderFieldValue(result.patientGender) && normalizedPatientInfo.gender) {
+      result.patientGender = normalizedPatientInfo.gender;
+    }
   }
-  if (isRecord(result.lab_metadata)) {
-    if (!result.facility && typeof result.lab_metadata.facility === 'string') result.facility = result.lab_metadata.facility;
-    if (!result.doctorName && typeof result.lab_metadata.doctor_name === 'string') result.doctorName = result.lab_metadata.doctor_name;
+
+  const normalizedLabMetadata =
+    normalizeLabMetadata(result.labMetadata) || normalizeLabMetadata(result.lab_metadata);
+  delete result.lab_metadata;
+  if (normalizedLabMetadata) {
+    result.labMetadata = normalizedLabMetadata;
+    if (isPlaceholderFieldValue(result.facility) && normalizedLabMetadata.facility) {
+      result.facility = normalizedLabMetadata.facility;
+    }
+    if (isPlaceholderFieldValue(result.doctorName) && normalizedLabMetadata.doctorName) {
+      result.doctorName = normalizedLabMetadata.doctorName;
+    }
   }
-  if (isRecord(result.vitals)) {
-    if (!result.physicalExam || Object.keys(result.physicalExam).length === 0) {
+
+  const normalizedVitals = normalizeVitalsSnapshot(result.vitals);
+  if (normalizedVitals) {
+    result.vitals = normalizedVitals;
+    const hasNonNullVitals =
+      normalizedVitals.bloodPressure !== null ||
+      normalizedVitals.heightCm !== null ||
+      normalizedVitals.weightKg !== null;
+    if (hasNonNullVitals && (!isRecord(result.physicalExam) || Object.keys(result.physicalExam).length === 0)) {
       result.physicalExam = {
-        height_cm: typeof result.vitals.height_cm === 'number' ? result.vitals.height_cm : undefined,
-        weight_kg: typeof result.vitals.weight_kg === 'number' ? result.vitals.weight_kg : undefined,
-        bp_mmHg: typeof result.vitals.blood_pressure === 'string' && result.vitals.blood_pressure.trim() ? result.vitals.blood_pressure.trim() : undefined,
+        ...(normalizedVitals.heightCm !== null ? { height_cm: normalizedVitals.heightCm } : {}),
+        ...(normalizedVitals.weightKg !== null ? { weight_kg: normalizedVitals.weightKg } : {}),
+        ...(normalizedVitals.bloodPressure !== null ? { bp_mmHg: normalizedVitals.bloodPressure } : {}),
       };
     }
   }
+
+  if (Array.isArray(result.extractedFields)) {
+    const mergedExtracted: JsonRecord = isRecord(result.extractedData) ? { ...result.extractedData } : {};
+    for (const item of result.extractedFields) {
+      if (!isRecord(item)) continue;
+      const key = cleanOptionalString(item.key);
+      const val = cleanOptionalString(item.value);
+      if (key && val && mergedExtracted[key] === undefined) {
+        mergedExtracted[key] = val;
+      }
+    }
+    if (Object.keys(mergedExtracted).length > 0) {
+      result.extractedData = mergedExtracted;
+    }
+    delete result.extractedFields;
+  }
+
   if (Array.isArray(result.tests)) {
-    const rawMetrics = Array.isArray(result.metrics) ? result.metrics : [];
+    const rawMetrics: unknown[] = Array.isArray(result.metrics) ? [...result.metrics] : [];
     for (const test of result.tests) {
       if (!isRecord(test)) continue;
       rawMetrics.push({
+        category: cleanOptionalString(test.category),
         name: test.name,
         standardKey: test.standardKey || test.name,
         value: test.value,
-        secondaryValue: test.secondary_value,
-        unit: test.unit,
-        secondaryUnit: test.secondary_unit,
-        refRange: test.reference_range,
-        status: test.interpretation_note,
+        secondaryValue: test.secondary_value ?? test.secondaryValue,
+        unit: typeof test.unit === 'string' ? test.unit : '',
+        secondaryUnit: cleanOptionalString(test.secondary_unit ?? test.secondaryUnit),
+        refRange: cleanOptionalString(test.reference_range ?? test.refRange),
+        interpretationNote: cleanOptionalString(test.interpretation_note ?? test.interpretationNote),
+        __fromTests: true,
       });
     }
     result.metrics = rawMetrics;
+    delete result.tests;
   }
-  if (Array.isArray(result.recommendations) && (!result.advice || typeof result.advice !== 'string' || !result.advice.trim())) {
-    result.advice = result.recommendations.map(String).join('\n');
+
+  const cleanedRecommendations = cleanRecommendationsList(result.recommendations);
+  if (cleanedRecommendations) {
+    result.recommendations = cleanedRecommendations;
+    if (!result.advice || typeof result.advice !== 'string' || !result.advice.trim()) {
+      result.advice = cleanedRecommendations.join('\n');
+    }
+  } else {
+    delete result.recommendations;
   }
 
   if (typeof result.advice === 'string') {
     result.advice = deduplicateAdviceText(result.advice) || result.advice.trim();
   }
 
+  const resolvedGender = normalizeGenderForRange(result.patientGender);
 
   if (Array.isArray(result.metrics)) {
     const metrics = new Map<string, JsonRecord>();
     for (const metric of result.metrics) {
       if (!isRecord(metric) || typeof metric.name !== 'string' || !metric.name.trim()) continue;
       const name = metric.name.trim();
-      let unit = typeof metric.unit === 'string' ? metric.unit.trim() : '';
-      let value: number | string | undefined;
+      const parsedPrimary = parseRawMetricScalarAndUnit(metric.value, metric.unit);
+      if (!parsedPrimary) continue;
 
-      if (typeof metric.value === 'number' && Number.isFinite(metric.value)) {
-        value = metric.value;
-      } else if (typeof metric.value === 'string') {
-        const rawVal = metric.value.trim();
-        if (rawVal) {
-          const numericWithUnit = rawVal.match(/^(-?\d+(?:[.,]\d+)?)\s*([a-zA-Zµμ/%^0-9]+(?:\/[a-zA-Zµμ0-9^]+)?)?$/);
-          if (numericWithUnit) {
-            const parsedNum = Number(numericWithUnit[1].replace(',', '.'));
-            if (Number.isFinite(parsedNum)) {
-              value = parsedNum;
-              if (!unit && numericWithUnit[2] && !/^[HLhl*]+$/.test(numericWithUnit[2])) {
-                unit = numericWithUnit[2].trim();
-              }
-            }
-          }
-          if (value === undefined) {
-            value = rawVal;
-          }
-        }
-      }
-      if (value === undefined) continue;
+      const parsedSecondary =
+        metric.secondaryValue !== undefined
+          ? parseRawMetricScalarAndUnit(metric.secondaryValue, metric.secondaryUnit)
+          : undefined;
 
-      const rawKey = typeof metric.standardKey === 'string' && metric.standardKey.trim()
+      const category = cleanOptionalString(metric.category);
+      const rawKey =
+        typeof metric.standardKey === 'string' && metric.standardKey.trim()
           ? metric.standardKey
           : name;
 
-      const standardKey = standardizeMetricKey(rawKey, unit, name);
+      const standardKey = standardizeMetricKey(rawKey, parsedPrimary.unit, name, category || '');
 
+      const hasRichExtractionFields = Boolean(
+        metric.__fromTests ||
+          category ||
+          parsedSecondary ||
+          metric.interpretationNote !== undefined ||
+          metric.needsAttention !== undefined ||
+          metric.status !== undefined,
+      );
+
+      const { __fromTests: _discardFlag, ...metricBase } = metric;
       const cleanedMetric: JsonRecord = {
-        ...metric,
+        ...metricBase,
         name,
         standardKey,
-        value,
-        unit,
+        value: parsedPrimary.value,
+        unit: parsedPrimary.unit,
       };
-      if (typeof metric.status === 'string') {
-        cleanedMetric.status = metric.status.trim();
+
+      if (category) {
+        cleanedMetric.category = category;
+      } else {
+        delete cleanedMetric.category;
       }
-      if (typeof metric.refRange === 'string') {
-        cleanedMetric.refRange = metric.refRange.trim();
+
+      if (parsedSecondary) {
+        cleanedMetric.secondaryValue = parsedSecondary.value;
+        if (parsedSecondary.unit) {
+          cleanedMetric.secondaryUnit = parsedSecondary.unit;
+        }
+      } else {
+        delete cleanedMetric.secondaryValue;
+        delete cleanedMetric.secondaryUnit;
       }
+
+      const refRange = cleanOptionalString(metric.refRange);
+      if (refRange) {
+        cleanedMetric.refRange = refRange;
+      } else {
+        delete cleanedMetric.refRange;
+      }
+
+      const interpretationNote = cleanOptionalString(metric.interpretationNote);
+      if (interpretationNote) {
+        cleanedMetric.interpretationNote = interpretationNote;
+      } else {
+        delete cleanedMetric.interpretationNote;
+      }
+
+      const rawStatus = cleanOptionalString(metric.status);
+      if (rawStatus) {
+        cleanedMetric.status = rawStatus;
+      } else {
+        delete cleanedMetric.status;
+      }
+
+      if (hasRichExtractionFields) {
+        const classification = classifyHealthMetricForDisplay(
+          cleanedMetric as unknown as HealthMetric,
+          resolvedGender,
+        );
+        cleanedMetric.needsAttention = classification.isAbnormal;
+        if (!classification.isAbnormal && classification.rangeStatus === 'normal') {
+          cleanedMetric.status = 'normal';
+        } else if (!cleanedMetric.status && classification.rangeStatus !== 'unknown') {
+          cleanedMetric.status = classification.rangeStatus;
+        }
+      }
+
       const identity = standardKey.toUpperCase();
       const existing = metrics.get(identity);
       if (!existing) {
@@ -146,11 +413,24 @@ export function cleanExtractedJson(value: unknown): JsonRecord {
         } else if (!existing.unit && cleanedMetric.unit) {
           existing.unit = cleanedMetric.unit;
         }
+        if (!existing.category && cleanedMetric.category) {
+          existing.category = cleanedMetric.category;
+        }
         if (!existing.refRange && cleanedMetric.refRange) {
           existing.refRange = cleanedMetric.refRange;
         }
+        if (!existing.interpretationNote && cleanedMetric.interpretationNote) {
+          existing.interpretationNote = cleanedMetric.interpretationNote;
+        }
+        if (existing.secondaryValue === undefined && cleanedMetric.secondaryValue !== undefined) {
+          existing.secondaryValue = cleanedMetric.secondaryValue;
+          if (cleanedMetric.secondaryUnit) existing.secondaryUnit = cleanedMetric.secondaryUnit;
+        }
         if (!existing.status && cleanedMetric.status) {
           existing.status = cleanedMetric.status;
+        }
+        if (cleanedMetric.needsAttention !== undefined && existing.needsAttention === undefined) {
+          existing.needsAttention = cleanedMetric.needsAttention;
         }
       }
     }
@@ -162,13 +442,15 @@ export function cleanExtractedJson(value: unknown): JsonRecord {
       height_cm: typeof result.physicalExam.height_cm === 'number' ? result.physicalExam.height_cm : undefined,
       weight_kg: typeof result.physicalExam.weight_kg === 'number' ? result.physicalExam.weight_kg : undefined,
       bmi: typeof result.physicalExam.bmi === 'number' ? result.physicalExam.bmi : undefined,
-      bp_mmHg: typeof result.physicalExam.bp_mmHg === 'string' && result.physicalExam.bp_mmHg.trim()
-        ? result.physicalExam.bp_mmHg.trim()
-        : undefined,
+      bp_mmHg:
+        typeof result.physicalExam.bp_mmHg === 'string' && result.physicalExam.bp_mmHg.trim()
+          ? result.physicalExam.bp_mmHg.trim()
+          : undefined,
       pulse_bpm: typeof result.physicalExam.pulse_bpm === 'number' ? result.physicalExam.pulse_bpm : undefined,
-      classification: typeof result.physicalExam.classification === 'string' && result.physicalExam.classification.trim()
-        ? result.physicalExam.classification.trim()
-        : undefined,
+      classification:
+        typeof result.physicalExam.classification === 'string' && result.physicalExam.classification.trim()
+          ? result.physicalExam.classification.trim()
+          : undefined,
     };
     if (Object.values(cleanedPhysical).some((val) => val !== undefined)) {
       result.physicalExam = cleanedPhysical;
@@ -227,7 +509,7 @@ export function cleanExtractedJson(value: unknown): JsonRecord {
       vaxList.push({
         vaccineName,
         targetDisease: typeof item.targetDisease === 'string' ? item.targetDisease.trim() : undefined,
-        doseNumber: item.doseNumber !== undefined ? String(item.doseNumber) : undefined,
+        doseNumber: item.doseNumber !== undefined && item.doseNumber !== null ? String(item.doseNumber) : undefined,
         lotNumber: typeof item.lotNumber === 'string' ? item.lotNumber.trim() : undefined,
         manufacturer: typeof item.manufacturer === 'string' ? item.manufacturer.trim() : undefined,
         injectionSite: typeof item.injectionSite === 'string' ? item.injectionSite.trim() : undefined,
@@ -267,7 +549,7 @@ export function cleanExtractedJson(value: unknown): JsonRecord {
 export function resolveConsensusDate(
   values: JsonRecord[],
   patientBirthDate?: string,
-  preferredYear?: string
+  preferredYear?: string,
 ): string | undefined {
   const dateCounts = new Map<string, number>();
   const yearCounts = new Map<string, number>();
@@ -323,9 +605,9 @@ export function resolveConsensusDate(
         if (isRecord(item) && item.administeredDate) addCandidate(item.administeredDate, 3);
       }
     }
-    
+
     const textToScan = JSON.stringify(v);
-    
+
     // Scans standard numeric dates (DD/MM/YYYY or YYYY-MM-DD)
     const dateMatches = textToScan.matchAll(/\b(\d{1,2}[/-]\d{1,2}[/-](?:19|20)\d{2})\b/g);
     for (const match of dateMatches) {
@@ -335,7 +617,7 @@ export function resolveConsensusDate(
     for (const match of isoMatches) {
       addCandidate(match[1], 1);
     }
-    
+
     // Scans Vietnamese textual dates (e.g. "ngày 22 tháng 05 năm 2024")
     const vnTextMatches = textToScan.matchAll(/ng[àa]y\s+(\d{1,2})\s+th[áa]ng\s+(\d{1,2})\s+n[ăa]m\s+((?:19|20)\d{2})/gi);
     for (const match of vnTextMatches) {
@@ -376,17 +658,6 @@ export function resolveConsensusDate(
   return bestDate;
 }
 
-function isPlaceholderFieldValue(value: unknown): boolean {
-  if (typeof value !== 'string') return true;
-  const trimmed = value.trim();
-  if (!trimmed) return true;
-  const normalized = normalizeVietnamese(trimmed);
-  return (
-    !normalized ||
-    ['na', 'n a', 'unknown', 'khong ro', 'chua ro', 'khong co', 'null', 'undefined'].includes(normalized)
-  );
-}
-
 function resolveConsensusPatientName(values: JsonRecord[]): string | undefined {
   const counts = new Map<string, { count: number; bestDisplay: string }>();
   for (const value of values) {
@@ -400,7 +671,6 @@ function resolveConsensusPatientName(values: JsonRecord[]): string | undefined {
       counts.set(key, { count: 1, bestDisplay: sanitized });
     } else {
       existing.count += 1;
-      // Prefer properly accented / longer Vietnamese display form
       if (sanitized.length > existing.bestDisplay.length || (/[À-ỹ]/.test(sanitized) && !/[À-ỹ]/.test(existing.bestDisplay))) {
         existing.bestDisplay = sanitized;
       }
@@ -413,6 +683,70 @@ function resolveConsensusPatientName(values: JsonRecord[]): string | undefined {
     }
   }
   return best?.bestDisplay;
+}
+
+function mergePatientMetadataAcrossBatches(values: JsonRecord[], consensusName?: string): PatientMetadata | undefined {
+  const pick = (field: keyof PatientMetadata): string | undefined => {
+    for (const v of values) {
+      if (isRecord(v.patientInfo)) {
+        const candidate = cleanOptionalString(v.patientInfo[field]);
+        if (candidate) return candidate;
+      }
+    }
+    return undefined;
+  };
+  const info: PatientMetadata = {
+    ...(consensusName || pick('name') ? { name: consensusName || pick('name') } : {}),
+    ...(pick('birthDate') ? { birthDate: pick('birthDate') } : {}),
+    ...(pick('gender') ? { gender: pick('gender') } : {}),
+    ...(pick('fileId') ? { fileId: pick('fileId') } : {}),
+    ...(pick('idNumber') ? { idNumber: pick('idNumber') } : {}),
+    ...(pick('address') ? { address: pick('address') } : {}),
+  };
+  return Object.keys(info).length > 0 ? info : undefined;
+}
+
+function mergeLabMetadataAcrossBatches(values: JsonRecord[]): LabMetadata | undefined {
+  const pick = (field: keyof Omit<LabMetadata, 'analyzerDevices'>): string | undefined => {
+    for (const v of values) {
+      if (isRecord(v.labMetadata)) {
+        const candidate = cleanOptionalString(v.labMetadata[field]);
+        if (candidate) return candidate;
+      }
+    }
+    return undefined;
+  };
+  const devices = new Set<string>();
+  for (const v of values) {
+    if (isRecord(v.labMetadata) && Array.isArray(v.labMetadata.analyzerDevices)) {
+      for (const dev of v.labMetadata.analyzerDevices) {
+        const cleaned = cleanOptionalString(dev);
+        if (cleaned) devices.add(cleaned);
+      }
+    }
+  }
+  const meta: LabMetadata = {
+    ...(pick('facility') ? { facility: pick('facility') } : {}),
+    ...(pick('doctorName') ? { doctorName: pick('doctorName') } : {}),
+    ...(pick('registrationTime') ? { registrationTime: pick('registrationTime') } : {}),
+    ...(pick('samplingTime') ? { samplingTime: pick('samplingTime') } : {}),
+    ...(pick('receiptTime') ? { receiptTime: pick('receiptTime') } : {}),
+    ...(pick('reportTime') ? { reportTime: pick('reportTime') } : {}),
+    ...(devices.size > 0 ? { analyzerDevices: Array.from(devices) } : {}),
+  };
+  return Object.keys(meta).length > 0 ? meta : undefined;
+}
+
+function mergeVitalsAcrossBatches(values: JsonRecord[]): VitalsSnapshot | undefined {
+  const vitalsList = values
+    .map((v) => normalizeVitalsSnapshot(v.vitals))
+    .filter((v): v is VitalsSnapshot => Boolean(v));
+  if (vitalsList.length === 0) return undefined;
+  return {
+    bloodPressure: vitalsList.find((v) => v.bloodPressure !== null)?.bloodPressure ?? null,
+    heightCm: vitalsList.find((v) => v.heightCm !== null)?.heightCm ?? null,
+    weightKg: vitalsList.find((v) => v.weightKg !== null)?.weightKg ?? null,
+  };
 }
 
 export function mergeExtractedBatches(
@@ -464,6 +798,29 @@ export function mergeExtractedBatches(
     merged.patientName = consensusPatientName;
   }
 
+  const mergedPatientInfo = mergePatientMetadataAcrossBatches(values, consensusPatientName);
+  if (mergedPatientInfo) {
+    merged.patientInfo = mergedPatientInfo;
+    if (!merged.patientBirthDate && mergedPatientInfo.birthDate) {
+      merged.patientBirthDate = mergedPatientInfo.birthDate;
+    }
+    if (!merged.patientGender && mergedPatientInfo.gender) {
+      merged.patientGender = mergedPatientInfo.gender;
+    }
+  }
+
+  const mergedLabMetadata = mergeLabMetadataAcrossBatches(values);
+  if (mergedLabMetadata) {
+    merged.labMetadata = mergedLabMetadata;
+    if (!merged.facility && mergedLabMetadata.facility) merged.facility = mergedLabMetadata.facility;
+    if (!merged.doctorName && mergedLabMetadata.doctorName) merged.doctorName = mergedLabMetadata.doctorName;
+  }
+
+  const mergedVitals = mergeVitalsAcrossBatches(values);
+  if (mergedVitals) {
+    merged.vitals = mergedVitals;
+  }
+
   const patientBirthDate = merged.patientBirthDate as string | undefined;
   const consensusDate = resolveConsensusDate(values, patientBirthDate, preferredYear);
   if (consensusDate) {
@@ -484,6 +841,13 @@ export function mergeExtractedBatches(
   merged.metrics = values.flatMap((value) => Array.isArray(value.metrics) ? value.metrics : []);
   merged.imagingResults = values.flatMap((value) => Array.isArray(value.imagingResults) ? value.imagingResults : []);
   merged.vaccinations = values.flatMap((value) => Array.isArray(value.vaccinations) ? value.vaccinations : []);
+
+  const recommendations = cleanRecommendationsList(
+    values.flatMap((value) => Array.isArray(value.recommendations) ? value.recommendations : []),
+  );
+  if (recommendations) {
+    merged.recommendations = recommendations;
+  }
 
   const mergedExtractedData: JsonRecord = {};
   for (const val of values) {

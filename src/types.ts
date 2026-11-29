@@ -25,7 +25,33 @@ export interface PhysicalExam {
   classification?: string;
 }
 
+export interface PatientMetadata {
+  name?: string;
+  birthDate?: string;
+  gender?: string;
+  fileId?: string;
+  idNumber?: string;
+  address?: string;
+}
+
+export interface LabMetadata {
+  facility?: string;
+  doctorName?: string;
+  registrationTime?: string;
+  samplingTime?: string;
+  receiptTime?: string;
+  reportTime?: string;
+  analyzerDevices?: string[];
+}
+
+export interface VitalsSnapshot {
+  bloodPressure: string | null;
+  heightCm: number | null;
+  weightKg: number | null;
+}
+
 export interface HealthMetric {
+  category?: string;
   name: string;
   standardKey?: string;
   value: number | string;
@@ -34,6 +60,8 @@ export interface HealthMetric {
   secondaryUnit?: string;
   refRange?: string;
   status?: 'normal' | 'optimal' | 'warning_high' | 'warning_low' | 'critical_high' | 'critical_low' | string;
+  interpretationNote?: string;
+  needsAttention?: boolean;
 }
 
 export interface Medication {
@@ -83,6 +111,9 @@ export interface HealthEvent {
   facility?: string;
   doctorName?: string;
   customCategory?: string;
+  patientInfo?: PatientMetadata;
+  labMetadata?: LabMetadata;
+  vitals?: VitalsSnapshot;
   physicalExam?: PhysicalExam;
   diagnoses: string[];
   medications: Medication[];
@@ -90,6 +121,7 @@ export interface HealthEvent {
   imagingResults?: ImagingResult[];
   vaccinations?: VaccinationRecord[];
   hospitalization?: HospitalizationRecord;
+  recommendations?: string[];
   advice?: string;
   nextFollowUp?: string;
   notes?: string;

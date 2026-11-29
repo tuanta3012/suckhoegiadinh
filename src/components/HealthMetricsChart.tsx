@@ -78,7 +78,7 @@ export default function HealthMetricsChart({
       )}
       <div className="h-56 sm:h-64 md:h-72 w-full min-w-0 overflow-hidden pt-2">
         <ResponsiveContainer width="100%" height="100%" minWidth={0}>
-          <AreaChart data={data} margin={{ top: 12, right: 16, left: 4, bottom: 4 }}>
+          <AreaChart data={data} margin={{ top: 12, right: 20, left: 4, bottom: 4 }}>
             <defs>
               <linearGradient id="colorMetric" x1="0" y1="0" x2="0" y2="1">
                 <stop offset="5%" stopColor="#059669" stopOpacity={0.25} />
@@ -88,6 +88,7 @@ export default function HealthMetricsChart({
             <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" />
             <XAxis
               dataKey="date"
+              padding={{ left: 20, right: 20 }}
               tick={{ fontSize: 11, fill: '#64748b' }}
               tickMargin={6}
               minTickGap={16}
@@ -130,6 +131,8 @@ export default function HealthMetricsChart({
               name={hasDualSeries ? 'Tâm thu' : metricName}
               stroke="#059669"
               strokeWidth={3}
+              dot={{ r: 3.5, fill: '#059669', strokeWidth: 2, stroke: '#ffffff' }}
+              activeDot={{ r: 5 }}
               fillOpacity={1}
               fill="url(#colorMetric)"
             />
@@ -140,6 +143,8 @@ export default function HealthMetricsChart({
                 name="Tâm trương"
                 stroke="#0284c7"
                 strokeWidth={2.5}
+                dot={{ r: 3, fill: '#0284c7', strokeWidth: 1.5, stroke: '#ffffff' }}
+                activeDot={{ r: 5 }}
                 fillOpacity={0}
               />
             )}

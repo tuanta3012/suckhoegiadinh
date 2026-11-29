@@ -8,9 +8,12 @@ import type {
   HealthProfile,
   ImagingResult,
   JsonValue,
+  LabMetadata,
   Medication,
+  PatientMetadata,
   VaccinationRecord,
   HospitalizationRecord,
+  VitalsSnapshot,
 } from '../types';
 import { digitizationLogger } from './digitizationLogger';
 import {
@@ -1575,42 +1578,63 @@ function normalizeExtractedEvent(value: Record<string, unknown>, fileName?: stri
       })
     : [];
 
+  const parseScalarAndUnit = (rawValInput: unknown, rawUnitInput: unknown): { value: number | string; unit: string } | undefined => {
+    let unit = optionalString(rawUnitInput) || '';
+    if (typeof rawValInput === 'number' && Number.isFinite(rawValInput)) {
+      return { value: rawValInput, unit };
+    }
+    if (typeof rawValInput !== 'string') return undefined;
+    const rawVal = rawValInput.trim();
+    if (!rawVal) return undefined;
+
+    const comparatorMatch = rawVal.match(
+      /^([><]=?)\s*(-?\d+(?:[.,]\d+)?)(?:\s+([a-zA-Zµμ/%^0-9]+(?:\/[a-zA-Zµμ0-9^]+)?))?$/,
+    );
+    if (comparatorMatch) {
+      if (!unit && comparatorMatch[3] && !/^[HLhl*]+$/.test(comparatorMatch[3])) {
+        unit = comparatorMatch[3].trim();
+      }
+      return { value: `${comparatorMatch[1]} ${comparatorMatch[2].replace(',', '.')}`, unit };
+    }
+
+    const numericMatch = rawVal.match(/^(-?\d+(?:[.,]\d+)?)\s*([a-zA-Zµμ/%^0-9]+(?:\/[a-zA-Zµμ0-9^]+)?)?$/);
+    if (numericMatch) {
+      const parsed = Number(numericMatch[1].replace(',', '.'));
+      if (Number.isFinite(parsed)) {
+        if (!unit && numericMatch[2] && !/^[HLhl*]+$/.test(numericMatch[2])) {
+          unit = numericMatch[2].trim();
+        }
+        return { value: parsed, unit };
+      }
+    }
+    return { value: rawVal, unit };
+  };
+
   const metrics: HealthMetric[] = Array.isArray(value.metrics)
     ? value.metrics.flatMap((item) => {
         if (!isRecord(item) || typeof item.name !== 'string' || !item.name.trim()) return [];
-        let unit = optionalString(item.unit) || '';
-        let normalizedValue: number | string | undefined;
-        if (typeof item.value === 'number' && Number.isFinite(item.value)) {
-          normalizedValue = item.value;
-        } else if (typeof item.value === 'string') {
-          const rawVal = item.value.trim();
-          if (rawVal) {
-            const numericMatch = rawVal.match(/^(-?\d+(?:[.,]\d+)?)\s*([a-zA-Zµμ/%^0-9]+(?:\/[a-zA-Zµμ0-9^]+)?)?$/);
-            if (numericMatch) {
-              const parsed = Number(numericMatch[1].replace(',', '.'));
-              if (Number.isFinite(parsed)) {
-                normalizedValue = parsed;
-                if (!unit && numericMatch[2] && !/^[HLhl*]+$/.test(numericMatch[2])) {
-                  unit = numericMatch[2].trim();
-                }
-              }
-            }
-            if (normalizedValue === undefined) {
-              normalizedValue = rawVal;
-            }
-          }
-        }
-        if (normalizedValue === undefined) return [];
-        return [
-          {
-            name: item.name.trim(),
-            standardKey: optionalString(item.standardKey),
-            value: normalizedValue,
-            unit,
-            refRange: optionalString(item.refRange),
-            status: optionalString(item.status),
-          },
-        ];
+        const parsedPrimary = parseScalarAndUnit(item.value, item.unit);
+        if (!parsedPrimary) return [];
+        const parsedSecondary =
+          item.secondaryValue !== undefined
+            ? parseScalarAndUnit(item.secondaryValue, item.secondaryUnit)
+            : undefined;
+        const category = optionalString(item.category);
+        const interpretationNote = optionalString(item.interpretationNote);
+        const metricOut: HealthMetric = {
+          ...(category ? { category } : {}),
+          name: item.name.trim(),
+          standardKey: optionalString(item.standardKey),
+          value: parsedPrimary.value,
+          unit: parsedPrimary.unit,
+          ...(parsedSecondary ? { secondaryValue: parsedSecondary.value } : {}),
+          ...(parsedSecondary?.unit ? { secondaryUnit: parsedSecondary.unit } : {}),
+          refRange: optionalString(item.refRange),
+          status: optionalString(item.status),
+          ...(interpretationNote ? { interpretationNote } : {}),
+          ...(typeof item.needsAttention === 'boolean' ? { needsAttention: item.needsAttention } : {}),
+        };
+        return [metricOut];
       })
     : [];
 
@@ -1659,6 +1683,49 @@ function normalizeExtractedEvent(value: Record<string, unknown>, fileName?: stri
       ? rawPhysicalExam
       : undefined;
 
+  const patientInfo: PatientMetadata | undefined = isRecord(value.patientInfo)
+    ? {
+        ...(optionalString(value.patientInfo.name) ? { name: optionalString(value.patientInfo.name) } : {}),
+        ...(optionalString(value.patientInfo.birthDate) ? { birthDate: optionalString(value.patientInfo.birthDate) } : {}),
+        ...(optionalString(value.patientInfo.gender) ? { gender: optionalString(value.patientInfo.gender) } : {}),
+        ...(optionalString(value.patientInfo.fileId) ? { fileId: optionalString(value.patientInfo.fileId) } : {}),
+        ...(optionalString(value.patientInfo.idNumber) ? { idNumber: optionalString(value.patientInfo.idNumber) } : {}),
+        ...(optionalString(value.patientInfo.address) ? { address: optionalString(value.patientInfo.address) } : {}),
+      }
+    : undefined;
+
+  const labMetadata: LabMetadata | undefined = isRecord(value.labMetadata)
+    ? {
+        ...(optionalString(value.labMetadata.facility) ? { facility: optionalString(value.labMetadata.facility) } : {}),
+        ...(optionalString(value.labMetadata.doctorName) ? { doctorName: optionalString(value.labMetadata.doctorName) } : {}),
+        ...(optionalString(value.labMetadata.registrationTime) ? { registrationTime: optionalString(value.labMetadata.registrationTime) } : {}),
+        ...(optionalString(value.labMetadata.samplingTime) ? { samplingTime: optionalString(value.labMetadata.samplingTime) } : {}),
+        ...(optionalString(value.labMetadata.receiptTime) ? { receiptTime: optionalString(value.labMetadata.receiptTime) } : {}),
+        ...(optionalString(value.labMetadata.reportTime) ? { reportTime: optionalString(value.labMetadata.reportTime) } : {}),
+        ...(Array.isArray(value.labMetadata.analyzerDevices)
+          ? {
+              analyzerDevices: value.labMetadata.analyzerDevices
+                .filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
+                .map((d) => d.trim()),
+            }
+          : {}),
+      }
+    : undefined;
+
+  const vitals: VitalsSnapshot | undefined = isRecord(value.vitals)
+    ? {
+        bloodPressure: optionalString(value.vitals.bloodPressure) || null,
+        heightCm: typeof value.vitals.heightCm === 'number' && Number.isFinite(value.vitals.heightCm) ? value.vitals.heightCm : null,
+        weightKg: typeof value.vitals.weightKg === 'number' && Number.isFinite(value.vitals.weightKg) ? value.vitals.weightKg : null,
+      }
+    : undefined;
+
+  const recommendations = Array.isArray(value.recommendations)
+    ? value.recommendations
+        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        .map((item) => item.trim())
+    : undefined;
+
   return {
     title: optionalString(value.title),
     date: isIsoDate(value.date) ? value.date : undefined,
@@ -1666,6 +1733,9 @@ function normalizeExtractedEvent(value: Record<string, unknown>, fileName?: stri
     facility: optionalString(value.facility),
     doctorName: optionalString(value.doctorName),
     customCategory: optionalString(value.customCategory),
+    ...(patientInfo && Object.keys(patientInfo).length > 0 ? { patientInfo } : {}),
+    ...(labMetadata && Object.keys(labMetadata).length > 0 ? { labMetadata } : {}),
+    ...(vitals ? { vitals } : {}),
     physicalExam,
     diagnoses: Array.isArray(value.diagnoses)
       ? value.diagnoses
@@ -1677,6 +1747,7 @@ function normalizeExtractedEvent(value: Record<string, unknown>, fileName?: stri
     imagingResults,
     vaccinations,
     hospitalization,
+    ...(recommendations && recommendations.length > 0 ? { recommendations } : {}),
     advice: optionalString(value.advice),
     nextFollowUp: isIsoDate(value.nextFollowUp) ? value.nextFollowUp : undefined,
     notes: optionalString(value.notes),

@@ -14,6 +14,7 @@ import {
   LoaderCircle,
   PlayCircle,
   RefreshCw,
+  ScanText,
   StopCircle,
   Trash2,
   X,
@@ -40,8 +41,11 @@ interface RawFilesManagerModalProps {
   isBatchBusy?: boolean;
   onClose: () => void;
   onRunOcrForSource: (member: FamilyMember, source: HealthSource) => Promise<RawOcrRunOutcome | void>;
+  onRunOcrForAllSources?: (
+    items: Array<{ member: FamilyMember; source: HealthSource }>,
+    scopedMember?: FamilyMember,
+  ) => void | Promise<void>;
   onCancelOcr?: () => void;
-  onRefreshWorkspace: () => Promise<void>;
   onDeleteSource?: (memberId: string, source: HealthSource) => Promise<void>;
   onRelocateSource?: (source: HealthSource, fromMemberId: string, toMemberId: string) => Promise<void>;
   showToast: (message: string, type?: 'success' | 'error' | 'info') => void;
@@ -98,8 +102,8 @@ export function RawFilesManagerModal({
   isBatchBusy = false,
   onClose,
   onRunOcrForSource,
+  onRunOcrForAllSources,
   onCancelOcr,
-  onRefreshWorkspace,
   onDeleteSource,
   onRelocateSource,
   showToast,
@@ -108,7 +112,6 @@ export function RawFilesManagerModal({
   const [viewingId, setViewingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [isMoving, setIsMoving] = useState(false);
-  const [isRefreshing, setIsRefreshing] = useState(false);
   const [memberFilter, setMemberFilter] = useState<string>(selectedMemberId || 'all');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [relocatingSourceInfo, setRelocatingSourceInfo] = useState<{ member: FamilyMember; source: HealthSource } | null>(null);
@@ -373,6 +376,21 @@ export function RawFilesManagerModal({
     return allEntries.filter((entry) => entry.member.id === memberFilter);
   }, [allEntries, memberFilter]);
 
+  const activeScopedMember = useMemo(
+    () =>
+      memberFilter !== 'all'
+        ? members.find((member) => member.id === memberFilter)
+        : members.length === 1
+          ? members[0]
+          : undefined,
+    [memberFilter, members],
+  );
+
+  const ocrTargetEntries = useMemo(
+    () => memberScopedEntries.filter((entry) => !entry.isMergedAway),
+    [memberScopedEntries],
+  );
+
   const errorPendingCount = memberScopedEntries.filter((entry) => entry.isErrorOrPending).length;
   const processedCount = memberScopedEntries.length - errorPendingCount;
 
@@ -494,25 +512,34 @@ export function RawFilesManagerModal({
           </div>
 
           <div className="flex items-center gap-1 shrink-0">
-            <button
-              type="button"
-              onClick={async () => {
-                setIsRefreshing(true);
-                try {
-                  await onRefreshWorkspace();
-                  showToast('Đã làm mới danh sách tài liệu.', 'success');
-                } catch {
-                  showToast('Không thể làm mới danh sách.', 'error');
-                } finally {
-                  setIsRefreshing(false);
+            {onRunOcrForAllSources && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (ocrTargetEntries.length === 0 || isBatchBusy || processingId !== null) return;
+                  const targetItems = ocrTargetEntries.map((entry) => ({
+                    member: entry.member,
+                    source: entry.source,
+                  }));
+                  onClose();
+                  void onRunOcrForAllSources(targetItems, activeScopedMember);
+                }}
+                disabled={isBatchBusy || processingId !== null || ocrTargetEntries.length === 0}
+                className="h-9 w-9 flex items-center justify-center rounded-xl bg-emerald-500/15 border border-emerald-500/30 hover:bg-emerald-500/25 text-emerald-300 hover:text-emerald-200 transition-colors disabled:opacity-40 disabled:pointer-events-none active:scale-95"
+                title={
+                  activeScopedMember
+                    ? `OCR toàn bộ ${ocrTargetEntries.length} tài liệu của ${activeScopedMember.name}`
+                    : `OCR toàn bộ ${ocrTargetEntries.length} tài liệu`
                 }
-              }}
-              disabled={isRefreshing}
-              className="h-9 w-9 flex items-center justify-center rounded-xl hover:bg-slate-800 text-slate-300 hover:text-white transition-colors"
-              aria-label="Làm mới"
-            >
-              <RefreshCw className={`w-4 h-4 ${isRefreshing ? 'animate-spin' : ''}`} />
-            </button>
+                aria-label={
+                  activeScopedMember
+                    ? `OCR toàn bộ tài liệu của ${activeScopedMember.name}`
+                    : 'OCR toàn bộ tài liệu'
+                }
+              >
+                <ScanText className="w-4 h-4" />
+              </button>
+            )}
             <button
               type="button"
               onClick={onClose}
