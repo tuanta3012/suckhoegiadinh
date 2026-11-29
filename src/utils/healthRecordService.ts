@@ -61,6 +61,9 @@ const METRIC_STANDARDIZATION_MAP: Array<{
   { standardKey: 'CL', aliases: ['cl', 'clo', 'clorua', 'chloride', 'cl huyet thanh', 'dinh luong clo'] },
   { standardKey: 'BLOOD_GROUP', aliases: ['nhom mau', 'nhom mau abo', 'nhom mau he abo', 'nhom mau abo rhesus', 'nhom mau abo rh', 'blood group', 'blood type', 'abo'] },
   { standardKey: 'RH_FACTOR', aliases: ['rh', 'rhesus', 'rhesus factor', 'yeu to rh', 'yeu to rhesus', 'nhom mau rh', 'khang nguyen d', 'rh d', 'rhd'] },
+  { standardKey: 'HBSAB', aliases: ['hbsab', 'anti hbs', 'dinh luong hbsab', 'khang the viem gan b', 'anti hbs quantitative'] },
+  { standardKey: 'HBSAG', aliases: ['hbsag', 'viem gan b hbsag', 'khang nguyen hbsag', 'hbsag qualitative', 'hbsag mien dich'] },
+  { standardKey: 'PCT', aliases: ['pct', 'the tich khoi tieu cau', 'plateletcrit', 'pct tieu cau'] },
 ];
 
 const METRIC_ALIAS_TO_KEY = new Map(

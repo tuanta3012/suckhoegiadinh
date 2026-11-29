@@ -40,6 +40,45 @@ export function cleanExtractedJson(value: unknown): JsonRecord {
     );
   }
 
+  if (isRecord(result.patient_info)) {
+    if (!result.patientName && typeof result.patient_info.name === 'string') result.patientName = result.patient_info.name;
+    if (!result.patientBirthDate && typeof result.patient_info.birth_date === 'string') result.patientBirthDate = result.patient_info.birth_date;
+    if (!result.patientGender && typeof result.patient_info.gender === 'string') result.patientGender = result.patient_info.gender;
+  }
+  if (isRecord(result.lab_metadata)) {
+    if (!result.facility && typeof result.lab_metadata.facility === 'string') result.facility = result.lab_metadata.facility;
+    if (!result.doctorName && typeof result.lab_metadata.doctor_name === 'string') result.doctorName = result.lab_metadata.doctor_name;
+  }
+  if (isRecord(result.vitals)) {
+    if (!result.physicalExam || Object.keys(result.physicalExam).length === 0) {
+      result.physicalExam = {
+        height_cm: typeof result.vitals.height_cm === 'number' ? result.vitals.height_cm : undefined,
+        weight_kg: typeof result.vitals.weight_kg === 'number' ? result.vitals.weight_kg : undefined,
+        bp_mmHg: typeof result.vitals.blood_pressure === 'string' && result.vitals.blood_pressure.trim() ? result.vitals.blood_pressure.trim() : undefined,
+      };
+    }
+  }
+  if (Array.isArray(result.tests)) {
+    const rawMetrics = Array.isArray(result.metrics) ? result.metrics : [];
+    for (const test of result.tests) {
+      if (!isRecord(test)) continue;
+      rawMetrics.push({
+        name: test.name,
+        standardKey: test.standardKey || test.name,
+        value: test.value,
+        secondaryValue: test.secondary_value,
+        unit: test.unit,
+        secondaryUnit: test.secondary_unit,
+        refRange: test.reference_range,
+        status: test.interpretation_note,
+      });
+    }
+    result.metrics = rawMetrics;
+  }
+  if (Array.isArray(result.recommendations) && (!result.advice || typeof result.advice !== 'string' || !result.advice.trim())) {
+    result.advice = result.recommendations.map(String).join('\n');
+  }
+
   if (typeof result.advice === 'string') {
     result.advice = deduplicateAdviceText(result.advice) || result.advice.trim();
   }
@@ -96,19 +135,23 @@ export function cleanExtractedJson(value: unknown): JsonRecord {
       }
       const identity = standardKey.toUpperCase();
       const existing = metrics.get(identity);
-      if (!existing || (!existing.refRange && cleanedMetric.refRange) || (!existing.unit && cleanedMetric.unit)) {
-        const mergedRefRange = cleanedMetric.refRange || existing?.refRange;
-        const mergedMetric: JsonRecord = {
-          ...(existing || {}),
-          ...cleanedMetric,
-          unit: cleanedMetric.unit || (typeof existing?.unit === 'string' ? existing.unit : ''),
-        };
-        if (typeof mergedRefRange === 'string' && mergedRefRange) {
-          mergedMetric.refRange = mergedRefRange;
-        } else {
-          delete mergedMetric.refRange;
+      if (!existing) {
+        metrics.set(identity, cleanedMetric);
+      } else {
+        const existingUnit = String(existing.unit || '').trim().toLowerCase();
+        const newUnit = String(cleanedMetric.unit || '').trim().toLowerCase();
+        if (existingUnit && newUnit && existingUnit !== newUnit && existing.secondaryValue === undefined) {
+          existing.secondaryValue = cleanedMetric.value;
+          existing.secondaryUnit = cleanedMetric.unit;
+        } else if (!existing.unit && cleanedMetric.unit) {
+          existing.unit = cleanedMetric.unit;
         }
-        metrics.set(identity, mergedMetric);
+        if (!existing.refRange && cleanedMetric.refRange) {
+          existing.refRange = cleanedMetric.refRange;
+        }
+        if (!existing.status && cleanedMetric.status) {
+          existing.status = cleanedMetric.status;
+        }
       }
     }
     result.metrics = Array.from(metrics.values());

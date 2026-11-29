@@ -114,17 +114,53 @@ Hãy trả về DUY NHẤT một JSON object tuân thủ đúng cấu trúc:
   "date": "YYYY-MM-DD",
   "type": "comprehensive_exam" | "medical_report" | "test_result" | "imaging" | "prescription" | "vaccination" | "discharge" | "other",
   "customCategory": "Tên phân loại nếu type là other",
-  "patientName": "Họ và tên thuần túy của bệnh nhân ghi trên tài liệu (KHÔNG kèm tiền tố Ông/Bà/Họ tên/Giới tính; chuẩn hóa viết hoa có dấu tiếng Việt đầy đủ, VD: 'TRUONG ANH TUAN' -> 'Trương Anh Tuấn')",
+  "patient_info": {
+    "name": "Họ và tên bệnh nhân thực tế",
+    "birth_date": "YYYY-MM-DD hoặc YYYY",
+    "gender": "Nam | Nữ | Khác",
+    "file_id": "Mã hồ sơ nếu có",
+    "id_number": "CCCD/BHYT nếu có",
+    "address": "Địa chỉ nếu có"
+  },
+  "lab_metadata": {
+    "facility": "Tên cơ sở y tế / phòng xét nghiệm",
+    "doctor_name": "Bác sĩ chỉ định hoặc ký duyệt",
+    "registration_time": "Thời gian đăng ký",
+    "sampling_time": "Thời gian lấy mẫu",
+    "receipt_time": "Thời gian nhận mẫu",
+    "report_time": "Thời gian trả kết quả",
+    "analyzer_devices": ["Tên máy xét nghiệm nếu có"]
+  },
+  "vitals": {
+    "blood_pressure": "Huyết áp (mmHg) hoặc null",
+    "height_cm": null,
+    "weight_kg": null
+  },
+  "tests": [
+    {
+      "category": "Huyết học | Sinh hóa | Miễn dịch | Nước tiểu | Đông máu | Khác",
+      "name": "Tên chỉ số gốc",
+      "standardKey": "WBC | CREATININ | HBSAB | ...",
+      "value": 1000.0,
+      "secondary_value": null,
+      "unit": "mIU/mL",
+      "secondary_unit": null,
+      "reference_range": ">= 10",
+      "interpretation_note": "Bình thường / Đủ kháng thể"
+    }
+  ],
+  "recommendations": ["Khuyến nghị, lời dặn, lịch tái kiểm tra"],
+  "patientName": "Họ và tên thuần túy",
   "patientBirthDate": "YYYY-MM-DD hoặc YYYY",
-  "patientGender": "Nam" | "Nữ" | "Khác",
+  "patientGender": "Nam | Nữ | Khác",
   "facility": "Tên cơ sở y tế",
-  "doctorName": "Tên bác sĩ khám/kê đơn nếu có",
+  "doctorName": "Tên bác sĩ",
   "physicalExam": null,
   "diagnoses": ["Chẩn đoán 1"],
   "medications": [{ "name": "Tên thuốc", "dosage": "500mg", "quantity": "20 viên", "frequency": "2 lần/ngày", "timing": "Sau ăn", "duration": "10 ngày", "instructions": "Uống nhiều nước" }],
   "vaccinations": [],
   "hospitalization": null,
-  "metrics": [{ "name": "Tên chỉ số", "standardKey": "WBC", "value": 6.41, "unit": "G/L", "refRange": "3.9-10", "status": "normal" }],
+  "metrics": [],
   "imagingResults": [{ "modality": "Siêu âm", "findings": "Mô tả", "conclusion": "Kết luận" }],
   "extractedData": {},
   "advice": "Lời dặn của bác sĩ",

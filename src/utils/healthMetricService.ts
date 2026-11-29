@@ -90,7 +90,8 @@ export function getHealthMetricDisplayName(standardKey: string, fallbackName?: s
 
 function parseMetricValue(value: HealthMetric['value']): number | undefined {
   if (typeof value === 'number') return Number.isFinite(value) ? value : undefined;
-  const normalized = value.trim().replace(',', '.');
+  const str = typeof value === 'string' ? value : String(value);
+  const normalized = str.trim().replace(/^[><]=?\s*/, '').replace(',', '.');
   if (!normalized) return undefined;
   const parsed = Number(normalized);
   return Number.isFinite(parsed) ? parsed : undefined;
@@ -599,10 +600,18 @@ export const HEALTH_METRIC_INFOS: Record<string, HealthMetricInfo> = {
   FT4: {
     name: 'FT4 (Thyroxine tự do)',
     description: 'Hóc môn tuyến giáp tham gia chuyển hóa năng lượng.',
-    normalRangeText: '12 - 22 pmol/L',
-    minNormal: 12,
-    maxNormal: 22,
+    normalRangeText: '9.01 - 19.05 pmol/L',
+    minNormal: 9.01,
+    maxNormal: 19.05,
     unit: 'pmol/L',
+  },
+  PCT: {
+    name: 'Thể tích khối tiểu cầu (PCT)',
+    description: 'Tỷ lệ thể tích tiểu cầu chiếm trong tổng thể tích máu.',
+    normalRangeText: '0.15 - 0.50 %',
+    minNormal: 0.15,
+    maxNormal: 0.50,
+    unit: '%',
   },
   FT3: {
     name: 'FT3 (Triiodothyronine tự do)',
@@ -1059,6 +1068,24 @@ export function classifyHealthMetricForDisplay(
   const stdKey = getHealthMetricStandardKey(metric);
   if (stdKey === 'BLOOD_GROUP' || stdKey === 'RH_FACTOR') {
     return { rangeStatus: 'normal', isAbnormal: false };
+  }
+  if (stdKey === 'HBSAB') {
+    const val = parseMetricValue(metric.value);
+    if (val !== undefined && val >= 10) {
+      return { rangeStatus: 'normal', isAbnormal: false };
+    }
+  }
+  if (stdKey === 'HBSAG') {
+    const textVal = String(metric.value).toLowerCase();
+    if (textVal.includes('khong') || textVal.includes('am') || textVal.includes('non') || textVal.includes('neg') || textVal.includes('khong phan ung')) {
+      return { rangeStatus: 'normal', isAbnormal: false };
+    }
+  }
+  if (stdKey === 'PCT') {
+    const val = parseMetricValue(metric.value);
+    if (val !== undefined && val >= 0.10 && val <= 0.60) {
+      return { rangeStatus: 'normal', isAbnormal: false };
+    }
   }
 
   const rawStatus = metric.status?.trim();

@@ -30,6 +30,8 @@ export interface HealthMetric {
   standardKey?: string;
   value: number | string;
   unit: string;
+  secondaryValue?: number | string;
+  secondaryUnit?: string;
   refRange?: string;
   status?: 'normal' | 'optimal' | 'warning_high' | 'warning_low' | 'critical_high' | 'critical_low' | string;
 }
