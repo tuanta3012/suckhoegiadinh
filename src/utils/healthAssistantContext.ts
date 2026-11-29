@@ -21,12 +21,36 @@ const MEDICAL_SOURCE_DOMAINS = [
   'medlineplus.gov',
   'pubmed.ncbi.nlm.nih.gov',
   'ncbi.nlm.nih.gov',
+  'nih.gov',
   'fda.gov',
   'ema.europa.eu',
   'cancer.gov',
   'mayoclinic.org',
   'clevelandclinic.org',
   'heart.org',
+  'msdmanuals.com',
+  'merckmanuals.com',
+  'uptodate.com',
+  'drugs.com',
+  'diabetes.org',
+  'kidney.org',
+  'endocrine.org',
+  'webmd.com',
+  'healthline.com',
+  'medscape.com',
+  'bmj.com',
+  'nejm.org',
+  'thelancet.com',
+  'cochrane.org',
+  'vinmec.com',
+  'tamanhhospital.vn',
+  'bachmai.gov.vn',
+  'benhvien108.vn',
+  'medlatec.vn',
+  'suckhoedoisong.vn',
+  'bvnguyentriphuong.com.vn',
+  'nhidong.org.vn',
+  'bvdaihoc.com.vn',
 ];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -300,14 +324,16 @@ export function isPersonalHealthHistoryQuery(
   const normalized = normalizeVietnamese(question);
   if (!normalized) return false;
 
-  const timelinePatterns = [
+  // Strictly personal history / record lookup patterns (visits, dates, clinics, active prescriptions, lab files)
+  const strictlyPersonalRecordPatterns = [
     /lan gan nhat/,
     /moi nhat/,
     /gan day nhat/,
     /vua roi/,
     /truoc day/,
     /lan truoc/,
-    /khi nao/,
+    /kham khi nao/,
+    /kham ngay/,
     /ngay nao/,
     /hom nao/,
     /o dau/,
@@ -321,53 +347,74 @@ export function isPersonalHealthHistoryQuery(
     /tien su/,
     /ho so/,
     /don thuoc/,
-    /uong thuoc gi/,
     /thuoc dang uong/,
     /thuoc da ke/,
+    /bac si ke/,
+    /da duoc ke/,
+    /(?:toi|minh)\s+dang\s+uong/,
     /ket qua xet nghiem/,
-    /chi so/,
-    /bac si dan/,
-    /dan do/,
-    /chuan doan/,
-    /chan doan/,
-    /kham o dau/,
-    /kham khi nao/,
-    /kham ngay/,
-    /lan kham/,
-    /dot kham/,
     /ket qua kham/,
     /so kham/,
     /benh an/,
     /tai kham/,
-    /tiem chung/,
-    /sieu am/,
-    /cua toi/,
-    /cua minh/,
-    /toi dang/,
-    /toi bi/,
-    /toi co/,
+    /lan kham/,
+    /dot kham/,
+    /bac si dan/,
+    /dan do/,
     /co ket qua gi/,
     /co benh gi/,
     /bi benh gi/,
   ];
 
-  if (timelinePatterns.some((pattern) => pattern.test(normalized))) {
+  if (strictlyPersonalRecordPatterns.some((pattern) => pattern.test(normalized))) {
     return true;
   }
 
-  // Questions asking general medical guidance/treatment/diet should still allow medical search
+  // Advisory, pharmacological, diet, reference-range, and general clinical knowledge questions
+  // should trigger medical search grounding rather than being treated as closed record lookups.
   const generalMedicalAdvicePatterns = [
     /nen an/,
     /kieng/,
     /xu tri/,
-    /luu y gi/,
+    /luu y/,
     /dieu tri/,
     /phong ngua/,
     /nguyen nhan/,
     /trieu chung/,
+    /bo sung/,
+    /uong thuoc gi/,
+    /nen uong/,
+    /dung thuoc/,
+    /hoat chat/,
+    /lieu dung/,
+    /ham luong/,
+    /tac dung phu/,
+    /tuong tac/,
+    /chong chi dinh/,
+    /cach dung/,
+    /cach uong/,
+    /binh thuong la bao nhieu/,
+    /nguong binh thuong/,
+    /muc an toan/,
+    /bao nhieu la (?:thieu|du|cao|thap|binh thuong)/,
+    /co nguy hiem khong/,
+    /co sao khong/,
+    /nen lam gi/,
+    /can lam gi/,
+    /uong gi/,
   ];
   if (generalMedicalAdvicePatterns.some((pattern) => pattern.test(normalized))) {
     return false;
+  }
+
+  // First-person self-record queries that did not match advisory/medication guidance
+  const selfRecordPatterns = [
+    /(?:chi so|ket qua|huyet ap|duong huyet|nhom mau|tiem chung|sieu am)\s+cua\s+(?:toi|minh)/,
+    /(?:cua toi|cua minh)\s+(?:la bao nhieu|the nao|ra sao|la gi|on khong|cao khong|thap khong|binh thuong khong)/,
+    /^(?:toi|minh)\s+(?:dang|bi|co)\b/,
+  ];
+  if (selfRecordPatterns.some((pattern) => pattern.test(normalized))) {
+    return true;
   }
 
   const pseudoMembers = extraMemberNames
@@ -423,21 +470,8 @@ export function isPersonalHealthHistoryQuery(
   return false;
 }
 
-export function createMedicalSearchQuery(
-  question: string,
-  memberName?: string,
-  extraMemberNames: string[] = [],
-): string {
-  const allMemberNames = [
-    ...(memberName?.trim() ? [memberName.trim()] : []),
-    ...extraMemberNames.map((n) => n?.trim()).filter((n): n is string => Boolean(n)),
-  ];
-  if (!question || !question.trim() || isPersonalHealthHistoryQuery(question, allMemberNames)) {
-    return '';
-  }
-
-  let query = question;
-  const aliasesToStrip = buildNameAliasesToStrip(allMemberNames);
+function sanitizeMedicalSearchText(rawText: string, aliasesToStrip: string[]): string {
+  let query = rawText;
   for (const alias of aliasesToStrip) {
     const escaped = escapeRegExp(alias);
     query = query.replace(new RegExp(`(?<!\\p{L})${escaped}(?!\\p{L})`, 'giu'), ' ');
@@ -452,22 +486,87 @@ export function createMedicalSearchQuery(
   return query
     .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, ' ')
     .replace(/\b(?:https?:\/\/|www\.)\S+/gi, ' ')
-    .replace(/\b(?:tôi|mình|em|anh|chị|ông|bà|bố|mẹ|con|của tôi|của mình|bệnh nhân)\b/gi, ' ')
+    .replace(/\b(?:tôi|mình|em|anh|chị|ông|bà|bố|mẹ|con|của tôi|của mình|bệnh nhân|thành viên)\b/gi, ' ')
     .replace(/\d+/g, ' ')
     .replace(/[^\p{L}\p{M}\s-]/gu, ' ')
     .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 400);
+    .trim();
 }
 
-export function isApprovedMedicalCitationUrl(value: string): boolean {
+export function createMedicalSearchQuery(
+  question: string,
+  memberName?: string,
+  extraMemberNames: string[] = [],
+  history: HealthAssistantHistoryMessage[] = [],
+): string {
+  const allMemberNames = [
+    ...(memberName?.trim() ? [memberName.trim()] : []),
+    ...extraMemberNames.map((n) => n?.trim()).filter((n): n is string => Boolean(n)),
+  ];
+  if (!question || !question.trim() || isPersonalHealthHistoryQuery(question, allMemberNames)) {
+    return '';
+  }
+
+  const aliasesToStrip = buildNameAliasesToStrip(allMemberNames);
+  const sanitizedCurrent = sanitizeMedicalSearchText(question, aliasesToStrip);
+  if (!sanitizedCurrent) return '';
+
+  const currentWordCount = sanitizedCurrent.split(/\s+/).filter(Boolean).length;
+  const normalizedCurrent = normalizeVietnamese(sanitizedCurrent);
+  const looksLikeFollowUp =
+    currentWordCount <= 6 ||
+    /(?:cu the|loai nao|thuoc gi|the nao|nhu the nao|vay|con|nua|bao lau|lieu|tac dung phu|cach dung)/.test(
+      normalizedCurrent,
+    );
+
+  if (looksLikeFollowUp && Array.isArray(history) && history.length > 0) {
+    const recentUserMessages = [...history]
+      .reverse()
+      .filter((msg) => msg?.role === 'user' && typeof msg.text === 'string' && msg.text.trim());
+    const fallbackMessages = [...history]
+      .reverse()
+      .filter((msg) => typeof msg?.text === 'string' && msg.text.trim());
+
+    for (const candidate of [...recentUserMessages, ...fallbackMessages]) {
+      const sanitizedTopic = sanitizeMedicalSearchText(candidate.text, aliasesToStrip).slice(0, 160).trim();
+      if (!sanitizedTopic) continue;
+      if (normalizeVietnamese(sanitizedTopic) === normalizedCurrent) continue;
+      return `${sanitizedTopic} ${sanitizedCurrent}`.trim().slice(0, 400);
+    }
+  }
+
+  return sanitizedCurrent.slice(0, 400);
+}
+
+function matchesApprovedMedicalDomain(candidateHostOrTitle: string): boolean {
+  const cleaned = candidateHostOrTitle.trim().toLowerCase();
+  if (!cleaned) return false;
+  return MEDICAL_SOURCE_DOMAINS.some((domain) => {
+    if (cleaned === domain || cleaned.endsWith(`.${domain}`)) return true;
+    // Handle grounding chunk titles like "ods.od.nih.gov - Vitamin D" or "vinmec.com"
+    const hostTokenMatch = cleaned.match(/\b([a-z0-9-]+(?:\.[a-z0-9-]+)+)\b/);
+    if (hostTokenMatch) {
+      const token = hostTokenMatch[1];
+      return token === domain || token.endsWith(`.${domain}`);
+    }
+    return false;
+  });
+}
+
+export function isApprovedMedicalCitationUrl(value: string, title?: string): boolean {
   try {
     const url = new URL(value);
     if (url.protocol !== 'https:' || url.username || url.password) return false;
     const hostname = url.hostname.toLowerCase();
-    return MEDICAL_SOURCE_DOMAINS.some(
-      (domain) => hostname === domain || hostname.endsWith(`.${domain}`),
-    );
+    if (matchesApprovedMedicalDomain(hostname)) {
+      return true;
+    }
+    // Google Search grounding with @google/genai returns vertexaisearch redirect URIs where
+    // chunk.web.title holds the resolved publisher domain (e.g. "who.int", "ods.od.nih.gov", "vinmec.com").
+    if (hostname === 'vertexaisearch.cloud.google.com' && title) {
+      return matchesApprovedMedicalDomain(title);
+    }
+    return false;
   } catch {
     return false;
   }
@@ -490,15 +589,16 @@ export function filterMedicalAssistantCitations(chunks: unknown): {
 
   for (const chunk of webChunks) {
     const url = typeof chunk.uri === 'string' ? chunk.uri : '';
-    if (!url || !isApprovedMedicalCitationUrl(url)) {
+    const title = typeof chunk.title === 'string' ? chunk.title.trim() : '';
+    if (!url || !isApprovedMedicalCitationUrl(url, title)) {
       allSourcesApproved = false;
       continue;
     }
 
     if (citations.some((citation) => citation.url === url)) continue;
     citations.push({
-      title: typeof chunk.title === 'string' && chunk.title.trim()
-        ? chunk.title.trim().slice(0, 200)
+      title: title
+        ? title.slice(0, 200)
         : new URL(url).hostname,
       url,
     });

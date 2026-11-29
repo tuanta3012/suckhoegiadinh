@@ -15,7 +15,7 @@ import {
   HEALTH_RESEARCH_SYSTEM_INSTRUCTION,
   type HealthAssistantResearch,
 } from './healthAiPrompts';
-import { createMedicalSearchQuery } from './healthAssistantContext';
+import { createMedicalSearchQuery, type HealthAssistantHistoryMessage } from './healthAssistantContext';
 import { isRequestCancelledError } from './geminiErrorMessages';
 import { TASK_MODELS } from './geminiModels';
 import { sleep } from './healthRecordService';
@@ -1037,9 +1037,15 @@ export async function researchHealthQuestionWithPool(
     requestId?: string;
     signal?: AbortSignal;
     extraMemberNames?: string[];
+    history?: HealthAssistantHistoryMessage[];
   } = {},
 ): Promise<HealthAssistantResearch> {
-  const searchQuery = createMedicalSearchQuery(question, memberName, options.extraMemberNames);
+  const searchQuery = createMedicalSearchQuery(
+    question,
+    memberName,
+    options.extraMemberNames,
+    options.history,
+  );
   if (!searchQuery) return { summary: null, citations: [] };
 
   let requestContext = options.requestContext;
@@ -1057,7 +1063,11 @@ export async function researchHealthQuestionWithPool(
   try {
     const { text } = await executeGeminiWithPool({
       task: 'assistant',
-      contents: [{ text: `Tìm thông tin y tế đáng tin cậy về chủ đề sau: ${searchQuery}` }],
+      contents: [
+        {
+          text: `Tìm thông tin y khoa, hướng dẫn lâm sàng, hoạt chất/nhóm thuốc tham khảo, liều tham khảo, lưu ý an toàn và chăm sóc sức khỏe đáng tin cậy về chủ đề sau: ${searchQuery}`,
+        },
+      ],
       systemInstruction: HEALTH_RESEARCH_SYSTEM_INSTRUCTION,
       generationConfig: { tools: [{ googleSearch: {} }] },
       clientGeminiKeys: options.clientGeminiKeys,
@@ -1065,8 +1075,8 @@ export async function researchHealthQuestionWithPool(
       requestId: options.requestId,
       signal: options.signal,
       maxPoolPasses: 1,
-      timeoutMs: 12_000,
-      attemptTimeoutMs: 10_000,
+      timeoutMs: 16_000,
+      attemptTimeoutMs: 13_000,
       skipFailurePenalties: true,
       nonFatal: true,
       onGroundingChunks: (chunks) => {

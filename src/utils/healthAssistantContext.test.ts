@@ -118,4 +118,62 @@ describe('health assistant context', () => {
     expect(result.trusted).toBe(true);
     expect(result.citations).toHaveLength(2);
   });
+
+  it('allows medical search for advisory/medication questions and preserves sanitized history topic on short follow-ups', () => {
+    expect(
+      isPersonalHealthHistoryQuery('Uống thuốc gì cụ thể?', ['Trương Quang Minh']),
+    ).toBe(false);
+    expect(
+      isPersonalHealthHistoryQuery('Thiếu Vitamin D nên uống thuốc gì, liều tham khảo bao nhiêu?', ['Trương Quang Minh']),
+    ).toBe(false);
+    expect(
+      isPersonalHealthHistoryQuery('Tôi đang uống thuốc gì?', ['Trương Quang Minh']),
+    ).toBe(true);
+    expect(
+      isPersonalHealthHistoryQuery('Đơn thuốc của Vũ Thị Tú Anh gồm những gì?', ['Vũ Thị Tú Anh']),
+    ).toBe(true);
+
+    const followUpSearchQuery = createMedicalSearchQuery(
+      'Uống thuốc gì cụ thể?',
+      'Trương Quang Minh',
+      [],
+      [
+        { role: 'user', text: 'Trương Quang Minh thiếu Vitamin D 15 ng/mL thì nên bổ sung bằng cách nào?' },
+        { role: 'assistant', text: 'Có thể bổ sung qua ăn uống, tắm nắng và thực phẩm bổ sung.' },
+      ],
+    );
+    expect(followUpSearchQuery).toContain('Vitamin D');
+    expect(followUpSearchQuery).toContain('Uống thuốc gì cụ thể');
+    expect(followUpSearchQuery).not.toContain('Trương Quang Minh');
+    expect(followUpSearchQuery).not.toMatch(/\d/);
+  });
+
+  it('accepts Vertex AI grounding redirect URLs only when the publisher title matches an approved medical domain', () => {
+    const approvedRedirect = filterMedicalAssistantCitations([
+      {
+        web: {
+          title: 'ods.od.nih.gov',
+          uri: 'https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQE123',
+        },
+      },
+      {
+        web: {
+          title: 'vinmec.com',
+          uri: 'https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQE456',
+        },
+      },
+    ]);
+    expect(approvedRedirect.trusted).toBe(true);
+    expect(approvedRedirect.citations).toHaveLength(2);
+
+    const unapprovedRedirect = filterMedicalAssistantCitations([
+      {
+        web: {
+          title: 'random-blog.example',
+          uri: 'https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQE789',
+        },
+      },
+    ]);
+    expect(unapprovedRedirect).toEqual({ citations: [], trusted: false });
+  });
 });

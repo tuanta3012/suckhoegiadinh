@@ -9834,8 +9834,8 @@ export function HealthDashboard({
                         <p className="text-sm font-bold text-slate-800">
                           Xin chào {selectedMember?.name || 'bạn'}! Bạn muốn hỏi gì?
                         </p>
-                        <p className="mt-1 max-w-xs text-xs text-slate-500">
-                          Hỏi về hồ sơ của bạn, nhắc tên thành viên khác để hỏi chéo, hoặc kiến thức y tế tham khảo (không thay thế bác sĩ).
+                        <p className="mt-1 max-w-sm text-xs text-slate-500">
+                          Hỏi về hồ sơ của bạn, nhắc tên thành viên khác để hỏi chéo, hoặc tìm hiểu kiến thức y khoa, chỉ số xét nghiệm và hoạt chất tham khảo (không thay thế bác sĩ).
                         </p>
                         <div className="mt-4 flex max-w-lg flex-wrap justify-center gap-2">
                           {[
@@ -9843,7 +9843,7 @@ export function HealthDashboard({
                             'Các thuốc gần đây là gì?',
                             'Huyết áp thay đổi thế nào?',
                             'Sắp tới có lịch tái khám không?',
-                            'Tăng huyết áp là gì?',
+                            'Thiếu Vitamin D nên bổ sung thế nào?',
                           ].map((promptText) => (
                             <button
                               key={promptText}

@@ -700,6 +700,7 @@ async function startServer() {
               requestId: getGeminiRequestId(res),
               signal: controller.signal,
               extraMemberNames,
+              history,
             },
           );
           const prompt = createHealthAssistantPrompt(
@@ -750,6 +751,7 @@ async function startServer() {
           requestId: getGeminiRequestId(res),
           signal: requestSignal,
           extraMemberNames,
+          history,
         },
       );
       const prompt = createHealthAssistantPrompt(

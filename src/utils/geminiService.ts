@@ -361,6 +361,7 @@ async function runDirectGeminiFallback<T>(
       requestContext,
       requestId,
       extraMemberNames: familyContexts.map((ctx) => ctx.memberName),
+      history,
     });
     const prompt = createHealthAssistantPrompt(
       question,
@@ -1138,7 +1139,7 @@ function normalizeHealthAssistantCitations(value: unknown): HealthAssistantCitat
   if (!Array.isArray(value)) return [];
   return value.flatMap((item): HealthAssistantCitation[] => {
     if (!isRecord(item) || typeof item.title !== 'string' || typeof item.url !== 'string') return [];
-    return isApprovedMedicalCitationUrl(item.url)
+    return isApprovedMedicalCitationUrl(item.url, item.title)
       ? [{ title: item.title.slice(0, 200), url: item.url }]
       : [];
   }).slice(0, 6);
@@ -1373,6 +1374,7 @@ export async function streamHealthAssistant(
         requestContext,
         requestId,
         extraMemberNames: promptFamilyContexts.map((ctx) => ctx.memberName),
+        history: normalizedHistory,
       });
       onSources?.(research.citations);
       const prompt = createHealthAssistantPrompt(
