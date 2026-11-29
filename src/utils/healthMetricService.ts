@@ -964,37 +964,43 @@ export function extractAbnormalHealthMetricOptions(
   timeline: HealthEvent[],
   gender?: 'male' | 'female' | 'other',
 ): HealthMetricOption[] {
-  const labelByKey = new Map<string, string>();
+  const labelByNormalized = new Map<string, HealthMetricOption>();
   for (const event of timeline) {
     for (const metric of event.metrics || []) {
       const key = getHealthMetricStandardKey(metric);
       if (!key) continue;
       const { isAbnormal } = classifyHealthMetricForDisplay(metric, gender);
-      if (isAbnormal && !labelByKey.has(key)) {
-        labelByKey.set(key, getHealthMetricDisplayName(key, metric.name));
+      if (isAbnormal) {
+        const label = getHealthMetricDisplayName(key, metric.name);
+        const normLabel = label.trim().toLowerCase();
+        if (!labelByNormalized.has(normLabel)) {
+          labelByNormalized.set(normLabel, { key, label });
+        }
       }
     }
   }
-  return Array.from(labelByKey.entries()).map(([key, label]) => ({
-    key,
-    label,
-  }));
+  return Array.from(labelByNormalized.values());
 }
 
 export function extractOverviewHealthMetricOptions(
   timeline: HealthEvent[],
   gender?: 'male' | 'female' | 'other',
 ): HealthMetricOption[] {
-  const optionsByKey = new Map<string, HealthMetricOption>();
+  const optionsByLabel = new Map<string, HealthMetricOption>();
+
+  const addOption = (opt: HealthMetricOption) => {
+    const normLabel = opt.label.trim().toLowerCase();
+    if (!optionsByLabel.has(normLabel)) {
+      optionsByLabel.set(normLabel, opt);
+    }
+  };
 
   if (buildHealthMetricChartData(timeline, VITAL_BP_KEY).length > 0) {
-    optionsByKey.set(VITAL_BP_KEY, { key: VITAL_BP_KEY, label: 'Huyết áp' });
+    addOption({ key: VITAL_BP_KEY, label: 'Huyết áp' });
   }
 
   for (const abnormalOption of extractAbnormalHealthMetricOptions(timeline, gender)) {
-    if (!optionsByKey.has(abnormalOption.key)) {
-      optionsByKey.set(abnormalOption.key, abnormalOption);
-    }
+    addOption(abnormalOption);
   }
 
   const trailingVitals: Array<{ key: string; label: string }> = [
@@ -1003,12 +1009,12 @@ export function extractOverviewHealthMetricOptions(
   ];
 
   for (const vital of trailingVitals) {
-    if (buildHealthMetricChartData(timeline, vital.key).length > 0 && !optionsByKey.has(vital.key)) {
-      optionsByKey.set(vital.key, vital);
+    if (buildHealthMetricChartData(timeline, vital.key).length > 0) {
+      addOption(vital);
     }
   }
 
-  return Array.from(optionsByKey.values());
+  return Array.from(optionsByLabel.values());
 }
 
 export interface CategorizedHealthMetric {
