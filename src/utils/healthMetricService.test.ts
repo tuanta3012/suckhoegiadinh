@@ -303,7 +303,7 @@ describe('extractAbnormalHealthMetricOptions & resolveHealthMetricDisplayInfo', 
         },
         {
           name: 'T4 Tự Do',
-          value: 11.41,
+          value: 8.5,
           unit: 'pmol/L',
           refRange: '9.01-19.05',
         },
