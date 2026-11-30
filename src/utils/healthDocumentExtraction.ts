@@ -112,24 +112,82 @@ function parseRawMetricScalarAndUnit(
   return { value: rawVal, unit };
 }
 
+function extractEmbeddedMetadataFromHeader(text: string): {
+  birthDate?: string;
+  gender?: string;
+  fileId?: string;
+  idNumber?: string;
+  address?: string;
+} {
+  const result: {
+    birthDate?: string;
+    gender?: string;
+    fileId?: string;
+    idNumber?: string;
+    address?: string;
+  } = {};
+
+  const birthMatch = text.match(
+    /(?:ngày\s*sinh|ngay\s*sinh|năm\s*sinh|nam\s*sinh|dob|sinh\s*ngày)\s*[:\-–]?\s*(\d{1,2}[/-]\d{1,2}[/-]\d{4}|\d{4}[/-]\d{1,2}[/-]\d{1,2})/i,
+  );
+  if (birthMatch) {
+    result.birthDate = birthMatch[1];
+  } else {
+    const yearMatch = text.match(/(?:năm\s*sinh|nam\s*sinh|sinh\s*năm)\s*[:\-–]?\s*(\d{4})\b/i);
+    if (yearMatch) result.birthDate = yearMatch[1];
+  }
+
+  const genderMatch = text.match(
+    /(?:giới\s*tính|gioi\s*tinh|gender|sex)\s*[:\-–]?\s*(nam|nữ|nu|male|female)\b/i,
+  );
+  if (genderMatch) {
+    result.gender = genderMatch[1];
+  }
+
+  const fileIdMatch = text.match(
+    /(?:mã\s*(?:hồ\s*sơ|hs|bn|nb|y\s*tế|bệnh\s*nhân)|ma\s*(?:ho\s*so|hs|bn)|file\s*id|pid)\s*[:\-–]?\s*([a-zA-Z0-9_-]+)/i,
+  );
+  if (fileIdMatch) {
+    result.fileId = fileIdMatch[1];
+  }
+
+  const idNumMatch = text.match(
+    /(?:số\s*định\s*danh|so\s*dinh\s*danh|cccd|cmnd|căn\s*cước)\s*[:\-–]?\s*(\d{9,12})\b/i,
+  );
+  if (idNumMatch) {
+    result.idNumber = idNumMatch[1];
+  }
+
+  const addrMatch = text.match(
+    /(?:địa\s*chỉ|dia\s*chi|address)\s*[:\-–]?\s*([^:;\n\r]+?)(?=\s*(?:mã\s*(?:hồ\s*sơ|hs|bn)|tên\s*đơn\s*vị|công\s*ty|điện\s*thoại|sđt|chẩn\s*đoán|$))/i,
+  );
+  if (addrMatch && addrMatch[1].trim() && addrMatch[1].trim() !== '-') {
+    result.address = addrMatch[1].trim();
+  }
+
+  return result;
+}
+
 function normalizePatientMetadata(raw: unknown): PatientMetadata | undefined {
   if (!isRecord(raw)) return undefined;
-  const name = cleanOptionalString(raw.name);
-  const sanitizedName =
-    name && isRecognizablePatientName(name) ? sanitizeOcrPatientName(name) : name;
+  const rawName = cleanOptionalString(raw.name);
+  const embedded = rawName ? extractEmbeddedMetadataFromHeader(rawName) : {};
+  const sanitizedName = rawName ? sanitizeOcrPatientName(rawName) : undefined;
+  const finalName = sanitizedName || rawName;
+
+  const birthDate = cleanOptionalString(raw.birth_date ?? raw.birthDate) || embedded.birthDate;
+  const gender = cleanOptionalString(raw.gender) || embedded.gender;
+  const fileId = cleanOptionalString(raw.file_id ?? raw.fileId) || embedded.fileId;
+  const idNumber = cleanOptionalString(raw.id_number ?? raw.idNumber) || embedded.idNumber;
+  const address = cleanOptionalString(raw.address) || embedded.address;
+
   const info: PatientMetadata = {
-    ...(sanitizedName ? { name: sanitizedName } : {}),
-    ...(cleanOptionalString(raw.birth_date ?? raw.birthDate)
-      ? { birthDate: cleanOptionalString(raw.birth_date ?? raw.birthDate) }
-      : {}),
-    ...(cleanOptionalString(raw.gender) ? { gender: cleanOptionalString(raw.gender) } : {}),
-    ...(cleanOptionalString(raw.file_id ?? raw.fileId)
-      ? { fileId: cleanOptionalString(raw.file_id ?? raw.fileId) }
-      : {}),
-    ...(cleanOptionalString(raw.id_number ?? raw.idNumber)
-      ? { idNumber: cleanOptionalString(raw.id_number ?? raw.idNumber) }
-      : {}),
-    ...(cleanOptionalString(raw.address) ? { address: cleanOptionalString(raw.address) } : {}),
+    ...(finalName ? { name: finalName } : {}),
+    ...(birthDate ? { birthDate } : {}),
+    ...(gender ? { gender } : {}),
+    ...(fileId ? { fileId } : {}),
+    ...(idNumber ? { idNumber } : {}),
+    ...(address ? { address } : {}),
   };
   return Object.keys(info).length > 0 ? info : undefined;
 }
@@ -213,19 +271,44 @@ export function cleanExtractedJson(value: unknown): JsonRecord {
     );
   }
 
+  if (typeof result.patientName === 'string') {
+    const rawPatientName = result.patientName;
+    const embedded = extractEmbeddedMetadataFromHeader(rawPatientName);
+    if ((isPlaceholderFieldValue(result.patientBirthDate) || !result.patientBirthDate) && embedded.birthDate) {
+      result.patientBirthDate = embedded.birthDate;
+    }
+    if ((isPlaceholderFieldValue(result.patientGender) || !result.patientGender) && embedded.gender) {
+      result.patientGender = embedded.gender;
+    }
+    const sanitized = sanitizeOcrPatientName(rawPatientName);
+    if (sanitized) {
+      result.patientName = sanitized;
+    }
+  }
+
   const normalizedPatientInfo =
     normalizePatientMetadata(result.patientInfo) || normalizePatientMetadata(result.patient_info);
   delete result.patient_info;
   if (normalizedPatientInfo) {
     result.patientInfo = normalizedPatientInfo;
-    if (isPlaceholderFieldValue(result.patientName) && normalizedPatientInfo.name) {
+    if ((isPlaceholderFieldValue(result.patientName) || !result.patientName) && normalizedPatientInfo.name) {
       result.patientName = normalizedPatientInfo.name;
     }
-    if (isPlaceholderFieldValue(result.patientBirthDate) && normalizedPatientInfo.birthDate) {
+    if ((isPlaceholderFieldValue(result.patientBirthDate) || !result.patientBirthDate) && normalizedPatientInfo.birthDate) {
       result.patientBirthDate = normalizedPatientInfo.birthDate;
     }
-    if (isPlaceholderFieldValue(result.patientGender) && normalizedPatientInfo.gender) {
+    if ((isPlaceholderFieldValue(result.patientGender) || !result.patientGender) && normalizedPatientInfo.gender) {
       result.patientGender = normalizedPatientInfo.gender;
+    }
+  }
+
+  if (typeof result.patientName === 'string') {
+    const sanitized = sanitizeOcrPatientName(result.patientName);
+    if (sanitized) {
+      result.patientName = sanitized;
+      if (result.patientInfo && isRecord(result.patientInfo)) {
+        result.patientInfo.name = sanitized;
+      }
     }
   }
 

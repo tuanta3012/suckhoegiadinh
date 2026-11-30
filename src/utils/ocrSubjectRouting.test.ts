@@ -249,6 +249,37 @@ describe('OCR subject routing', () => {
     const pairs = findDuplicateFamilyMemberPairs([twinsA, twinsB], {});
     expect(pairs).toHaveLength(0);
   });
+
+  it('sanitizes and auto-matches complex OCR header strings without prompting unresolved subject modal', () => {
+    const familyMembers: FamilyMember[] = [
+      {
+        id: 'member-truong-anh-tuan',
+        name: 'Trương Anh Tuấn',
+        driveFolderId: 'f1',
+        profileFileId: 'p1',
+        birthDate: '1980-12-30',
+        gender: 'male',
+      },
+      {
+        id: 'member-vu-thi-tu-anh',
+        name: 'Vũ Thị Tú Anh',
+        driveFolderId: 'f2',
+        profileFileId: 'p2',
+        birthDate: '1981-06-08',
+        gender: 'female',
+      },
+    ];
+
+    const rawHeader1 = 'TRƯƠNG ANH TUẤN GIỚI TÍNH: NAM NGÀY SINH: 30/12/1980 ĐIỆN THOẠI: 0942074568 SỐ ĐỊNH DANH: - ĐỊA CHỈ: 46 ĐƯỜNG 81, PHƯỜNG TÂN HƯNG, THÀNH PHỐ HỒ CHÍ MINH MÃ HỒ SƠ: 26020379765 TÊN ĐƠN VỊ: WALKIN';
+    expect(sanitizeOcrPatientName(rawHeader1)).toBe('TRƯƠNG ANH TUẤN');
+    const result1 = findMemberByOcrPatientName(rawHeader1, familyMembers, '30/12/1980', 'Nam');
+    expect(result1.matched?.id).toBe('member-truong-anh-tuan');
+
+    const rawHeader2 = 'VŨ THỊ TÚ ANH (45 tuổi) Cân nặng/Weight: Công ty TNHH Đầu tư Kinh doanh Hạ tầng SCTV, số 32, đường số 5...';
+    expect(sanitizeOcrPatientName(rawHeader2)).toBe('VŨ THỊ TÚ ANH');
+    const result2 = findMemberByOcrPatientName(rawHeader2, familyMembers);
+    expect(result2.matched?.id).toBe('member-vu-thi-tu-anh');
+  });
 });
 
 

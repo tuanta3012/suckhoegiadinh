@@ -58,6 +58,7 @@ const METRIC_DISPLAY_NAMES: Record<string, string> = {
   RDW_CV: 'RDW-CV',
   PDW: 'PDW',
   ESR_1H: 'Máu lắng 1h',
+  ESR_2H: 'Máu lắng 2h',
   NA: 'Natri (Na⁺)',
   K: 'Kali (K⁺)',
   CL: 'Clo (Cl⁻)',
@@ -140,8 +141,22 @@ function parseMetricValue(value: HealthMetric['value']): number | undefined {
 }
 
 function normalizedUnit(unit: string): string {
+  const superscriptMap: Record<string, string> = {
+    '⁰': '0',
+    '¹': '1',
+    '²': '2',
+    '³': '3',
+    '⁴': '4',
+    '⁵': '5',
+    '⁶': '6',
+    '⁷': '7',
+    '⁸': '8',
+    '⁹': '9',
+  };
   return unit
     .trim()
+    .replace(/10([⁰¹²³⁴⁵⁶⁷⁸⁹]+)/g, (_, exp: string) => `10^${exp.replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹]/g, (c) => superscriptMap[c] || c)}`)
+    .replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹]/g, (c) => superscriptMap[c] || c)
     .toLowerCase()
     .replace(/[μµ]/g, 'u')
     .replace(/\s+/g, '')
@@ -569,7 +584,7 @@ function normalizeClinicalMetricValue(
   }
   if (
     standardKey === 'TSH' &&
-    (source === 'uiu/ml' || source === 'miu/l') &&
+    (source === 'uiu/ml' || source === 'miu/l' || source === 'mui/l' || source === 'uui/ml' || !source) &&
     (target === 'miu/l' || target === 'uiu/ml')
   ) {
     return value;
@@ -579,15 +594,24 @@ function normalizeClinicalMetricValue(
     if (source === 'pmol/l' && target === 'ng/dl') return value / 12.87;
     if ((source === 'ng/l' || source === 'pg/ml') && target === 'pmol/l') return value * 1.287;
     if (source === 'pmol/l' && (target === 'ng/l' || target === 'pg/ml')) return value / 1.287;
+    if ((source === 'pg/ml' && target === 'ng/l') || (source === 'ng/l' && target === 'pg/ml')) return value;
   }
   if (standardKey === 'FT3') {
     if ((source === 'pg/ml' || source === 'ng/l') && target === 'pmol/l') return value * 1.536;
     if (source === 'pmol/l' && (target === 'pg/ml' || target === 'ng/l')) return value / 1.536;
+    if ((source === 'pg/ml' && target === 'ng/l') || (source === 'ng/l' && target === 'pg/ml')) return value;
   }
   if (
-    standardKey === 'WBC' &&
-    (source === '10^9/l' || source === '10^3/ul' || source === 'g/l') &&
-    (target === '10⁹/l' || target === '10^9/l' || target === '10^3/ul' || target === 'g/l')
+    (standardKey === 'WBC' || standardKey === 'PLT') &&
+    (source === '10^9/l' || source === '10^3/ul' || source === 'k/ul' || source === 'g/l') &&
+    (target === '10^9/l' || target === '10^3/ul' || target === 'k/ul' || target === 'g/l')
+  ) {
+    return value;
+  }
+  if (
+    standardKey === 'RBC' &&
+    (source === 't/l' || source === '10^12/l' || source === '10^6/ul' || source === 'm/ul') &&
+    (target === 't/l' || target === '10^12/l' || target === '10^6/ul' || target === 'm/ul')
   ) {
     return value;
   }
@@ -610,13 +634,56 @@ function normalizeClinicalMetricValue(
   if (standardKey === 'VITAMIN_D') {
     if (source === 'nmol/l' && target === 'ng/ml') return value * 0.4006;
     if (source === 'ng/ml' && target === 'nmol/l') return value / 0.4006;
+    if (source === 'ug/l' && target === 'ng/ml') return value;
+    if (source === 'ng/ml' && target === 'ug/l') return value;
     if (!source && target === 'ng/ml') return value;
   }
   if (
-    (source === 'u/l' && target === 'iu/l') ||
-    (source === 'iu/l' && target === 'u/l') ||
+    (standardKey === 'ESR_1H' || standardKey === 'ESR_2H') &&
+    (!source ||
+      source === 'mm' ||
+      source === 'mm/h' ||
+      source === 'mm/1h' ||
+      source === 'mm/2h' ||
+      source === 'mm/gio' ||
+      source === 'mm/1gio' ||
+      source === 'mm/2gio') &&
+    (target === 'mm' || target === 'mm/h' || target === 'mm/1h' || target === 'mm/2h')
+  ) {
+    return value;
+  }
+  if (
+    (standardKey === 'NA' || standardKey === 'K' || standardKey === 'CL') &&
+    (!source || source === 'mmol/l' || source === 'meq/l') &&
+    (target === 'mmol/l' || target === 'meq/l')
+  ) {
+    return value;
+  }
+  if (
+    !source &&
+    (standardKey === 'AST' ||
+      standardKey === 'ALT' ||
+      standardKey === 'GGT' ||
+      standardKey === 'MCV' ||
+      standardKey === 'MCH' ||
+      standardKey === 'MPV' ||
+      standardKey === 'PCT' ||
+      standardKey === 'EGFR' ||
+      standardKey === 'URINE_SG' ||
+      standardKey === 'URINE_PH')
+  ) {
+    return value;
+  }
+  if (
+    (source === 'u/l' && (target === 'iu/l' || target === 'ui/l')) ||
+    (source === 'iu/l' && (target === 'u/l' || target === 'ui/l')) ||
+    (source === 'ui/l' && (target === 'u/l' || target === 'iu/l')) ||
     (source === 'miu/ml' && target === 'iu/l') ||
-    (source === 'iu/l' && target === 'miu/ml')
+    (source === 'iu/l' && target === 'miu/ml') ||
+    (source === 'ng/ml' && target === 'ug/l') ||
+    (source === 'ug/l' && target === 'ng/ml') ||
+    (source === 'pg/ml' && target === 'ng/l') ||
+    (source === 'ng/l' && target === 'pg/ml')
   ) {
     return value;
   }
@@ -913,6 +980,14 @@ export const HEALTH_METRIC_INFOS: Record<string, HealthMetricInfo> = {
     maxNormal: 20,
     unit: 'mm/h',
   },
+  ESR_2H: {
+    name: 'Tốc độ máu lắng 2h (VS 2h)',
+    description: 'Chỉ số đo tốc độ lắng hồng cầu sau 2 giờ, phản ánh tình trạng viêm hoặc nhiễm trùng.',
+    normalRangeText: 'Dưới 25 mm',
+    minNormal: 0,
+    maxNormal: 25,
+    unit: 'mm',
+  },
   NA: {
     name: 'Natri (Na⁺)',
     description: 'Chất điện giải chính điều hòa cân bằng nước và áp lực thẩm thấu.',
@@ -1034,6 +1109,14 @@ function extractPrimaryReferenceClause(
   return undefined;
 }
 
+function stripOuterRefParentheses(clause: string): string {
+  const trimmed = clause.trim();
+  if (trimmed.startsWith('(') && trimmed.endsWith(')')) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
 function parseRefRangeForChart(
   standardKey: string,
   refRange?: string,
@@ -1042,7 +1125,7 @@ function parseRefRangeForChart(
   if (!refRange || typeof refRange !== 'string') return undefined;
   const primaryClause = extractPrimaryReferenceClause(refRange);
   if (!primaryClause) return undefined;
-  const trimmed = primaryClause.trim();
+  const trimmed = stripOuterRefParentheses(primaryClause);
   const normalized = trimmed.replace(/,/g, '.');
   const cleanUnit = unit.trim();
 
@@ -1237,7 +1320,9 @@ export function extractAbnormalHealthMetricOptions(
       }
     }
   }
-  return Array.from(optionByGroupKey.values());
+  return Array.from(optionByGroupKey.values()).filter(
+    (option) => buildHealthMetricChartData(timeline, option.key).length > 0,
+  );
 }
 
 export function extractOverviewHealthMetricOptions(
@@ -1287,8 +1372,10 @@ const EXPLICIT_ABNORMAL_STATUS_RE = /^(?:critical(?:_high|_low)?|warning(?:_high
 const EXPLICIT_CRITICAL_STATUS_RE = /^(?:critical(?:_high|_low)?)$/i;
 const EXPLICIT_NORMAL_STATUS_RE = /^(?:normal|ok|optimal|within_range|negative|neg|bình\s*thường|binh\s*thuong|âm\s*tính|am\s*tinh|ổn\s*định|on\s*dinh|đạt(?:\s+ngưỡng)?\s+bảo\s+vệ|dat(?:\s+nguong)?\s+bao\s+ve|n)$/i;
 
-const QUALITATIVE_ABNORMAL_VALUE_RE = /(?:dương\s*tính|duong\s*tinh|có\s*phát\s*hiện|co\s*phat\s*hien|có\s*phản\s*ứng|co\s*phan\s*ung|\bpositive\b|\breactive\b|^\s*\++\s*$)/i;
-const QUALITATIVE_NORMAL_VALUE_RE = /^(?:âm\s*tính|am\s*tinh|bình\s*thường|binh\s*thuong|không\s*phản\s*ứng|khong\s*phan\s*ung|không\s*phát\s*hiện|khong\s*phat\s*hien|negative|non[- ]?reactive|normal)$/i;
+const QUALITATIVE_ABNORMAL_VALUE_RE = /(?:dương\s*tính|duong\s*tinh|có\s*phát\s*hiện|co\s*phat\s*hien|có\s*phản\s*ứng|co\s*phan\s*ung|tìm\s*thấy|tim\s*thay|\bpositive\b|\breactive\b|^\s*\++\s*$)/i;
+const QUALITATIVE_NORMAL_VALUE_RE = /^(?:âm\s*tính(?:\s*\(\s*-\s*\))?|am\s*tinh(?:\s*\(\s*-\s*\))?|bình\s*thường|binh\s*thuong|không\s*phản\s*ứng|khong\s*phan\s*ung|không\s*phát\s*hiện|khong\s*phat\s*hien|không\s*thấy|khong\s*thay|không\s*tìm\s*thấy|khong\s*tim\s*thay|không\s*có|khong\s*co|ổn\s*định|on\s*dinh|đạt|dat|ít|it|vài|vai|hiếm|hiem|rải\s*rác|rai\s*rac|\(\s*-\s*\)|-|negative(?:\s*\(\s*-\s*\))?|non[- ]?reactive|normal|none|nil|absent|not\s*seen|not\s*detected|rare|few|occasional)$/i;
+const PHYSIOLOGICAL_MICROSCOPY_NAME_RE = /(?:tế\s*bào\s*thượng\s*bì|te\s*bao\s*thuong\s*bi|epithelial|chất\s*nhầy|chat\s*nhay|mucus|lactobacillus|trực\s*khuẩn\s*gram\s*dương|truc\s*khuan\s*gram\s*duong)/i;
+const SEMI_QUANT_PLUS_RE = /^\s*\(?\s*\++\s*\)?\s*$/;
 
 function parseMetricNumericWithOperator(
   rawValue: HealthMetric['value'],
@@ -1328,7 +1415,7 @@ function evaluateRefRangeStatus(
   if (!refRange || typeof refRange !== 'string') return undefined;
   const primaryClause = extractPrimaryReferenceClause(refRange, gender);
   if (!primaryClause) return undefined;
-  const normalized = primaryClause.trim().replace(/,/g, '.');
+  const normalized = stripOuterRefParentheses(primaryClause).replace(/,/g, '.');
   if (!normalized) return undefined;
 
   const parsedPrimary = parseMetricNumericWithOperator(metric.value);
@@ -1379,6 +1466,7 @@ function evaluateRefRangeStatus(
       if (!comparable) return undefined;
       if (comparable.op === '<' || comparable.op === '<=') {
         if (comparable.num <= min) return 'warning_low';
+        if (min === 0 && comparable.num <= max) return 'normal';
         return undefined;
       }
       if (comparable.op === '>' || comparable.op === '>=') {
@@ -1497,14 +1585,31 @@ export function classifyHealthMetricForDisplay(
     return { rangeStatus: baseStatus, isAbnormal: true };
   }
 
-  // Step 4: Qualitative text measurement (e.g. "Dương tính" vs "Âm tính")
+  // Step 4: Qualitative text measurement (e.g. "Dương tính" vs "Âm tính", "Không thấy", physiological microscopy "+")
   if (!parsedNumeric && typeof metric.value === 'string') {
     const rawTextValue = metric.value.trim();
-    if (QUALITATIVE_ABNORMAL_VALUE_RE.test(rawTextValue)) {
-      return { rangeStatus: 'warning_high', isAbnormal: true };
-    }
     if (QUALITATIVE_NORMAL_VALUE_RE.test(rawTextValue)) {
       return { rangeStatus: 'normal', isAbnormal: false };
+    }
+    const refTextNorm = normalizeRangeTextForLabelMatch(metric.refRange || '').toLowerCase();
+    const valTextNorm = normalizeRangeTextForLabelMatch(rawTextValue).toLowerCase();
+    if (
+      refTextNorm &&
+      valTextNorm &&
+      (refTextNorm === valTextNorm ||
+        (SEMI_QUANT_PLUS_RE.test(rawTextValue) && refTextNorm.includes('+')))
+    ) {
+      return { rangeStatus: 'normal', isAbnormal: false };
+    }
+    if (
+      PHYSIOLOGICAL_MICROSCOPY_NAME_RE.test(metric.name || '') &&
+      SEMI_QUANT_PLUS_RE.test(rawTextValue) &&
+      !/âm\s*tính|am\s*tinh|negative|0/i.test(metric.refRange || '')
+    ) {
+      return { rangeStatus: 'normal', isAbnormal: false };
+    }
+    if (QUALITATIVE_ABNORMAL_VALUE_RE.test(rawTextValue)) {
+      return { rangeStatus: 'warning_high', isAbnormal: true };
     }
   }
 
@@ -1609,6 +1714,8 @@ const METRIC_BASIC_DESCRIPTIONS: Record<string, string> = {
     'GGT là enzyme nhạy cảm với tình trạng ứ mật và tổn thương gan do rượu bia hoặc thuốc. GGT tăng đơn độc hoặc tăng kèm AST, ALT giúp bác sĩ đánh giá sức khỏe gan mật và lối sống sinh hoạt.',
   ESR_1H:
     'Tốc độ máu lắng (ESR) đo tốc độ lắng của hồng cầu trong ống nghiệm sau 1 giờ. Chỉ số này tăng lên khi trong cơ thể đang có phản ứng viêm, nhiễm trùng, bệnh tự miễn hoặc thiếu máu, giúp bác sĩ theo dõi diễn biến viêm.',
+  ESR_2H:
+    'Tốc độ máu lắng 2 giờ (VS 2h / ESR 2h) theo dõi mức độ lắng hồng cầu sau 2 giờ, thường được xem cùng VS 1h để đánh giá phản ứng viêm hoặc nhiễm trùng trong cơ thể.',
   NA:
     'Natri (Na⁺) là chất điện giải quan trọng giúp cân bằng lượng nước trong cơ thể, duy trì huyết áp và dẫn truyền thần kinh. Natri tăng hoặc giảm bất thường dễ gây mệt mỏi, chóng mặt hoặc rối loạn điện giải cần bù dịch hợp lý.',
   K:

@@ -39,12 +39,6 @@ export function sanitizeOcrPatientName(value?: string): string {
     .replace(/\s+/g, ' ')
     .trim();
 
-  // Strip trailing parenthetical / hyphenated demographic annotations: "(Nam)", "(Nữ)", "- Nam", "(1986)", "(38 tuổi)"
-  cleaned = cleaned
-    .replace(/\s*\((?:nam|nữ|nu|male|female|m|f|\d{4}|\d{1,3}\s*(?:tuổi|tuoi|t))\)\s*$/i, '')
-    .replace(/\s*[-–|]\s*(?:nam|nữ|nu|male|female|\d{4}|\d{1,3}\s*(?:tuổi|tuoi|t))\s*$/i, '')
-    .trim();
-
   // Strip leading form labels / employee codes (including accented Vietnamese and ASCII forms)
   cleaned = cleaned
     .replace(
@@ -54,6 +48,24 @@ export function sanitizeOcrPatientName(value?: string): string {
     .replace(/^(?:mã\s*(?:nv|bn|kh)?\s*[:\-–]?\s*)?[a-z0-9_-]{2,12}\s*[-–|:]\s+/i, '')
     .trim();
 
+  // Strip parenthetical / hyphenated demographic annotations anywhere in the name: "(Nam)", "(Nữ)", "(1986)", "(45 tuổi)", "(38t)", "(45)"
+  cleaned = cleaned
+    .replace(/\s*\([^)]*(?:tuổi|tuoi|năm|nam|nữ|nu|male|female|sinh|\b\d{2,4}\b|\b\d{1,3}\s*t\b)[^)]*\)/gi, ' ')
+    .replace(/\s*\(\s*\d{1,3}\s*\)/g, ' ')
+    .replace(/\s*[-–|/]\s*(?:nam|nữ|nu|male|female|\d{2,4}|\d{1,3}\s*(?:tuổi|tuoi|t))\b/gi, ' ')
+    .trim();
+
+  // Stop before inline medical / administrative labels and secondary metadata fields on the same line
+  const metadataSplitMatch = cleaned.search(
+    /(?:[\s,;|/]+)(?:giới\s*tính|gioi\s*tinh|gender|sex|ngày\s*sinh|ngay\s*sinh|năm\s*sinh|nam\s*sinh|namsinh|dob|date\s*of\s*birth|birth\s*date|tuổi|tuoi|age|cân\s*nặng(?:\/weight)?|can\s*nang|weight|chiều\s*cao(?:\/height)?|chieu\s*cao|height|huyết\s*áp|huyet\s*ap|blood\s*pressure|điện\s*thoại|dien\s*thoai|sđt|sdt|phone|tel|mobile|số\s*định\s*danh|so\s*dinh\s*danh|định\s*danh|dinh\s*danh|cccd|cmnd|căn\s*cước|can\s*cuoc|hộ\s*chiếu|passport|địa\s*chỉ|dia\s*chi|address|nơi\s*ở|thường\s*trú|mã\s*(?:hồ\s*sơ|hs|bn|nb|y\s*tế|người\s*bệnh|kh|nv|thẻ)|ma\s*(?:ho\s*so|hs|bn|nb|y\s*te|kh|nv|the)|(?:file|patient)\s*id|pid|mrn|tên\s*đơn\s*vị|ten\s*don\s*vi|đơn\s*vị|don\s*vi|công\s*ty|cong\s*ty|cơ\s*quan|walkin|walk-in|mã\s*thẻ(?:\s*bhyt)?|bhyt|medicare(?:\s*code)?|chẩn\s*đoán(?:\/diagnos(?:e|is))?|chan\s*doan|diagnos(?:e|is)|icd|thuốc(?:\s*điều\s*trị)?|thuoc|toa\s*thuốc|đơn\s*thuốc|bác\s*sĩ(?:\s*điều\s*trị)?|bac\s*si|doctor|dr\b|bs\b|bsck|khoa(?:\s*khám)?|phòng\s*khám|phòng|lời\s*dặn(?:\/remarks)?|loi\s*dan|remarks|hẹn\s*tái\s*khám|tái\s*khám|tên\s*(?:bố|mẹ|ba|phụ\s*huynh)|người\s*(?:nhà|thân|đưa\s*trẻ|giám\s*hộ)|ngày\s*(?:khám|lấy\s*mẫu|vào|ra|ký|in))\b/i,
+  );
+  if (metadataSplitMatch !== -1) {
+    const candidatePrefix = cleaned.slice(0, metadataSplitMatch).trim();
+    if (candidatePrefix.split(/\s+/).length >= 2) {
+      cleaned = candidatePrefix;
+    }
+  }
+
   // Strip Vietnamese/English honorifics only when at least 2 words remain after stripping
   const honorificMatch = cleaned.match(
     /^(?:ông|ong|bà|ba|anh|chị|chi|em|cháu|chau|bé|be|cô|co|chú|chu|bác|bac|trẻ\s*em|tre\s*em|trẻ|tre|mr\.?|mrs\.?|ms\.?|miss)\s+(.+)$/i,
@@ -62,8 +74,9 @@ export function sanitizeOcrPatientName(value?: string): string {
     cleaned = honorificMatch[1].trim();
   }
 
-  // Final trailing cleanup if colon/brackets remain
-  return cleaned.replace(/^[:\-–.,;\s]+|[:\-–.,;\s]+$/g, '').trim();
+  // Final trailing cleanup if colon/brackets/slashes remain
+  cleaned = cleaned.replace(/^[:\-–.,;/|()\s]+|[:\-–.,;/|()\s]+$/g, '').trim();
+  return cleaned.replace(/\s+/g, ' ');
 }
 
 export function isRecognizablePatientName(value?: string): value is string {
@@ -286,8 +299,28 @@ export function findMemberByOcrPatientName(
       return { matched: exactBirthMatch, candidates: [exactBirthMatch], probableMatches: [] };
     }
   }
-  if (probableMatches.length === 1 && birthDate) {
-    return { matched: probableMatches[0], candidates: [probableMatches[0]], probableMatches: [] };
+  if (probableMatches.length === 1) {
+    const single = probableMatches[0];
+    const singleTokens = normalizeNameTokens(single.name);
+    const ocrTokens = normalizeNameTokens(normalizedName);
+    const isMemberFullyContained =
+      singleTokens.length >= 2 && tokensSubsetMatch(singleTokens, ocrTokens, false);
+    const isExactTokenSet =
+      singleTokens.length >= 2 &&
+      ocrTokens.length >= 2 &&
+      [...singleTokens].sort().join(' ') === [...ocrTokens].sort().join(' ');
+    const isBirthDateConfirmed = Boolean(
+      birthDate && normalizeBirthDate(single.birthDate) === birthDate,
+    );
+
+    if (isMemberFullyContained || isExactTokenSet || isBirthDateConfirmed) {
+      const memberBirth = normalizeBirthDate(single.birthDate);
+      const birthConflict = Boolean(birthDate && memberBirth && birthDate !== memberBirth);
+      const genderConflict = !areGendersCompatible(gender, single.gender);
+      if (!birthConflict && !genderConflict) {
+        return { matched: single, candidates: [single], probableMatches: [] };
+      }
+    }
   }
 
   const nameMatches = members.filter(
@@ -359,12 +392,16 @@ export function isOcrSubjectMatchedToMember(
   patientGender?: string,
 ): boolean {
   if (!patientName) return false;
+  const sanitized = sanitizeOcrPatientName(patientName);
+  if (!sanitized) return false;
+
   const result = findMemberByOcrPatientName(
-    patientName,
+    sanitized,
     members,
     patientBirthDate,
     patientGender,
   );
+  if (result.probableMatches.length > 1) return false;
   return result.matched?.id === member.id;
 }
 

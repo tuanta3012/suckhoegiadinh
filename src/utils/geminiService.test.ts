@@ -501,7 +501,7 @@ describe('Gemini service backend routing', () => {
     vi.stubEnv('VITE_APP_MODE', 'apk');
     vi.stubEnv('VITE_BACKEND_URL', 'https://api.example.com');
     vi.mocked(getSharedGeminiKeysForRequest).mockResolvedValue(['AIzaSy-compact-key']);
-    const { prepareDataForDeepDive } = await import('./healthRecordService');
+    const { prepareDataForDeepDive } = await import('./deepDiveDataPrep');
 
     const timeline = Array.from({ length: 20 }, (_, idx) => {
       const year = 2021 + Math.floor(idx / 4);

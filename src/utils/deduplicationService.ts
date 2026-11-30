@@ -85,21 +85,34 @@ export function normalizeMedicationName(name: string): string {
  * Loại bỏ tiền tố số thứ tự, hậu tố liều lượng phức hợp, đơn vị, dung tích, phần trăm
  * Sắp xếp các token hoạt chất để "A + B" trùng "B + A"
  */
-export function canonicalizeMedicationKey(name: string): string {
-  if (!name || typeof name !== 'string') return '';
+function extractMedicationSignature(name: string): {
+  activeTokens: string[];
+  brandTokens: string[];
+  activeKey: string;
+  brandKey: string;
+} {
+  if (!name || typeof name !== 'string') {
+    return { activeTokens: [], brandTokens: [], activeKey: '', brandKey: '' };
+  }
 
   // 1. Loại bỏ số thứ tự đầu dòng: "1. ", "1/ ", "1) ", "Thuốc 1: ", v.v.
-  let cleaned = name.replace(/^\s*(?:(?:\d+|[ivx]+)[\.\/\)\-:]|\bthuốc\s*\d+[:\.\-]?|\bthuốc\s*[:\-])\s*/i, '');
+  const cleaned = name.replace(
+    /^\s*(?:(?:\d+|[ivx]+)[\.\/\)\-:]|\bthuốc\s*\d+[:\.\-]?|\bthuốc\s*[:\-])\s*/i,
+    '',
+  );
 
-  // 2. Tách phần trong ngoặc (biệt dược thường nằm trong ngoặc như "(VASITIMB 10/20MG)" hoặc "(METFORMIN HCL 850/SITAGLIPTIN 50)")
+  // 2. Tách phần trong ngoặc (biệt dược thường nằm trong ngoặc như "(VASITIMB 10/20MG)")
   const brandMatches = cleaned.match(/\(([^)]+)\)/g) || [];
   const brandTexts = brandMatches.map((m) => m.replace(/[()]/g, ' '));
   let mainText = cleaned.replace(/\(([^)]+)\)/g, ' ');
 
-  // 3. Hàm loại bỏ liều lượng và con số/đơn vị toàn diện:
+  // 3. Loại bỏ liều lượng và con số/đơn vị
   const stripDosagePatterns = (text: string): string => {
     return text
-      .replace(/\b\d+(?:[.,]\d+)?\s*(?:mg|g|mcg|µg|ml|l|iu|ui|%|viên|v|ống|gói|chai)?\s*[\/+\-x]\s*\d+(?:[.,]\d+)?\s*(?:mg|g|mcg|µg|ml|l|iu|ui|%|viên|v|ống|gói|chai)?\b/gi, ' ')
+      .replace(
+        /\b\d+(?:[.,]\d+)?\s*(?:mg|g|mcg|µg|ml|l|iu|ui|%|viên|v|ống|gói|chai)?\s*[\/+\-x]\s*\d+(?:[.,]\d+)?\s*(?:mg|g|mcg|µg|ml|l|iu|ui|%|viên|v|ống|gói|chai)?\b/gi,
+        ' ',
+      )
       .replace(/\b\d+\s*\/\s*\d+(?:mg|g)?\b/gi, ' ')
       .replace(/\b\d+(?:[.,]\d+)?\s*(?:mg|g|mcg|µg|ml|l|iu|ui|%|viên|v|ống|gói|chai|lo|hop)\b/gi, ' ')
       .replace(/\b\d+(?:[.,]\d+)?\s*%/g, ' ')
@@ -110,43 +123,47 @@ export function canonicalizeMedicationKey(name: string): string {
   mainText = stripDosagePatterns(mainText);
   const brandCombined = stripDosagePatterns(brandTexts.join(' '));
 
-  // 4. Chuẩn hóa tiếng Việt, bỏ dấu và ký tự đặc biệt, chuẩn hóa gốc dược học
+  // 4. Chuẩn hóa token dược học
+  const stopWords = new Set([
+    'thuoc', 'vien', 'ong', 'goi', 'chai', 'lo', 'hop', 'dung', 'dich',
+    'eye', 'drop', 'drops', 'sl', 'mg', 'ml', 'uong', 'ngay', 'lan',
+    'hcl', 'salt', 'sodium', 'potassium', 'bd',
+  ]);
+
   const normalizeTokens = (text: string): string[] => {
     const unaccented = removeVietnameseAccents(text.toLowerCase());
     return unaccented
       .replace(/[^a-z0-9]/g, ' ')
       .split(/\s+/)
       .map((t) => t.trim())
-      .filter((token) => {
-        if (token.length < 2) return false;
-        const stopWords = new Set([
-          'thuoc', 'vien', 'ong', 'goi', 'chai', 'lo', 'hop', 'dung', 'dich',
-          'eye', 'drop', 'drops', 'sl', 'mg', 'ml', 'uong', 'ngay', 'lan',
-          'hcl', 'salt', 'sodium', 'potassium'
-        ]);
-        return !stopWords.has(token);
-      })
+      .filter((token) => token.length >= 2 && !stopWords.has(token))
       .map((token) => {
-        if (token.endsWith('ine')) return token.slice(0, -1);
-        if (token.endsWith('ole')) return token.slice(0, -1);
+        if (token.length >= 6 && token.endsWith('e')) return token.slice(0, -1);
         return token;
       });
   };
 
-  const mainTokens = normalizeTokens(mainText);
-  const brandTokens = normalizeTokens(brandCombined);
+  const activeTokens = Array.from(new Set(normalizeTokens(mainText))).sort();
+  const activeSet = new Set(activeTokens);
+  // Chỉ giữ brand tokens thực sự khác biệt với tên hoạt chất (tránh coi "(METFORMIN HCL 850/SITAGLIPTIN 50)" là biệt dược riêng)
+  const brandTokens = Array.from(
+    new Set(normalizeTokens(brandCombined).filter((t) => !activeSet.has(t))),
+  ).sort();
 
-  // Nếu có brandTokens đặc trưng (như vasitimb, sitamet, stradiras), ưu tiên đưa lên đầu khóa
-  const primaryBrand = brandTokens.find((t) => t.length >= 4 && !['metformin', 'sitagliptin', 'ezetimibe', 'simvastatin', 'atorvastatin'].includes(t));
-  if (primaryBrand) {
-    return `brand_${primaryBrand}`;
-  }
+  return {
+    activeTokens,
+    brandTokens,
+    activeKey: activeTokens.join('_'),
+    brandKey: brandTokens.join('_'),
+  };
+}
 
-  const allTokens = Array.from(new Set([...mainTokens, ...brandTokens])).sort();
-  if (allTokens.length === 0) {
-    return normalizeMedicationName(name) || normalizeMedicalText(name);
-  }
-  return allTokens.join('_');
+export function canonicalizeMedicationKey(name: string): string {
+  if (!name || typeof name !== 'string') return '';
+  const { activeKey, brandKey } = extractMedicationSignature(name);
+  if (activeKey) return activeKey;
+  if (brandKey) return `brand_${brandKey}`;
+  return normalizeMedicationName(name) || normalizeMedicalText(name);
 }
 
 /**
@@ -156,7 +173,12 @@ export function canonicalizeMedicationKey(name: string): string {
  */
 export function cleanMedicationDisplayName(name: string): string {
   if (!name || typeof name !== 'string') return '';
-  let cleaned = name.trim().replace(/^\s*(?:(?:\d+|[ivx]+)[\.\/\)\-:]|\bthuốc\s*\d+[:\.\-]?|\bthuốc\s*[:\-])\s*/i, '');
+  let cleaned = name
+    .trim()
+    .replace(
+      /^\s*(?:(?:\d+|[ivx]+)[\.\/\)\-:]|\bthuốc\s*\d+\s*[:\.\-\/]|\bthuốc\s*[:\-])\s*(?=\S)/i,
+      '',
+    );
 
   const lastCloseParenIndex = cleaned.lastIndexOf(')');
   if (lastCloseParenIndex !== -1 && lastCloseParenIndex < cleaned.length - 1) {
@@ -231,13 +253,24 @@ export function mergeMedicationPair(existing: Medication, incoming: Medication):
  */
 export function cleanAndDeduplicateMedications(medications: Medication[]): Medication[] {
   if (!Array.isArray(medications) || medications.length === 0) return [];
-  const medMap = new Map<string, Medication>();
+
+  interface MedBucketEntry {
+    med: Medication;
+    activeTokens: string[];
+    brandTokens: string[];
+    activeKey: string;
+    brandKey: string;
+    fallbackKey: string;
+  }
+
+  const buckets: MedBucketEntry[] = [];
 
   for (const rawMed of medications) {
     if (!rawMed || typeof rawMed.name !== 'string' || !rawMed.name.trim()) continue;
     const cleanedName = cleanMedicationDisplayName(rawMed.name);
-    const key = canonicalizeMedicationKey(cleanedName) || normalizeMedicationName(cleanedName) || normalizeMedicalText(cleanedName);
-    if (!key) continue;
+    const sig = extractMedicationSignature(cleanedName);
+    const fallbackKey = normalizeMedicationName(cleanedName) || normalizeMedicalText(cleanedName);
+    if (!sig.activeKey && !sig.brandKey && !fallbackKey) continue;
 
     const med: Medication = {
       name: cleanedName,
@@ -249,15 +282,53 @@ export function cleanAndDeduplicateMedications(medications: Medication[]): Medic
     if (rawMed.timing && rawMed.timing.trim()) med.timing = rawMed.timing.trim();
     if (rawMed.instructions && rawMed.instructions.trim()) med.instructions = rawMed.instructions.trim();
 
-    const existing = medMap.get(key);
-    if (!existing) {
-      medMap.set(key, med);
+    const matchIdx = buckets.findIndex((entry) => {
+      // Cùng hoạt chất chính (VD: "Dapagliflozin (DAPAPRIM 5MG)" và "Dapagliflozin")
+      if (sig.activeKey && entry.activeKey && sig.activeKey === entry.activeKey) {
+        if (entry.brandTokens.length === 0 || sig.brandTokens.length === 0) {
+          return true;
+        }
+        const entryBrands = new Set(entry.brandTokens);
+        return sig.brandTokens.some((b) => entryBrands.has(b));
+      }
+      // Một bên chỉ ghi biệt dược (VD: "STRADIRAS 50/850MG") khớp với brandTokens của bên kia
+      if (sig.activeTokens.length === 1 && entry.brandTokens.includes(sig.activeTokens[0])) {
+        return true;
+      }
+      if (entry.activeTokens.length === 1 && sig.brandTokens.includes(entry.activeTokens[0])) {
+        return true;
+      }
+      if (!sig.activeKey && !entry.activeKey && sig.brandKey && sig.brandKey === entry.brandKey) {
+        return true;
+      }
+      if (!sig.activeKey && !sig.brandKey && !entry.brandKey && fallbackKey && fallbackKey === entry.fallbackKey) {
+        return true;
+      }
+      return false;
+    });
+
+    if (matchIdx === -1) {
+      buckets.push({
+        med,
+        activeTokens: sig.activeTokens,
+        brandTokens: sig.brandTokens,
+        activeKey: sig.activeKey || fallbackKey,
+        brandKey: sig.brandKey,
+        fallbackKey,
+      });
     } else {
-      medMap.set(key, mergeMedicationPair(existing, med));
+      const target = buckets[matchIdx];
+      const mergedMed = mergeMedicationPair(target.med, med);
+      const mergedSig = extractMedicationSignature(mergedMed.name);
+      target.med = mergedMed;
+      target.activeTokens = Array.from(new Set([...target.activeTokens, ...mergedSig.activeTokens])).sort();
+      target.brandTokens = Array.from(new Set([...target.brandTokens, ...mergedSig.brandTokens])).sort();
+      target.activeKey = target.activeTokens.join('_') || target.activeKey;
+      target.brandKey = target.brandTokens.join('_');
     }
   }
 
-  return Array.from(medMap.values());
+  return buckets.map((b) => b.med);
 }
 
 /**
@@ -505,13 +576,51 @@ export function normalizeMetricName(name: string): string {
  */
 export function normalizeModalityKey(modality: string): string {
   if (!modality) return 'chandan_hinhanh';
-  return modality
-    .trim()
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-z0-9]/g, '')
-    || 'chandan_hinhanh';
+  let text = removeVietnameseAccents(modality.trim().toLowerCase())
+    .replace(/\[\s*\d*\s*phim\s*\]/g, ' ')
+    .replace(/[-–—/]+/g, ' ')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!text) return 'chandan_hinhanh';
+
+  // Chuẩn hóa nhóm Điện tâm đồ / ECG
+  if (/\b(ecg|dien\s*tim|dien\s*tam\s*do)\b/.test(text)) {
+    return 'ecg';
+  }
+
+  // Chuẩn hóa nhóm Nhũ ảnh 3D / DBT
+  if (/\b(dbt|nhu\s*anh|mammograph|mammogram)\b/.test(text)) {
+    return 'nhuanh3d';
+  }
+
+  // Chuẩn hóa Siêu âm ổ bụng (bỏ liệt kê cơ quan: gan mật, tụy, lách, thận, bàng quang...)
+  if (
+    /^sieu\s*am\s*(?:o\s*)?bung\b/.test(text) &&
+    !/\b(doppler|mach\s*mau|thai|san|tim)\b/.test(text)
+  ) {
+    return 'sieuamobung';
+  }
+
+  // Chuẩn hóa Siêu âm tuyến giáp / vùng cổ
+  if (
+    /\bsieu\s*am\b/.test(text) &&
+    (/\btuyen\s*giap\b/.test(text) || (/\bu\s*tuyen\b/.test(text) && /\bhach\s*vung\s*co\b/.test(text)))
+  ) {
+    return 'sieuamtuyengiap';
+  }
+
+  // Loại bỏ động từ/tiền tố chỉ định thừa ở đầu và hậu tố không phân biệt bản chất kỹ thuật
+  text = text
+    .replace(/^(chup|ket\s*qua|phieu|do)\s+/g, '')
+    .replace(/\bx\s*quang\b/g, 'xquang')
+    .replace(/\b(1|mot|hai|2)\s+ben\b/g, '')
+    .replace(/\bbenh\s+ly\b/g, '')
+    .replace(/\b(thang\s*(?:va\s*)?nghieng|t\s*n)\b/g, 'thangnghieng')
+    .replace(/\s+/g, '');
+
+  return text || 'chandan_hinhanh';
 }
 
 function resolveCanonicalMetricKey(metric: Partial<HealthMetric>): string {
@@ -520,11 +629,10 @@ function resolveCanonicalMetricKey(metric: Partial<HealthMetric>): string {
   const category = metric.category?.trim() || '';
   const normalizedName = normalizeMetricName(name);
   if (metric.standardKey && metric.standardKey.trim()) {
-    return standardizeMetricKey(metric.standardKey.trim(), unit, name, category);
+    return standardizeMetricKey(metric.standardKey.trim(), unit, name, category).replace(/\s+/g, '_');
   }
-  const stdFromName = standardizeMetricKey(normalizedName || name, unit, name, category);
-  const rawUpper = (normalizedName || name).trim().toUpperCase();
-  return stdFromName && stdFromName !== rawUpper ? stdFromName : (normalizedName || stdFromName);
+  const stdFromName = standardizeMetricKey(normalizedName || name, unit, name, category).replace(/\s+/g, '_');
+  return stdFromName || normalizedName;
 }
 
 function parseScalarAndUnitForDedup(

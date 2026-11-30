@@ -55,7 +55,8 @@ const METRIC_STANDARDIZATION_MAP: Array<{
   { standardKey: 'MCV', aliases: ['mcv', 'the tich trung binh hong cau', 'mean corpuscular volume'] },
   { standardKey: 'MCH', aliases: ['mch', 'luong hgb trung binh hong cau', 'mean corpuscular hemoglobin'] },
   { standardKey: 'MCHC', aliases: ['mchc', 'nong do hgb trung binh hong cau', 'mean corpuscular hemoglobin concentration'] },
-  { standardKey: 'ESR_1H', aliases: ['esr', 'esr 1h', 'toc do mau lang', 'mau lang 1h', 'vs 1h'] },
+  { standardKey: 'ESR_1H', aliases: ['esr', 'esr 1h', 'toc do mau lang', 'toc do mau lang 1h', 'mau lang 1h', 'vs 1h'] },
+  { standardKey: 'ESR_2H', aliases: ['esr 2h', 'toc do mau lang 2h', 'mau lang 2h', 'vs 2h'] },
   { standardKey: 'NA', aliases: ['na', 'natri', 'sodium', 'na huyet thanh', 'dinh luong natri'] },
   { standardKey: 'K', aliases: ['k', 'kali', 'potassium', 'kali huyet thanh', 'dinh luong kali'] },
   { standardKey: 'CL', aliases: ['cl', 'clo', 'clorua', 'chloride', 'cl huyet thanh', 'dinh luong clo'] },
@@ -107,6 +108,15 @@ const METRIC_ALIAS_ENTRIES = Array.from(METRIC_ALIAS_TO_KEY.entries()).sort(
   (left, right) => right[0].length - left[0].length,
 );
 
+const CANONICAL_METRIC_KEY_SET = new Set(
+  METRIC_STANDARDIZATION_MAP.map((entry) => entry.standardKey),
+);
+
+export function isKnownCanonicalMetricKey(standardKey?: string): boolean {
+  if (!standardKey) return false;
+  return CANONICAL_METRIC_KEY_SET.has(standardKey.trim().toUpperCase());
+}
+
 function findCanonicalMetricKey(value: string): string | undefined {
   const normalized = normalizeMetricLabel(value);
   if (!normalized) return undefined;
@@ -149,216 +159,6 @@ function findCanonicalMetricKey(value: string): string | undefined {
     }
   }
   return undefined;
-}
-
-/**
- * Tiền xử lý dữ liệu trước khi gửi cho Phân tích Chuyên sâu (AI Deep-Dive):
- * 1. Sử dụng 100% dòng thời gian dữ liệu (toàn bộ các mốc khám từ đầu đến hiện tại) để AI nắm bức tranh tổng quát.
- * 2. Tập trung độ chi tiết tối đa cho dữ liệu trong 3 năm gần nhất (inFocus3Y: true) để phân tích chuyên sâu và đưa ra lời khuyên sát thực tế hiện tại.
- * 3. Các mốc trước 3 năm vẫn giữ đầy đủ mốc sự kiện, chẩn đoán, thuốc, kết luận hình ảnh, nằm viện, tiêm chủng và các chỉ số bất thường/cốt lõi.
- * 4. Chuẩn hóa tên chỉ số bằng sanitizeMetricName.
- */
-export function prepareDataForDeepDive(member: any, profile: any) {
-  const memberName = member?.name || profile?.member?.name || 'Thành viên';
-  const gender = member?.gender || profile?.member?.gender || 'N/A';
-  const birthDate = member?.birthDate || profile?.member?.birthDate || 'N/A';
-  const medicalHistory = profile?.medicalHistory || { surgeries: [], chronicConditions: [] };
-
-  const timeline = Array.isArray(profile?.timeline) ? profile.timeline : [];
-  // Sắp xếp toàn bộ 100% lịch sử khám theo ngày tăng dần để phân tích đầy đủ bức tranh tổng thể
-  const sortedEvents = [...timeline].sort(
-    (a: any, b: any) =>
-      new Date(a.date || a.recordedAt).getTime() -
-      new Date(b.date || b.recordedAt).getTime(),
-  );
-
-  const eventTimestamps = sortedEvents
-    .map((evt: any) => new Date(evt.date || evt.recordedAt || 0).getTime())
-    .filter((ts: number) => Number.isFinite(ts) && ts > 0);
-  const latestEventMs = eventTimestamps.length > 0 ? Math.max(...eventTimestamps) : 0;
-  const focusEndDate = new Date(Math.max(Date.now(), latestEventMs));
-  const focusStartDate = new Date(focusEndDate);
-  focusStartDate.setFullYear(focusStartDate.getFullYear() - 3);
-  const focusStartMs = focusStartDate.getTime();
-
-  // Danh mục từ khóa các nhóm chỉ số cốt lõi theo dõi định kỳ
-  const coreKeywords = [
-    'GLUCOSE', 'GLU', 'HBA1C',
-    'CREATININ', 'CREATININE', 'EGFR', 'UREA',
-    'ACID_URIC', 'URIC_ACID', 'URIC',
-    'TSH', 'FT4', 'FT3',
-    'CHOLESTEROL', 'TRIGLYCERID', 'TRIGLYCERIDE', 'HDL_C', 'HDL', 'LDL_C', 'LDL',
-    'AST', 'ALT', 'GGT', 'SGOT', 'SGPT',
-    'WBC', 'RBC', 'HGB', 'PLT',
-    'BLOOD_GROUP', 'RH_FACTOR', 'ABO', 'RHESUS', 'NHOM_MAU',
-  ];
-
-  const isCoreIndicator = (key: string, name: string): boolean => {
-    const normKey = key.toUpperCase();
-    const normName = name.toUpperCase();
-    return coreKeywords.some((kw) => normKey.includes(kw) || normName.includes(kw));
-  };
-
-  let recent3YearsEventCount = 0;
-  let historicalBefore3YearsCount = 0;
-
-  const prunedEvents = sortedEvents.map((evt: any) => {
-    const evtTs = new Date(evt.date || evt.recordedAt || 0).getTime();
-    const inFocus3Y = Number.isFinite(evtTs) && evtTs >= focusStartMs;
-    if (inFocus3Y) recent3YearsEventCount++;
-    else historicalBefore3YearsCount++;
-
-    const metrics = Array.isArray(evt.metrics)
-      ? evt.metrics
-          .map((m: any) => {
-            const cleanName = sanitizeMetricName(String(m.name || ''));
-            const standardKey = String(m.standardKey || cleanName).toUpperCase();
-            const status = String(m.status || '').toLowerCase();
-            const isAbnormal =
-              status === 'high' ||
-              status === 'low' ||
-              status === 'abnormal' ||
-              status === 'critical' ||
-              (status !== 'normal' && status !== '');
-            const isCore = isCoreIndicator(standardKey, cleanName);
-
-            // Trong 3 năm gần nhất: giữ toàn bộ chỉ số; trước 3 năm: giữ toàn bộ chỉ số bất thường và chỉ số cốt lõi
-            if (inFocus3Y || isAbnormal || isCore) {
-              return {
-                name: cleanName,
-                key: standardKey,
-                val: m.value,
-                unit: m.unit || '',
-                st: isAbnormal ? (status || 'abnormal') : (status || 'normal'),
-                ref: m.refRange,
-              };
-            }
-            return null;
-          })
-          .filter((m: any): m is NonNullable<typeof m> => m !== null)
-      : [];
-
-    // Keep findings and conclusion separately so measured values are not lost.
-    const imagingResults = Array.isArray(evt.imagingResults)
-      ? evt.imagingResults
-          .map((img: any) => {
-            const conclusion = String(img.conclusion || '').trim();
-            const findings = String(img.findings || '').trim();
-            if (!conclusion && !findings) return null;
-            return {
-              mod: img.modality || 'Chẩn đoán hình ảnh',
-              ...(findings ? { finding: findings } : {}),
-              ...(conclusion ? { conclusion } : {}),
-            };
-          })
-          .filter((img: any): img is NonNullable<typeof img> => img !== null)
-      : [];
-
-    const meds = Array.isArray(evt.medications)
-      ? evt.medications
-          .filter((med: any) => med && typeof med.name === 'string' && med.name.trim())
-          .slice(0, inFocus3Y ? 15 : 8)
-          .map((med: any) => ({
-            n: med.name.trim(),
-            ...(med.dosage ? { dos: String(med.dosage).trim() } : {}),
-            ...(med.duration ? { dur: String(med.duration).trim() } : {}),
-          }))
-      : [];
-
-    const vacc = Array.isArray(evt.vaccinations)
-      ? evt.vaccinations
-          .filter((v: any) => v && typeof v.vaccineName === 'string' && v.vaccineName.trim())
-          .slice(0, 8)
-          .map((v: any) => ({
-            n: v.vaccineName.trim(),
-            ...(v.doseNumber !== undefined ? { dose: v.doseNumber } : {}),
-            ...(v.administeredDate ? { d: v.administeredDate } : {}),
-          }))
-      : [];
-
-    const hosp = evt.hospitalization && typeof evt.hospitalization === 'object'
-      ? {
-          ...(evt.hospitalization.admissionDate ? { adm: evt.hospitalization.admissionDate } : {}),
-          ...(evt.hospitalization.dischargeDate ? { dis: evt.hospitalization.dischargeDate } : {}),
-          ...(evt.hospitalization.admissionReason ? { reason: String(evt.hospitalization.admissionReason).slice(0, 160) } : {}),
-          ...(evt.hospitalization.finalDiagnosis ? { finalDiag: String(evt.hospitalization.finalDiagnosis).slice(0, 180) } : {}),
-          ...(evt.hospitalization.dischargeCondition ? { cond: String(evt.hospitalization.dischargeCondition).slice(0, 160) } : {}),
-        }
-      : undefined;
-
-    const extractedData =
-      evt.extractedData && typeof evt.extractedData === 'object' && !Array.isArray(evt.extractedData) && Object.keys(evt.extractedData).length > 0
-        ? evt.extractedData
-        : undefined;
-
-    return {
-      d: evt.date,
-      inFocus3Y,
-      t: evt.title,
-      type: evt.type,
-      facility: evt.facility,
-      diag: Array.isArray(evt.diagnoses) ? evt.diagnoses.slice(0, 12) : [],
-      ...(meds.length > 0 ? { meds } : {}),
-      ...(metrics.length > 0 ? { metrics: metrics.slice(0, inFocus3Y ? 60 : 30) } : {}),
-      ...(imagingResults.length > 0 ? { img: imagingResults.slice(0, 10) } : {}),
-      ...(vacc.length > 0 ? { vacc } : {}),
-      ...(hosp && Object.keys(hosp).length > 0 ? { hosp } : {}),
-      ...(extractedData ? { extractedData } : {}),
-      ...(typeof evt.advice === 'string' && evt.advice.trim()
-        ? { adv: evt.advice.trim().slice(0, inFocus3Y ? 280 : 160) }
-        : {}),
-      ...(typeof evt.notes === 'string' && evt.notes.trim()
-        ? { notes: evt.notes.trim().slice(0, inFocus3Y ? 220 : 140) }
-        : {}),
-      phys: evt.physicalExam
-        ? {
-            h: evt.physicalExam.height_cm,
-            w: evt.physicalExam.weight_kg,
-            bp: evt.physicalExam.bp_mmHg,
-            bmi: evt.physicalExam.bmi,
-            pulse: evt.physicalExam.pulse_bpm,
-            cls: evt.physicalExam.classification,
-          }
-        : undefined,
-    };
-  });
-
-  const period = sortedEvents.length > 0
-    ? {
-        from: sortedEvents[0].date || sortedEvents[0].recordedAt || '',
-        to: sortedEvents[sortedEvents.length - 1].date || sortedEvents[sortedEvents.length - 1].recordedAt || '',
-      }
-    : undefined;
-
-  return {
-    p: { n: memberName, g: gender, b: birthDate },
-    h: medicalHistory,
-    totalEvents: sortedEvents.length,
-    ...(period ? { period } : {}),
-    focusWindow: {
-      years: 3,
-      from: focusStartDate.toISOString().slice(0, 10),
-      to: focusEndDate.toISOString().slice(0, 10),
-      recent3YearsEventCount,
-      historicalBefore3YearsCount,
-    },
-    ...(profile?.summary
-      ? {
-          summary: {
-            latestEventDate: profile.summary.latestEventDate,
-            latestDiagnoses: Array.isArray(profile.summary.latestDiagnoses)
-              ? profile.summary.latestDiagnoses.slice(0, 15)
-              : [],
-            ...(profile.summary.bloodType ? { bloodType: profile.summary.bloodType } : {}),
-            ...(profile.summary.latestExtractedData && Object.keys(profile.summary.latestExtractedData).length > 0
-              ? { latestExtractedData: profile.summary.latestExtractedData }
-              : {}),
-            nextFollowUp: profile.summary.nextFollowUp,
-          },
-        }
-      : {}),
-    tm: prunedEvents,
-  };
 }
 
 /**

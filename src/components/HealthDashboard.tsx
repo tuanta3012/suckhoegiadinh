@@ -214,7 +214,11 @@ import { compressImageIfNeeded } from '../utils/imageCompressor';
 import { compressPdfIfNeeded } from '../utils/pdfCompressor';
 import { auth } from '../utils/googleDriveService';
 import { formatDateVN, normalizeVietnameseProperName } from '../utils/formatters';
-import { doesMetricMatchTimelineKeyword, filterTimelineEvents } from '../utils/healthTimelineFilter';
+import {
+  doesMetricMatchTimelineKeyword,
+  filterTimelineEvents,
+} from '../utils/healthTimelineFilter';
+import { distillHealthEventForDisplay } from '../utils/timelineDisplayFilter';
 import { DatePickerVN } from './DatePickerVN';
 import { HighlightedKeywordText } from './HighlightedKeywordText';
 import {
@@ -9126,6 +9130,11 @@ export function HealthDashboard({
                         EVENT_TYPE_OPTIONS.find((t) => t.value === event.type) ||
                         EVENT_TYPE_OPTIONS[EVENT_TYPE_OPTIONS.length - 1];
                       const IconComp = opt.icon;
+                      const distilled = distillHealthEventForDisplay(event);
+                      const shouldStackFacilityAndDoctor =
+                        Boolean(distilled.facility && distilled.doctorName) &&
+                        ((distilled.facility?.length || 0) + (distilled.doctorName?.length || 0) > 65 ||
+                          Boolean(distilled.doctorName?.includes(';')));
                       return (
                         <div
                           key={event.id}
@@ -9290,85 +9299,77 @@ export function HealthDashboard({
                             <h4 className="text-base font-extrabold text-slate-900 leading-snug break-words w-full">
                               <HighlightedKeywordText text={event.title} keyword={timelineKeyword} />
                             </h4>
-                            {(event.facility || event.doctorName) && (
-                              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-x-4 gap-y-1.5 pt-1 text-xs text-slate-600 w-full">
-                                {event.facility && (
-                                  <p className="flex items-start gap-1.5 font-medium text-slate-700 min-w-0">
+                            {(distilled.facility || distilled.doctorName) && (
+                              <div
+                                className={`flex flex-col ${
+                                  shouldStackFacilityAndDoctor
+                                    ? 'gap-y-1.5'
+                                    : 'sm:flex-row sm:items-start justify-between gap-x-6 gap-y-1.5'
+                                } pt-1 text-xs text-slate-600 w-full`}
+                              >
+                                {distilled.facility && (
+                                  <p className="flex items-start gap-1.5 font-medium text-slate-700 min-w-0 flex-1">
                                     <Stethoscope className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
                                     <span className="break-words">
-                                      <HighlightedKeywordText text={event.facility} keyword={timelineKeyword} />
+                                      <HighlightedKeywordText text={distilled.facility} keyword={timelineKeyword} />
                                     </span>
                                   </p>
                                 )}
-                                {event.doctorName && (
-                                  <p className="flex items-start gap-1.5 font-medium text-slate-700 min-w-0 sm:text-right shrink-0">
+                                {distilled.doctorName && (
+                                  <p
+                                    className={`flex items-start gap-1.5 font-medium text-slate-700 min-w-0 ${
+                                      shouldStackFacilityAndDoctor ? '' : 'flex-1 sm:justify-end sm:text-right'
+                                    }`}
+                                  >
                                     <User className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
                                     <span className="break-words">
-                                      <HighlightedKeywordText
-                                        text={
-                                          event.doctorName.toLowerCase().startsWith('bs') || event.doctorName.toLowerCase().startsWith('bác sĩ')
-                                            ? event.doctorName
-                                            : `BS. ${event.doctorName}`
-                                        }
-                                        keyword={timelineKeyword}
-                                      />
+                                      <HighlightedKeywordText text={distilled.doctorName} keyword={timelineKeyword} />
                                     </span>
                                   </p>
                                 )}
                               </div>
                             )}
-                            {(event.patientInfo?.fileId ||
-                              event.labMetadata?.samplingTime ||
-                              event.labMetadata?.reportTime ||
-                              (event.labMetadata?.analyzerDevices && event.labMetadata.analyzerDevices.length > 0)) && (
+                            {(distilled.samplingTime || distilled.reportTime) && (
                               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-0.5 text-[11px] text-slate-500">
-                                {event.patientInfo?.fileId && (
-                                  <span>
-                                    Mã HS: <strong className="text-slate-700">{event.patientInfo.fileId}</strong>
-                                  </span>
-                                )}
-                                {event.labMetadata?.samplingTime && (
+                                {distilled.samplingTime && (
                                   <span className="inline-flex items-center gap-1">
                                     <Clock className="w-3 h-3 text-slate-400 shrink-0" />
-                                    Lấy mẫu: {event.labMetadata.samplingTime}
+                                    Lấy mẫu: {distilled.samplingTime}
                                   </span>
                                 )}
-                                {event.labMetadata?.reportTime && (
-                                  <span>Trả KQ: {event.labMetadata.reportTime}</span>
-                                )}
-                                {event.labMetadata?.analyzerDevices && event.labMetadata.analyzerDevices.length > 0 && (
-                                  <span>Thiết bị: {event.labMetadata.analyzerDevices.join(', ')}</span>
+                                {distilled.reportTime && (
+                                  <span>Trả KQ: {distilled.reportTime}</span>
                                 )}
                               </div>
                             )}
                           </div>
                           {/* Diagnoses List */}
-                          {event.diagnoses.length > 0 && (
+                          {distilled.diagnoses.length > 0 && (
                             <div className="text-xs bg-slate-50 rounded-xl p-2.5 border border-slate-100">
                               <span className="font-bold text-slate-700">Chẩn đoán: </span>
                               <span className="text-slate-800">
-                                <HighlightedKeywordText text={event.diagnoses.join('; ')} keyword={timelineKeyword} />
+                                <HighlightedKeywordText text={distilled.diagnoses.join('; ')} keyword={timelineKeyword} />
                               </span>
                             </div>
                           )}
                           {/* Medications table/list */}
-                          {event.medications.length > 0 && (
+                          {distilled.medications.length > 0 && (
                             <div className="space-y-1.5">
                               <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wide">
                                 Đơn thuốc điều trị:
                               </span>
                               <div className="grid gap-1.5 sm:grid-cols-2">
-                                {event.medications.map((med, idx) => (
+                                {distilled.medications.map((med, idx) => (
                                   <div
                                     key={idx}
                                     className="p-2.5 rounded-xl bg-slate-50 border border-slate-200/80 text-xs space-y-1"
                                   >
-                                    <div className="flex items-center justify-between font-bold text-slate-900">
-                                      <span>
+                                    <div className="flex items-center justify-between gap-2 font-bold text-slate-900">
+                                      <span className="min-w-0 break-words">
                                         💊 <HighlightedKeywordText text={med.name} keyword={timelineKeyword} />
                                       </span>
                                       {med.quantity && (
-                                        <span className="text-[11px] font-semibold text-blue-700 bg-blue-50 px-2 py-0.5 rounded-md">
+                                        <span className="text-[11px] font-semibold text-blue-700 bg-blue-50 px-2 py-0.5 rounded-md shrink-0">
                                           SL: <HighlightedKeywordText text={med.quantity} keyword={timelineKeyword} />
                                         </span>
                                       )}
@@ -9386,7 +9387,7 @@ export function HealthDashboard({
                                         ⏰ <HighlightedKeywordText text={med.timing} keyword={timelineKeyword} />
                                       </div>
                                     )}
-                                    {med.instructions && (
+                                    {med.showInstructions && med.instructions && (
                                       <div className="text-[11px] text-amber-900/90 bg-amber-50/70 p-1 rounded-md border border-amber-100/80">
                                         👉 <HighlightedKeywordText text={med.instructions} keyword={timelineKeyword} />
                                       </div>
@@ -9498,9 +9499,9 @@ export function HealthDashboard({
                             </div>
                           )}
                           {/* Metrics chips: abnormal always visible, normal collapsed by default (auto-expanded when matched by keyword) */}
-                          {event.metrics.length > 0 && (() => {
+                          {distilled.metrics.length > 0 && (() => {
                             const { abnormal, normal } = partitionHealthMetricsForDisplay(
-                              event.metrics,
+                              distilled.metrics,
                               selectedMember?.gender,
                             );
                             const normalMatchedByKeyword =
@@ -9516,11 +9517,12 @@ export function HealthDashboard({
                                 ? abnormal.find((item) => item.index === selectedAbnormalIndex) || null
                                 : null;
                             const renderMetricChip = (
-                              met: typeof event.metrics[number],
+                              met: typeof distilled.metrics[number],
                               rangeStatus: ReturnType<typeof getHealthMetricRangeStatus>,
                               isAbnormalChip: boolean,
                               keyIndex: number,
                             ) => {
+                              const displayName = distilled.metricDisplayNames.get(met) || met.name;
                               const isCritical = rangeStatus === 'critical_high' || rangeStatus === 'critical_low';
                               const isWarning =
                                 isAbnormalChip ||
@@ -9543,7 +9545,7 @@ export function HealthDashboard({
                                     <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                                   )}
                                   <span>
-                                    <HighlightedKeywordText text={met.name} keyword={timelineKeyword} />:{' '}
+                                    <HighlightedKeywordText text={displayName} keyword={timelineKeyword} />:{' '}
                                     <strong>
                                       <HighlightedKeywordText text={String(met.value)} keyword={timelineKeyword} />
                                     </strong>{' '}
@@ -9573,7 +9575,7 @@ export function HealthDashboard({
                                     key={keyIndex}
                                     type="button"
                                     aria-expanded={isSelectedAbnormal}
-                                    aria-label={`${met.name}: ${met.value} ${met.unit}${isCritical ? ', cảnh báo nghiêm trọng' : ', vượt khoảng tham chiếu'}. Bấm để xem mô tả cơ bản`}
+                                    aria-label={`${displayName}: ${met.value} ${met.unit}${isCritical ? ', cảnh báo nghiêm trọng' : ', vượt khoảng tham chiếu'}. Bấm để xem mô tả cơ bản`}
                                     onClick={() =>
                                       setSelectedAbnormalMetricByEvent((prev) => ({
                                         ...prev,
@@ -9590,7 +9592,7 @@ export function HealthDashboard({
                               return (
                                 <span
                                   key={keyIndex}
-                                  aria-label={`${met.name}: ${met.value} ${met.unit}`}
+                                  aria-label={`${displayName}: ${met.value} ${met.unit}`}
                                   className={chipClass}
                                 >
                                   {chipContent}
@@ -9668,26 +9670,30 @@ export function HealthDashboard({
                             );
                           })()}
                           {/* Imaging Results */}
-                          {event.imagingResults && event.imagingResults.length > 0 && (
+                          {distilled.imagingResults.length > 0 && (
                             <div className="space-y-1.5 pt-1.5">
                               <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wide">
-                                Chẩn đoán hình ảnh (Siêu âm / X-quang):
+                                Chẩn đoán hình ảnh & thăm dò chức năng:
                               </span>
-                              <div className="grid gap-1.5 sm:grid-cols-2">
-                                {event.imagingResults.map((img, idx) => (
-                                  <div key={idx} className="p-2.5 rounded-xl bg-purple-50/80 border border-purple-200 text-xs">
+                              <div
+                                className={`grid gap-1.5 ${
+                                  distilled.imagingResults.length === 1 ? 'grid-cols-1' : 'sm:grid-cols-2'
+                                }`}
+                              >
+                                {distilled.imagingResults.map((img, idx) => (
+                                  <div key={idx} className="p-2.5 rounded-xl bg-purple-50/80 border border-purple-200 text-xs space-y-1">
                                     <div className="font-bold text-purple-950 flex items-center gap-1">
                                       <span>
                                         🖥️ <HighlightedKeywordText text={img.modality} keyword={timelineKeyword} />
                                       </span>
                                     </div>
                                     {img.findings && (
-                                      <p className="text-[11px] text-slate-600 mt-0.5">
+                                      <p className="text-[11px] text-slate-600 leading-relaxed whitespace-pre-line">
                                         <HighlightedKeywordText text={img.findings} keyword={timelineKeyword} />
                                       </p>
                                     )}
                                     {img.conclusion && (
-                                      <p className="text-xs font-semibold text-purple-900 mt-1">
+                                      <p className="text-xs font-semibold text-purple-900">
                                         👉 Kết luận: <HighlightedKeywordText text={img.conclusion} keyword={timelineKeyword} />
                                       </p>
                                     )}
@@ -9696,51 +9702,34 @@ export function HealthDashboard({
                               </div>
                             </div>
                           )}
-                          {/* Dynamic Extracted Data for Pathology / Specialized Documents */}
-                          {event.extractedData && Object.keys(event.extractedData).length > 0 && (() => {
-                            const entries = Object.entries(event.extractedData);
-                            const narrativeKeys = new Set([
-                              'grossDescription',
-                              'microscopicDescription',
-                              'pathologicalDiagnosis',
-                              'conclusion',
-                              'immunohistochemistry',
-                              'clinicalHistory',
-                            ]);
-                            const shortFields: [string, unknown][] = [];
-                            const narrativeFields: [string, unknown][] = [];
-
-                            for (const [k, v] of entries) {
-                              const strVal = typeof v === 'object' ? JSON.stringify(v) : String(v ?? '');
-                              if (narrativeKeys.has(k) || strVal.length > 70 || strVal.includes('\n')) {
-                                narrativeFields.push([k, v]);
-                              } else {
-                                shortFields.push([k, v]);
-                              }
-                            }
+                          {/* Dynamic Extracted Data (Filtered for Medical Value) */}
+                          {distilled.extractedFields.length > 0 && (() => {
+                            const shortFields = distilled.extractedFields.filter((f) => !f.isNarrative);
+                            const narrativeFields = distilled.extractedFields.filter((f) => f.isNarrative);
 
                             return (
                               <div className="p-3 rounded-2xl bg-slate-50/90 border border-slate-200/90 text-xs space-y-2.5">
                                 <div className="flex items-center gap-1.5 font-bold text-slate-700 text-[11px] uppercase tracking-wider">
                                   <FileText className="h-3.5 w-3.5 text-emerald-600" />
-                                  <span>Chi tiết giải phẫu bệnh & dữ liệu trích xuất:</span>
+                                  <span>{distilled.extractedSectionTitle}</span>
                                 </div>
 
                                 {/* Short Key-Value Meta Grid */}
                                 {shortFields.length > 0 && (
                                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                                    {shortFields.map(([key, value]) => {
-                                      const { label, icon } = formatMedicalFieldInfo(key);
-                                      const displayVal = typeof value === 'object' ? JSON.stringify(value) : String(value ?? '');
+                                    {shortFields.map((field) => {
+                                      const { label: fallbackLabel, icon } = formatMedicalFieldInfo(field.key);
+                                      const displayLabel = field.label || fallbackLabel;
+                                      const displayVal = typeof field.value === 'object' ? JSON.stringify(field.value) : String(field.value ?? '');
                                       return (
                                         <div
-                                          key={key}
+                                          key={field.key}
                                           className="flex flex-col gap-0.5 rounded-xl border border-slate-200/80 bg-white p-2 shadow-xs"
                                         >
                                           <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider flex items-center gap-1">
                                             {icon && <span>{icon}</span>}
                                             <span>
-                                              <HighlightedKeywordText text={label} keyword={timelineKeyword} />
+                                              <HighlightedKeywordText text={displayLabel} keyword={timelineKeyword} />
                                             </span>
                                           </span>
                                           <span className="text-xs font-semibold text-slate-900 break-words">
@@ -9755,18 +9744,19 @@ export function HealthDashboard({
                                 {/* Narrative Long-Form Sections */}
                                 {narrativeFields.length > 0 && (
                                   <div className="space-y-2">
-                                    {narrativeFields.map(([key, value]) => {
-                                      const { label, icon } = formatMedicalFieldInfo(key);
-                                      const displayVal = typeof value === 'object' ? JSON.stringify(value, null, 2) : String(value ?? '');
+                                    {narrativeFields.map((field) => {
+                                      const { label: fallbackLabel, icon } = formatMedicalFieldInfo(field.key);
+                                      const displayLabel = field.label || fallbackLabel;
+                                      const displayVal = typeof field.value === 'object' ? JSON.stringify(field.value, null, 2) : String(field.value ?? '');
                                       return (
                                         <div
-                                          key={key}
+                                          key={field.key}
                                           className="rounded-xl border border-slate-200/90 bg-white p-2.5 shadow-xs space-y-1"
                                         >
                                           <div className="flex items-center gap-1.5 text-[11px] font-bold text-slate-700 uppercase tracking-wide">
                                             {icon && <span className="text-xs">{icon}</span>}
                                             <span>
-                                              <HighlightedKeywordText text={label} keyword={timelineKeyword} />
+                                              <HighlightedKeywordText text={displayLabel} keyword={timelineKeyword} />
                                             </span>
                                           </div>
                                           <p className="text-xs text-slate-800 leading-relaxed whitespace-pre-line text-left">
@@ -9781,49 +9771,46 @@ export function HealthDashboard({
                             );
                           })()}
                           {/* Doctor's Advice, Recommendations, Notes & Next Follow-up */}
-                          {(event.advice || (event.recommendations && event.recommendations.length > 0) || event.notes || event.nextFollowUp) && (() => {
-                            const adviceNorm = (event.advice || '').trim().toLowerCase();
-                            const extraRecommendations = (event.recommendations || []).filter(
-                              (rec) => rec.trim() && !adviceNorm.includes(rec.trim().toLowerCase()),
-                            );
-                            return (
-                              <div className="pt-2 border-t border-slate-100 text-xs space-y-1">
-                                {event.advice && (
-                                  <p className="text-slate-700 break-words whitespace-pre-line">
-                                    <strong>Lời dặn:</strong>{' '}
-                                    <HighlightedKeywordText text={event.advice} keyword={timelineKeyword} />
-                                  </p>
-                                )}
-                                {extraRecommendations.length > 0 && (
-                                  <div className="text-slate-700 break-words">
-                                    <strong>Khuyến nghị & theo dõi:</strong>
-                                    <ul className="list-disc pl-4 mt-0.5 space-y-0.5">
-                                      {extraRecommendations.map((rec, recIdx) => (
-                                        <li key={recIdx}>
-                                          <HighlightedKeywordText text={rec} keyword={timelineKeyword} />
-                                        </li>
-                                      ))}
-                                    </ul>
-                                  </div>
-                                )}
-                                {event.notes && (
-                                  <p className="text-slate-600 break-words">
-                                    <strong>Ghi chú:</strong>{' '}
-                                    <HighlightedKeywordText text={event.notes} keyword={timelineKeyword} />
-                                  </p>
-                                )}
-                                {event.nextFollowUp && (
-                                  <div className="font-semibold text-amber-800 flex items-center gap-1.5">
-                                    <Calendar className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                                    <span>
-                                      Hẹn tái khám:{' '}
-                                      <HighlightedKeywordText text={formatDateVN(event.nextFollowUp)} keyword={timelineKeyword} />
-                                    </span>
-                                  </div>
-                                )}
-                              </div>
-                            );
-                          })()}
+                          {(distilled.advice ||
+                            distilled.recommendations.length > 0 ||
+                            distilled.notes ||
+                            distilled.followUpText) && (
+                            <div className="pt-2 border-t border-slate-100 text-xs space-y-1">
+                              {distilled.advice && (
+                                <p className="text-slate-700 break-words whitespace-pre-line">
+                                  <strong>Lời dặn:</strong>{' '}
+                                  <HighlightedKeywordText text={distilled.advice} keyword={timelineKeyword} />
+                                </p>
+                              )}
+                              {distilled.recommendations.length > 0 && (
+                                <div className="text-slate-700 break-words">
+                                  <strong>Khuyến nghị & theo dõi:</strong>
+                                  <ul className="list-disc pl-4 mt-0.5 space-y-0.5">
+                                    {distilled.recommendations.map((rec, recIdx) => (
+                                      <li key={recIdx}>
+                                        <HighlightedKeywordText text={rec} keyword={timelineKeyword} />
+                                      </li>
+                                    ))}
+                                  </ul>
+                                </div>
+                              )}
+                              {distilled.notes && (
+                                <p className="text-slate-600 break-words">
+                                  <strong>Ghi chú:</strong>{' '}
+                                  <HighlightedKeywordText text={distilled.notes} keyword={timelineKeyword} />
+                                </p>
+                              )}
+                              {distilled.followUpText && (
+                                <div className="font-semibold text-amber-800 flex items-center gap-1.5">
+                                  <Calendar className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                                  <span>
+                                    Hẹn tái khám:{' '}
+                                    <HighlightedKeywordText text={distilled.followUpText} keyword={timelineKeyword} />
+                                  </span>
+                                </div>
+                              )}
+                            </div>
+                          )}
                         </div>
                       );
                     })

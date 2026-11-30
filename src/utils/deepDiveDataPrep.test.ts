@@ -1,0 +1,188 @@
+import { describe, expect, it } from 'vitest';
+import type { FamilyMember, HealthProfile } from '../types';
+import { prepareDataForDeepDive } from './deepDiveDataPrep';
+
+const femaleMember: FamilyMember = {
+  id: 'm-female',
+  name: 'Chị Lan',
+  role: 'mother',
+  gender: 'female',
+  birthDate: '1988-05-12',
+  driveFolderId: 'folder-1',
+  profileFileId: 'profile-1',
+};
+
+describe('prepareDataForDeepDive', () => {
+  it('distills duplicates and reclassifies stale OCR flags while preserving full clinical detail and raw JSON untouched', () => {
+    const longAdvice =
+      'Theo dõi sát kết quả giải phẫu bệnh polyp đại tràng sau 7 ngày, tiếp tục dùng thuốc điều trị tiệt trừ HP đủ 14 ngày theo đúng giờ quy định và tái khám tiêu hóa kiểm tra hơi thở C13 sau khi ngưng kháng sinh ít nhất 4 tuần để đánh giá hiệu quả điều trị dứt điểm.';
+
+    const profile: HealthProfile = {
+      schemaVersion: 2,
+      member: femaleMember,
+      timeline: [
+        {
+          id: 'evt-old',
+          sourceFileId: 's-old',
+          sourceFileName: 'old.pdf',
+          type: 'test_result',
+          title: 'Khám sức khỏe 2021',
+          date: '2021-04-10',
+          diagnoses: [],
+          medications: [],
+          metrics: [
+            // Stale OCR flag 'high' on normal ESR_2H (mm/2h < 25 mm) -> reclassified to normal and omitted pre-3Y (non-core)
+            {
+              name: 'Máu lắng 2h (VS 2h)',
+              standardKey: 'TOC_DO_MAU_LANG_2H',
+              value: 18,
+              unit: 'mm/2h',
+              refRange: '< 25 mm',
+              status: 'high',
+            },
+            // Normal qualitative microscopy with stale OCR flag -> reclassified to normal and omitted pre-3Y
+            {
+              name: 'TẾ BÀO THƯỢNG BÌ',
+              value: '+',
+              unit: '',
+              status: 'abnormal',
+            },
+            // Truly abnormal Vitamin D -> retained pre-3Y with standardized status
+            {
+              name: '25-OH Vitamin D',
+              value: 21,
+              unit: 'ng/mL',
+              refRange: '30 - 100',
+              status: 'normal',
+            },
+          ],
+          recordedAt: '2021-04-10T08:00:00.000Z',
+        },
+        {
+          id: 'evt-recent',
+          sourceFileId: 's-new',
+          sourceFileName: 'recent.pdf',
+          type: 'comprehensive_exam',
+          title: 'Khám tổng quát & Nội soi 2026',
+          date: '2026-11-20',
+          facility: 'BV Đại học Y Dược',
+          diagnoses: [
+            'Z00.0 - Khám sức khỏe tổng quát',
+            'Polyp đại tràng sigma (D12.5)',
+            'Polyp đại tràng sigma',
+          ],
+          medications: [
+            {
+              name: 'Esomeprazol (Nexium 40mg)',
+              dosage: '40mg',
+              frequency: '1 lần/ngày',
+              duration: '14 ngày',
+              instructions: 'Uống trước ăn sáng 30 phút',
+            },
+            {
+              name: 'Esomeprazole 40mg',
+              dosage: '40mg',
+              frequency: '1 lần/ngày',
+              instructions: 'Uống 1 viên/ngày',
+            },
+          ],
+          metrics: [
+            {
+              name: 'KÝ SINH TRÙNG',
+              value: 'Không thấy',
+              unit: '',
+              status: 'abnormal',
+            },
+            {
+              name: 'Creatinin [Huyết Thanh]',
+              value: 102,
+              unit: 'µmol/L',
+              status: 'normal',
+            },
+          ],
+          imagingResults: [
+            {
+              modality: 'Siêu âm tuyến vú',
+              findings: 'Vú phải vị trí 10h có nang đơn thuần kích thước 5x3 mm.',
+              conclusion: 'Nang vú phải (BI-RADS 2).',
+            },
+            {
+              modality: 'Siêu âm tuyến vú bệnh lý',
+              findings: 'Nang đơn thuần vú phải 5x3 mm, chưa ghi nhận u đặc.',
+              conclusion: 'Vú phải: BI-RADS 2.',
+            },
+          ],
+          extractedData: {
+            phongKham: 'Phòng khám Ngoại vú 501',
+            maSoVien: 'KB820320/25',
+            barcode: '987654321',
+            pathologicalDiagnosis: 'Polyp ống tuyến đại tràng nghịch sản độ thấp',
+            surgicalMargins: 'Diện cắt lành tính',
+            bowelPreparationScore: '9/9',
+          },
+          advice: `${longAdvice} Kết quả xét nghiệm là công cụ để giúp chẩn đoán.`,
+          recommendations: ['Nội soi kiểm tra lại sau 3 năm'],
+          notes: 'Nang vú phải (BI-RADS 2).',
+          nextFollowUp: '2026-12-20',
+          recordedAt: '2026-11-20T09:00:00.000Z',
+        },
+      ],
+      sources: [],
+      cycles: [
+        {
+          id: 'c1',
+          startDate: '2026-11-08',
+          endDate: '2026-11-12',
+          flowLevel: 'medium',
+          updatedAt: '2026-11-12T00:00:00.000Z',
+        },
+      ],
+      summary: {
+        latestDiagnoses: ['Polyp đại tràng sigma'],
+        latestMetrics: {},
+      },
+      createdAt: '2021-04-10T00:00:00.000Z',
+      updatedAt: '2026-11-20T09:00:00.000Z',
+    };
+
+    const rawSnapshot = JSON.stringify(profile);
+    const prepared = prepareDataForDeepDive(femaleMember, profile);
+
+    // 100% raw JSON remains completely untouched
+    expect(JSON.stringify(profile)).toBe(rawSnapshot);
+
+    // Pre-3Y event keeps only truly abnormal Vitamin D (drops falsely flagged ESR_2H & Epithelial cells)
+    expect(prepared.tm[0].inFocus3Y).toBe(false);
+    expect(prepared.tm[0].metrics?.map((m) => ({ key: m.key, st: m.st }))).toEqual([
+      { key: 'VITAMIN_D', st: 'warning_low' },
+    ]);
+
+    // Recent event distills duplicates, reclassifies metrics, strips admin extractedData, preserves full advice/pathology/imaging
+    const recent = prepared.tm[1];
+    expect(recent.inFocus3Y).toBe(true);
+    expect(recent.diag).toEqual(['Polyp đại tràng sigma (D12.5)']);
+    expect(recent.meds).toHaveLength(1);
+    expect(recent.meds?.[0]).toMatchObject({
+      n: 'Esomeprazol (Nexium 40mg)',
+      dos: '40mg',
+      inst: 'Uống trước ăn sáng 30 phút',
+    });
+    expect(recent.metrics?.find((m) => m.key === 'CREATININ')?.st).toBe('warning_high');
+    expect(recent.metrics?.find((m) => m.name.includes('KÝ SINH TRÙNG'))?.st).toBe('normal');
+
+    expect(recent.img).toHaveLength(1);
+    expect(recent.img?.[0].finding).toContain('5x3 mm');
+    expect(recent.img?.[0].conclusion).toContain('BI-RADS 2');
+
+    expect(recent.ext).toEqual({
+      pathologicalDiagnosis: 'Polyp ống tuyến đại tràng nghịch sản độ thấp',
+      surgicalMargins: 'Diện cắt lành tính',
+      bowelPreparationScore: '9/9',
+    });
+    expect(recent.adv).toBe(longAdvice);
+    expect(recent.rec).toEqual(['Nội soi kiểm tra lại sau 3 năm.']);
+    expect(recent.notes).toBeUndefined();
+    expect(recent.followUp).toBe('20/12/2026');
+    expect(prepared.cycles).toEqual([{ start: '2026-11-08', end: '2026-11-12', flow: 'medium' }]);
+  });
+});

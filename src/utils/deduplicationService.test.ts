@@ -188,6 +188,60 @@ describe('Deduplication Service', () => {
         { name: 'Đạm', standardKey: 'URINE_PRO', value: 'Có phát hiện / Dương Tính', unit: '' },
       ]);
     });
+
+    it('merges generic and branded medications sharing active ingredients and deduplicates VS 2H / ESR 2H', () => {
+      const event: Partial<HealthEvent> = {
+        medications: [
+          {
+            name: 'Dapagliflozin (DAPAPRIM 5MG)',
+            dosage: '5mg',
+            quantity: '30 Viên',
+            frequency: '1 lần/ngày',
+          },
+          {
+            name: 'Dapagliflozin',
+            dosage: '5mg',
+            duration: '30 ngày',
+          },
+          {
+            name: 'Sitagliptin + Metformin (SITOMET BD 50/850)',
+            dosage: '50mg + 850mg',
+            quantity: '60 Viên',
+          },
+          {
+            name: 'Sitagliptin + Metformin',
+            dosage: '50mg + 850mg',
+            frequency: 'Sáng 1 viên, Chiều 1 viên',
+          },
+          {
+            name: 'Ezetimibe + Simvastatin (VASITIMB 10/20MG)',
+            dosage: '10mg + 20mg',
+          },
+          {
+            name: 'Ezetimib + Simvastatin',
+            dosage: '10mg + 20mg',
+            timing: 'Uống tối',
+          },
+        ],
+        metrics: [
+          { name: 'Máu lắng 2h (VS 2h)', value: 20, unit: 'mm', refRange: '< 25' },
+          { name: 'ESR 2h', value: 20, unit: 'mm' },
+        ],
+      };
+
+      const cleaned = cleanAndDeduplicateEventData(event);
+      expect(cleaned.medications).toHaveLength(3);
+      expect(cleaned.medications![0].name).toBe('Dapagliflozin (DAPAPRIM 5MG)');
+      expect(cleaned.medications![0].duration).toBe('30 ngày');
+      expect(cleaned.medications![1].name).toBe('Sitagliptin + Metformin (SITOMET BD 50/850)');
+      expect(cleaned.medications![1].frequency).toBe('Sáng 1 viên, Chiều 1 viên');
+      expect(cleaned.medications![2].name).toBe('Ezetimibe + Simvastatin (VASITIMB 10/20MG)');
+      expect(cleaned.medications![2].timing).toBe('Uống tối');
+
+      expect(cleaned.metrics).toHaveLength(1);
+      expect(cleaned.metrics![0].value).toBe(20);
+      expect(cleaned.metrics![0].refRange).toBe('< 25');
+    });
   });
 
   describe('Document / File Duplicate Detection', () => {

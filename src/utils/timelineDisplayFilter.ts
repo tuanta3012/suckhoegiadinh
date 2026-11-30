@@ -1,0 +1,1164 @@
+import type {
+  HealthEvent,
+  HealthMetric,
+  ImagingResult,
+  JsonValue,
+  Medication,
+} from '../types';
+import {
+  areDoctorsCompatible,
+  cleanAndDeduplicateDiagnoses,
+  cleanAndDeduplicateMedications,
+  extractIcdCode,
+  normalizeMedicalText,
+  normalizeModalityKey,
+  removeVietnameseAccents,
+  standardizeMedicalSpelling,
+} from './deduplicationService';
+import { formatDateVN } from './formatters';
+import {
+  formatFallbackMetricDisplayName,
+  getHealthMetricStandardKey,
+} from './healthMetricService';
+import { isKnownCanonicalMetricKey } from './healthRecordService';
+
+export type DistilledImagingResult = ImagingResult;
+
+export interface DistilledExtractedField {
+  key: string;
+  label?: string;
+  value: JsonValue;
+  isNarrative: boolean;
+}
+
+export interface DistilledMedication extends Medication {
+  showInstructions: boolean;
+}
+
+export interface DistilledMetricEntry {
+  metric: HealthMetric;
+  displayName: string;
+}
+
+export interface DistilledTimelineEvent {
+  facility?: string;
+  doctorName?: string;
+  samplingTime?: string;
+  reportTime?: string;
+  diagnoses: string[];
+  medications: DistilledMedication[];
+  metrics: HealthMetric[];
+  metricDisplayNames: Map<HealthMetric, string>;
+  imagingResults: DistilledImagingResult[];
+  extractedFields: DistilledExtractedField[];
+  extractedSectionTitle: string;
+  advice?: string;
+  recommendations: string[];
+  notes?: string;
+  followUpText?: string;
+}
+
+function normNoAccents(text: string): string {
+  return removeVietnameseAccents(text.toLowerCase())
+    .replace(/[–—]/g, '-')
+    .replace(/\baccording to\b/g, 'theo')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function tokenizeMeaningful(text: string): string[] {
+  const stopWords = new Set([
+    'va', 'voi', 'cua', 'cho', 'cac', 'nhung', 'khi', 'neu', 'co',
+    'can', 'nen', 'hay', 'hoac', 'de', 'duoc', 'la', 'trong', 'ngoai', 've', 'den',
+    'tu', 'sau', 'truoc', 'moi', 'vao', 'lai', 'nguoi', 'benh', 'nhan', 'voi', 'doi',
+  ]);
+  return normNoAccents(text)
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 2 && !stopWords.has(t));
+}
+
+function areClausesSemanticallyRedundant(a: string, b: string): boolean {
+  const normA = normNoAccents(a).replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  const normB = normNoAccents(b).replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!normA || !normB) return false;
+  if (normA === normB) return true;
+  if (normA.length >= 12 && normB.includes(normA)) return true;
+  if (normB.length >= 12 && normA.includes(normB)) return true;
+
+  const tokensA = new Set(tokenizeMeaningful(a));
+  const tokensB = new Set(tokenizeMeaningful(b));
+  if (tokensA.size === 0 || tokensB.size === 0) return false;
+
+  let shared = 0;
+  for (const t of tokensA) {
+    if (tokensB.has(t)) shared += 1;
+  }
+  const minSize = Math.min(tokensA.size, tokensB.size);
+  const maxSize = Math.max(tokensA.size, tokensB.size);
+  // High overlap relative to shorter sentence (>= 80% with at least 3 shared words) or Jaccard/max >= 0.72
+  if (shared >= 3 && shared / minSize >= 0.8) return true;
+  if (shared / maxSize >= 0.72) return true;
+  return false;
+}
+
+/**
+ * Làm sạch tên cơ sở y tế (gộp xuống dòng thừa)
+ */
+export function cleanFacilityDisplay(facility?: string): string | undefined {
+  if (!facility || typeof facility !== 'string') return undefined;
+  const cleaned = facility.replace(/\s+/g, ' ').trim();
+  return cleaned || undefined;
+}
+
+/**
+ * Làm sạch danh sách bác sĩ:
+ * - Loại bỏ tên phòng khám/bệnh viện bị dính vào chuỗi bác sĩ
+ * - Khử chức danh lặp ("BS. ThS.BS Trần Hữu Lợi" -> "ThS.BS Trần Hữu Lợi")
+ * - Khử trùng lặp tên bác sĩ tương đồng
+ */
+export function cleanDoctorNameDisplay(doctorName?: string, facility?: string): string | undefined {
+  if (!doctorName || typeof doctorName !== 'string') return undefined;
+  const facilityNorm = facility ? normNoAccents(facility) : '';
+  const rawParts = doctorName
+    .split(/[;|\n]+/)
+    .map((p) => p.replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+
+  const cleanedParts: string[] = [];
+  for (let part of rawParts) {
+    const partNorm = normNoAccents(part);
+    if (!partNorm) continue;
+    // Loại bỏ chuỗi thực chất là tên cơ sở y tế/phòng khám
+    if (
+      /^(phong kham|benh vien|trung tam|khoa |p\.?\s*ksk)/i.test(partNorm) ||
+      (facilityNorm && (facilityNorm.includes(partNorm) || partNorm.includes(facilityNorm)))
+    ) {
+      continue;
+    }
+
+    // Sửa tiền tố BS lặp: "BS. ThS.BS..." hoặc "BS. Th.S.BS.CKI..." -> "ThS.BS..."
+    part = part
+      .replace(/\bTh\.S\b\.?/gi, 'ThS.')
+      .replace(/\.\./g, '.')
+      .replace(/^(?:BS\.?\s+)(?=(?:ThS|TS|PGS|GS|BS|BSCK|Bác\s*sĩ)\b)/i, '')
+      .replace(/^BS\.\s*BS\./i, 'BS.')
+      .trim();
+
+    if (!part) continue;
+    const dupIdx = cleanedParts.findIndex((existing) => areDoctorsCompatible(existing, part));
+    if (dupIdx === -1) {
+      cleanedParts.push(part);
+    } else if (part.length > cleanedParts[dupIdx].length) {
+      cleanedParts[dupIdx] = part;
+    }
+  }
+
+  if (cleanedParts.length === 0) return undefined;
+  return cleanedParts
+    .map((doc) => {
+      if (/^(?:bs|ths|th\.s|ts|pgs|gs|bác\s*sĩ|ktv|cn|ds|đd)\b/i.test(doc)) {
+        return doc;
+      }
+      return `BS. ${doc}`;
+    })
+    .join('; ');
+}
+
+function stripMatchingEventDatePrefix(timeText: string, eventDate?: string): string {
+  let text = timeText.replace(/\s+/g, ' ').trim();
+  if (!text) return '';
+  if (eventDate) {
+    const vnDate = formatDateVN(eventDate);
+    if (vnDate) {
+      text = text
+        .replace(new RegExp(`^${vnDate.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*(?:lúc\\s*)?`, 'i'), '')
+        .replace(new RegExp(`^${eventDate.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*(?:lúc\\s*)?`, 'i'), '')
+        .trim();
+    }
+  }
+  return text;
+}
+
+/**
+ * Tách và làm sạch thời gian lấy mẫu / trả kết quả (chỉ hiển thị cho Xét nghiệm / CĐHA / Khám tổng quát)
+ */
+export function cleanLabTimestampsDisplay(event: HealthEvent): {
+  samplingTime?: string;
+  reportTime?: string;
+} {
+  if (event.type === 'prescription' || event.type === 'vaccination') {
+    return {};
+  }
+  const rawSampling = event.labMetadata?.samplingTime?.trim() || '';
+  let sampling = rawSampling;
+  let report = event.labMetadata?.reportTime?.trim() || '';
+
+  if (sampling) {
+    const resultMatch = sampling.match(/c[oó]\s*k[eế]t\s*qu[aả]\s*:\s*(.+)$/i);
+    if (resultMatch && !report) {
+      report = resultMatch[1].trim();
+    }
+    sampling = sampling
+      .replace(/\s*nh[aậ]n\s*m[aẫ]u\s*:.*$/i, '')
+      .replace(/\s*c[oó]\s*k[eế]t\s*qu[aả]\s*:.*$/i, '')
+      .trim();
+  }
+
+  const cleanSampling = sampling ? stripMatchingEventDatePrefix(sampling, event.date) : '';
+  const cleanReport = report ? stripMatchingEventDatePrefix(report, event.date) : '';
+
+  return {
+    ...(cleanSampling ? { samplingTime: cleanSampling } : {}),
+    ...(cleanReport && cleanReport !== cleanSampling ? { reportTime: cleanReport } : {}),
+  };
+}
+
+/**
+ * Kiểm tra chẩn đoán có phải là mô tả bình thường / hành chính / mảnh vụn không có giá trị bệnh lý
+ */
+function isNormalOrFragmentDiagnosis(diag: string): boolean {
+  const norm = normNoAccents(diag);
+  if (!norm) return true;
+
+  // Các kết luận bình thường / âm tính bị đưa nhầm vào danh sách chẩn đoán
+  if (
+    /^(?:tim khong to|khong ton thuong trong bieu mo hay ung thu|negative for intraepithelial|binh thuong|ket qua binh thuong|chua phat hien bat thuong|chua ghi nhan bat thuong|khong co bat thuong|am tinh|dat yeu cau)\b/.test(
+      norm,
+    )
+  ) {
+    return true;
+  }
+
+  // Mảnh mô tả hình ảnh siêu âm bị cắt rời
+  if (
+    /^(?:phai|trai|vu phai|vu trai)\s*:\s*da phau thuat\b/.test(norm) ||
+    /^(?:mo vu|u mo vu)\s*:\s*khong dong nhat/.test(norm)
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+function isAdministrativeCheckupDiagnosis(diag: string): boolean {
+  const norm = normNoAccents(diag);
+  return /^z00(?:\.\d+)?\b/.test(norm) || /^kham suc khoe (?:tong quat|dinh ky)\b/.test(norm);
+}
+
+function buildDiagnosisCanonicalTokens(diag: string): {
+  icd: string | null;
+  coreText: string;
+  tokens: Set<string>;
+} {
+  const standardized = standardizeMedicalSpelling(diag);
+  const icd = extractIcdCode(standardized);
+  let core = normNoAccents(standardized)
+    .replace(/\b[a-z]\d{2}(?:\.\d{1,2})?\b/g, ' ')
+    .replace(/ti\s*-\s*rads|ti\s+rads/g, 'tirads')
+    .replace(/bi\s*-\s*rads|bi\s+rads/g, 'birads')
+    .replace(/\b(benh|hoi chung|tinh trang|mac|bi|dang dieu tri|theo doi|vo can|nguyen phat|khong phu thuoc insulin|khong kem bien chung|hon hop|do hoat do|dinh luong)\b/g, ' ')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  // Quy đồng một số thuật ngữ đồng nghĩa phổ biến
+  core = core
+    .replace(/\b(?:buou giap keo|nang giap keo)\b/g, 'nang giap keo')
+    .replace(/\btang nong do enzyme (?:tranzaminase|transaminase)[^\n]*/g, 'tang men gan');
+
+  const tokens = new Set(core.split(' ').filter((t) => t.length >= 2));
+  return { icd, coreText: core, tokens };
+}
+
+/**
+ * Chắt lọc & khử trùng lặp danh sách Chẩn đoán để hiển thị cô đọng
+ */
+export function distillDiagnosesForDisplay(diagnoses: string[]): string[] {
+  if (!Array.isArray(diagnoses) || diagnoses.length === 0) return [];
+  const baseCleaned = cleanAndDeduplicateDiagnoses(diagnoses);
+  if (baseCleaned.length === 0) return [];
+
+  // Loại bỏ mô tả bình thường / mảnh vỡ siêu âm trước khi kiểm tra Z00.0
+  const withoutNormalFragments = baseCleaned.filter((d) => !isNormalOrFragmentDiagnosis(d));
+  const clinicalCount = withoutNormalFragments.filter((d) => !isAdministrativeCheckupDiagnosis(d)).length;
+
+  const filtered = withoutNormalFragments.filter(
+    (d) => !(clinicalCount > 0 && isAdministrativeCheckupDiagnosis(d)),
+  );
+  if (filtered.length === 0) return [];
+
+  // Khử trùng lặp ngữ nghĩa (VD: "Tăng men gan" vs "R74.0", "TI-RADS" vs "TIRADS", "Đái tháo đường đang điều trị" vs "E11")
+  const parsed = filtered.map((raw) => ({
+    raw,
+    ...buildDiagnosisCanonicalTokens(raw),
+  }));
+
+  const accepted: typeof parsed = [];
+
+  for (const item of parsed) {
+    // Kiểm tra xem item có bị bao trùm bởi item đã nhận không
+    const existingMatchIdx = accepted.findIndex((acc) => {
+      if (item.icd && acc.icd && item.icd.split('.')[0] === acc.icd.split('.')[0]) return true;
+      if (item.coreText && acc.coreText && item.coreText === acc.coreText) return true;
+      if (
+        item.coreText.length >= 6 &&
+        acc.coreText.length >= 6 &&
+        (acc.coreText.includes(item.coreText) || item.coreText.includes(acc.coreText))
+      ) {
+        return true;
+      }
+      if (item.tokens.size >= 2 && acc.tokens.size >= 2) {
+        let shared = 0;
+        for (const t of item.tokens) {
+          if (acc.tokens.has(t)) shared += 1;
+        }
+        const minSize = Math.min(item.tokens.size, acc.tokens.size);
+        const maxSize = Math.max(item.tokens.size, acc.tokens.size);
+        if (shared / minSize >= 0.85 && shared / maxSize >= 0.7) {
+          return true;
+        }
+      }
+      return false;
+    });
+
+    if (existingMatchIdx !== -1) {
+      const existing = accepted[existingMatchIdx];
+      // Ưu tiên bản có mã ICD (nếu không quá dài dòng hơn vô lý) hoặc bản cụ thể hơn
+      if (item.icd && !existing.icd) {
+        accepted[existingMatchIdx] = item;
+      } else if (
+        Boolean(item.icd) === Boolean(existing.icd) &&
+        item.raw.length < existing.raw.length &&
+        item.tokens.size >= existing.tokens.size
+      ) {
+        accepted[existingMatchIdx] = item;
+      }
+      continue;
+    }
+
+    accepted.push(item);
+  }
+
+  // Loại bỏ chẩn đoán ghép kiểu "A - B" hoặc "A, B" khi cả A và B đều đã có mặt riêng lẻ trong accepted
+  const finalResult = accepted.filter((candidate, idx) => {
+    const parts = candidate.raw
+      .split(/\s+-\s+|;\s*|,\s*(?=[A-ZĐÀ-Ỹ])/)
+      .map((p) => p.trim())
+      .filter((p) => p.length >= 4);
+    if (parts.length < 2) return true;
+
+    const others = accepted.filter((_, otherIdx) => otherIdx !== idx);
+    const allPartsCovered = parts.every((part) => {
+      const partSig = buildDiagnosisCanonicalTokens(part);
+      return others.some((other) => {
+        if (!partSig.coreText || !other.coreText) return false;
+        if (other.coreText.includes(partSig.coreText) || partSig.coreText.includes(other.coreText)) {
+          return true;
+        }
+        if (partSig.tokens.size === 0) return false;
+        let shared = 0;
+        for (const t of partSig.tokens) {
+          if (other.tokens.has(t)) shared += 1;
+        }
+        return shared / partSig.tokens.size >= 0.8;
+      });
+    });
+    return !allPartsCovered;
+  });
+
+  return finalResult.map((item) => item.raw);
+}
+
+/**
+ * Kiểm tra hướng dẫn dùng thuốc (`instructions`) có lặp lại hoàn toàn `dosage + frequency + timing + duration` hay không
+ */
+function isMedicationInstructionsRedundant(med: Medication): boolean {
+  if (!med.instructions || !med.instructions.trim()) return false;
+  const structuredCombined = [med.dosage, med.frequency, med.timing, med.duration]
+    .filter(Boolean)
+    .join(' ');
+  if (!structuredCombined.trim()) return false;
+
+  const fillerWords = new Set([
+    'uong', 'nho', 'mat', 'boi', 'xit', 'ngam', 'tiem', 'moi', 'ngay', 'lan',
+    'trong', 'vao', 'buoi', 'vien', 'giot', 'ong', 'goi', 'duong', 'sau', 'truoc',
+  ]);
+
+  const extractCoreTokens = (text: string): Set<string> => {
+    const tokens = normNoAccents(text)
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .split(/\s+/)
+      .filter((t) => t.length >= 1 && !fillerWords.has(t));
+    return new Set(tokens);
+  };
+
+  const instNorm = normNoAccents(med.instructions).replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  const structNorm = normNoAccents(structuredCombined).replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+
+  if (!instNorm) return true;
+  if (structNorm.includes(instNorm) || instNorm.includes(structNorm)) return true;
+
+  const instTokens = extractCoreTokens(med.instructions);
+  const structTokens = extractCoreTokens(structuredCombined);
+  if (instTokens.size === 0) return true;
+
+  let covered = 0;
+  for (const t of instTokens) {
+    if (structTokens.has(t)) covered += 1;
+  }
+  return covered / instTokens.size >= 0.85;
+}
+
+export function distillMedicationsForDisplay(medications: Medication[]): DistilledMedication[] {
+  const deduped = cleanAndDeduplicateMedications(medications || []);
+  return deduped.map((med) => ({
+    ...med,
+    showInstructions: Boolean(med.instructions && !isMedicationInstructionsRedundant(med)),
+  }));
+}
+
+/**
+ * Làm sạch tên chỉ số xét nghiệm hiển thị trên chip (giữ ngắn gọn, bỏ tiền tố "Định lượng", "Đo hoạt độ", "[Huyết Thanh]", "*")
+ */
+export function formatTimelineMetricDisplayName(metric: HealthMetric): string {
+  const rawName = (metric.name || '').trim();
+  if (!rawName) return '';
+  let cleaned = formatFallbackMetricDisplayName(rawName)
+    .replace(/^(?:đo\s+hoạt\s+độ|độ\s+lọc)\s+/i, '')
+    .trim();
+  // Bỏ phần giải thích hóa sinh quá dài trong ngoặc đơn (VD: "(Gama Glutamyl Transferase)"), giữ lại chú thích ngắn như (SG), (Ca), (GPT), (Nhuộm dịch huyết trắng)
+  cleaned = cleaned.replace(/\s*\(([^)]{20,})\)/g, (full, inner: string) => {
+    if (/nhu[oộ]m|d[iị]ch|n[uướ]c ti[eể]u|c[aặ]n/i.test(inner)) {
+      return ` (${inner.trim()})`;
+    }
+    return '';
+  });
+  cleaned = cleaned.replace(/\s+/g, ' ').trim();
+  return cleaned || rawName;
+}
+
+function buildDisplayMetricDedupKey(metric: HealthMetric): string {
+  const stdKey = getHealthMetricStandardKey(metric).replace(/\s+/g, '_');
+  const rawKeyNorm = normNoAccents(metric.name || '').replace(/\s+/g, '_');
+  if (isKnownCanonicalMetricKey(stdKey)) {
+    return `std:${stdKey}`;
+  }
+  // Loại bỏ ghi chú phương pháp/bệnh phẩm trong ngoặc đơn khi gộp trùng cùng giá trị (VD: TẾ BÀO THƯỢNG BÌ vs TẾ BÀO THƯỢNG BÌ (Nhuộm dịch huyết trắng))
+  const stripped = normNoAccents(
+    formatFallbackMetricDisplayName(metric.name || '').replace(/\([^)]*\)/g, ' '),
+  )
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const valKey = normNoAccents(String(metric.value ?? ''));
+  return stripped ? `raw:${stripped}__${valKey}` : `raw:${rawKeyNorm}__${valKey}`;
+}
+
+export function distillMetricsForDisplay(metrics: HealthMetric[]): {
+  metrics: HealthMetric[];
+  metricDisplayNames: Map<HealthMetric, string>;
+} {
+  if (!Array.isArray(metrics) || metrics.length === 0) {
+    return { metrics: [], metricDisplayNames: new Map() };
+  }
+
+  const dedupMap = new Map<string, HealthMetric>();
+  for (const met of metrics) {
+    if (!met || !met.name || !met.name.trim()) continue;
+    const key = buildDisplayMetricDedupKey(met);
+    const existing = dedupMap.get(key);
+    if (!existing) {
+      dedupMap.set(key, met);
+    } else {
+      // Giữ bản có refRange hoặc tên rõ bối cảnh bệnh phẩm hơn
+      const preferNew =
+        (!existing.refRange && Boolean(met.refRange)) ||
+        (existing.refRange === met.refRange &&
+          formatTimelineMetricDisplayName(met).length > formatTimelineMetricDisplayName(existing).length);
+      if (preferNew) {
+        dedupMap.set(key, {
+          ...met,
+          refRange: met.refRange || existing.refRange,
+        });
+      } else if (!existing.refRange && met.refRange) {
+        dedupMap.set(key, { ...existing, refRange: met.refRange });
+      }
+    }
+  }
+
+  const resultMetrics = Array.from(dedupMap.values());
+  const metricDisplayNames = new Map<HealthMetric, string>();
+  for (const met of resultMetrics) {
+    metricDisplayNames.set(met, formatTimelineMetricDisplayName(met));
+  }
+  return { metrics: resultMetrics, metricDisplayNames };
+}
+
+function stripImagingClassificationLegend(text: string): string {
+  if (!text) return '';
+  return text
+    .replace(/\(?\s*Ghi\s*chú\s*:\s*(?:loại|phân\s*loại)\s*(?:TI-RADS|BI-RADS)\s*:[^)]*(?:\)|$)/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function deduplicateImagingParagraphSentences(findings: string, conclusion: string): string {
+  if (!findings) return '';
+  const cleanedRaw = stripImagingClassificationLegend(findings);
+  const sentences = cleanedRaw
+    .split(/\n+|(?<=[.!?;])\s+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 2);
+
+  if (sentences.length === 0) return '';
+
+  const accepted: string[] = [];
+  for (const seg of sentences) {
+    if (conclusion && areClausesSemanticallyRedundant(seg, conclusion)) {
+      continue;
+    }
+    const isDup = accepted.some((prev) => areClausesSemanticallyRedundant(prev, seg));
+    if (!isDup) {
+      accepted.push(seg);
+    }
+  }
+
+  if (accepted.length === 0) return '';
+  return accepted.join(' ');
+}
+
+function getImagingModalityFamily(modality: string): string {
+  const norm = normNoAccents(modality);
+  if (/\b(ecg|dien tim|dien tam do)\b/.test(norm)) return 'ecg';
+  if (/\b(dbt|nhu anh|mammograph|mammogram|x\s*-?\s*quang|xquang)\b/.test(norm)) return 'xray_mammo';
+  if (/\b(sieu am|doppler)\b/.test(norm)) return 'ultrasound';
+  if (/\b(noi soi)\b/.test(norm)) return 'endoscopy';
+  if (/\b(ct|cat lop)\b/.test(norm)) return 'ct';
+  if (/\b(mri|cong huong tu)\b/.test(norm)) return 'mri';
+  return 'other';
+}
+
+function pickPreferredImagingModalityTitle(a: string, b: string, normalizedKey: string): string {
+  if (normalizedKey === 'ecg') return 'Điện tâm đồ (ECG)';
+  const scoreTitle = (title: string): number => {
+    const norm = normNoAccents(title);
+    let score = 0;
+    if (/\btuyen giap\b/.test(norm)) score += 3;
+    if (/\bu tuyen\b/.test(norm)) score -= 2;
+    if (/\bbenh ly\b/.test(norm)) score -= 2;
+    if (/\[\s*\d*\s*phim\s*\]/.test(norm)) score -= 2;
+    if (/\b(1|mot|hai|2)\s*ben\b/.test(norm)) score -= 1;
+    if (/^chup\s+/.test(norm)) score -= 0.5;
+    if (title.includes('(')) score -= 0.2;
+    return score;
+  };
+  const scoreA = scoreTitle(a);
+  const scoreB = scoreTitle(b);
+  if (scoreA !== scoreB) return scoreA > scoreB ? a : b;
+  return a.length <= b.length ? a : b;
+}
+
+function mergeTwoImagingRecords(existing: ImagingResult, incoming: ImagingResult, normalizedKey: string): ImagingResult {
+  let mergedFindings = existing.findings || '';
+  const findings = incoming.findings || '';
+  if (findings && findings !== mergedFindings) {
+    if (!mergedFindings) mergedFindings = findings;
+    else if (!areClausesSemanticallyRedundant(mergedFindings, findings)) {
+      mergedFindings = `${mergedFindings} ${findings}`;
+    } else if (findings.length > mergedFindings.length) {
+      mergedFindings = findings;
+    }
+  }
+  const conclusion = incoming.conclusion || '';
+  const existingConclusion = existing.conclusion || '';
+  let mergedConclusion = existingConclusion;
+  if (conclusion && conclusion !== existingConclusion) {
+    if (!existingConclusion) mergedConclusion = conclusion;
+    else if (areClausesSemanticallyRedundant(existingConclusion, conclusion)) {
+      mergedConclusion = conclusion.length > existingConclusion.length ? conclusion : existingConclusion;
+    } else {
+      mergedConclusion = conclusion.length > existingConclusion.length ? conclusion : existingConclusion;
+    }
+  }
+
+  return {
+    modality: pickPreferredImagingModalityTitle(existing.modality, incoming.modality, normalizedKey),
+    findings: mergedFindings,
+    conclusion: mergedConclusion,
+  };
+}
+
+function isGenericNormalImagingConclusion(text: string): boolean {
+  const genericWords = new Set([
+    'binh', 'thuong', 'chua', 'ghi', 'nhan', 'phat', 'hien', 'bat',
+    'khong', 'co', 'ket', 'qua', 'hinh', 'anh', 'tren', 'phim',
+    'tim', 'phoi', 'dien', 'tam', 'do', 'ecg', 'x', 'quang', 'sieu', 'am',
+  ]);
+  const specificTokens = tokenizeMeaningful(text).filter((t) => !genericWords.has(t));
+  return specificTokens.length < 3;
+}
+
+function extractImagingAnatomicalRegion(modality: string): string | null {
+  const norm = normNoAccents(modality);
+  if (/\b(vu|nhu anh|dbt|mammograph)\b/.test(norm)) return 'breast';
+  if (/\b(bung|gan|mat|tuy|lach|than|bang quang)\b/.test(norm)) return 'abdomen';
+  if (/\b(tuyen giap|giap|vung co|u tuyen)\b/.test(norm)) return 'thyroid_neck';
+  if (/\b(nguc|phoi|tim phoi)\b/.test(norm)) return 'chest';
+  if (/\b(cot song|that lung|co|khop|goi|vai|xuong)\b/.test(norm)) return 'spine_bone';
+  if (/\b(phu khoa|tu cung|buong trung|am dao)\b/.test(norm)) return 'gynecology';
+  if (/\b(nao|so|dau)\b/.test(norm)) return 'brain_head';
+  if (/\b(da day|thuc quan|ta trang|dai trang|truc trang)\b/.test(norm)) return 'gi_tract';
+  return null;
+}
+
+export function distillImagingResultsForDisplay(imagingResults?: ImagingResult[]): DistilledImagingResult[] {
+  if (!Array.isArray(imagingResults) || imagingResults.length === 0) return [];
+
+  const imgMap = new Map<string, ImagingResult>();
+  for (const img of imagingResults) {
+    const modality = (img.modality || '').trim();
+    const findings = stripImagingClassificationLegend((img.findings || '').trim());
+    const conclusion = stripImagingClassificationLegend((img.conclusion || '').trim());
+    if (!modality && !findings && !conclusion) continue;
+
+    const key = normalizeModalityKey(modality);
+    const candidate: ImagingResult = {
+      modality: modality || 'Chẩn đoán hình ảnh',
+      findings,
+      conclusion,
+    };
+    const existing = imgMap.get(key);
+    if (!existing) {
+      imgMap.set(key, candidate);
+    } else {
+      imgMap.set(key, mergeTwoImagingRecords(existing, candidate, key));
+    }
+  }
+
+  // Pass 2: Gộp bổ sung các thẻ cùng nhóm kỹ thuật khi cùng vùng giải phẫu HOẶC cùng kết luận bệnh lý cụ thể (không gộp nhầm "Bình thường" giữa 2 vùng khác nhau như Ngực vs Cột sống)
+  const semanticMerged: ImagingResult[] = [];
+  for (const item of imgMap.values()) {
+    const itemFamily = getImagingModalityFamily(item.modality);
+    const itemRegion = extractImagingAnatomicalRegion(item.modality);
+    const itemSigText = item.conclusion || item.findings || '';
+
+    const matchIdx = semanticMerged.findIndex((acc) => {
+      const accFamily = getImagingModalityFamily(acc.modality);
+      const compatibleFamily =
+        itemFamily === accFamily || itemFamily === 'other' || accFamily === 'other';
+      if (!compatibleFamily) return false;
+
+      const accRegion = extractImagingAnatomicalRegion(acc.modality);
+      if (itemRegion && accRegion && itemRegion !== accRegion) {
+        return false;
+      }
+
+      if (acc.conclusion && item.conclusion) {
+        if (!areClausesSemanticallyRedundant(acc.conclusion, item.conclusion)) return false;
+        const sameExplicitRegion = Boolean(itemRegion && accRegion && itemRegion === accRegion);
+        if (sameExplicitRegion) return true;
+        return !isGenericNormalImagingConclusion(acc.conclusion) && !isGenericNormalImagingConclusion(item.conclusion);
+      }
+
+      const accSigText = acc.conclusion || acc.findings || '';
+      if (!itemSigText || !accSigText || !areClausesSemanticallyRedundant(accSigText, itemSigText)) {
+        return false;
+      }
+      const sameExplicitRegion = Boolean(itemRegion && accRegion && itemRegion === accRegion);
+      return sameExplicitRegion || (!isGenericNormalImagingConclusion(accSigText) && !isGenericNormalImagingConclusion(itemSigText));
+    });
+
+    if (matchIdx === -1) {
+      semanticMerged.push(item);
+    } else {
+      const existing = semanticMerged[matchIdx];
+      semanticMerged[matchIdx] = mergeTwoImagingRecords(
+        existing,
+        item,
+        normalizeModalityKey(existing.modality),
+      );
+    }
+  }
+
+  let deduped = semanticMerged;
+
+  // Nếu có card tổng quát kiểu "X-quang" mà đã có các card X-quang chi tiết bao phủ nội dung của nó -> ẩn card tổng quát
+  const specificXrays = deduped.filter((item) => {
+    const k = normalizeModalityKey(item.modality);
+    return (k.startsWith('xquang') && k !== 'xquang') || k === 'nhuanh3d';
+  });
+  if (specificXrays.length > 0) {
+    deduped = deduped.filter((item) => {
+      if (normalizeModalityKey(item.modality) !== 'xquang') return true;
+      const combinedOtherText = specificXrays
+        .map((x) => `${x.modality} ${x.findings} ${x.conclusion}`)
+        .join(' ');
+      const itemTokens = tokenizeMeaningful(`${item.findings} ${item.conclusion}`);
+      if (itemTokens.length === 0) return false;
+      const otherNorm = normNoAccents(combinedOtherText);
+      const covered = itemTokens.filter((t) => otherNorm.includes(t)).length;
+      return covered / itemTokens.length < 0.7;
+    });
+  }
+
+  return deduped.map((item) => {
+    const cleanConclusion = stripImagingClassificationLegend(item.conclusion || '');
+    const cleanFindings = deduplicateImagingParagraphSentences(item.findings || '', cleanConclusion);
+    return {
+      modality: item.modality,
+      findings: cleanFindings,
+      conclusion: cleanConclusion,
+    };
+  });
+}
+
+const NON_MEDICAL_EXTRACTED_KEYS = new Set([
+  'ma vach',
+  'ma vach don thuoc',
+  'barcode',
+  'ma ho so',
+  'ma hs',
+  'ma benh nhan',
+  'ma bn',
+  'sid',
+  'pid',
+  'so ho so',
+  'so thu tu',
+  'stt',
+  'so dien thoai',
+  'sdt',
+  'hotline',
+  'website',
+  'url',
+  'qr code',
+  'ma qr',
+  'ngay in',
+  'gio in',
+  'nguoi lap',
+  'thu ngan',
+  'hoa don',
+  'phi kham',
+  'gia tien',
+  'ghi chu',
+  'note',
+  'notes',
+  'sampling date',
+  'ngay lay mau',
+  'receiving date',
+  'ngay nhan mau',
+  'report date',
+  'ngay tra ket qua',
+  'sampling time',
+  'thoi gian lay mau',
+  'report time',
+  'thoi gian tra ket qua',
+  'phong kham',
+  'ma so vien',
+  'ma lam',
+  'ma phieu',
+  'so phieu',
+  'so benh an',
+  'ma xet nghiem',
+  'so bhyt',
+  'ma bhyt',
+  'doi tuong',
+  'patient id',
+  'patient name',
+  'ho ten',
+  'dia chi',
+  'nhom mau',
+  'rhesus factor',
+  'phan loai the luc',
+  'phan loai suc khoe',
+  'phan loai suc khoe chung',
+]);
+
+const DEEPDIVE_EXTRA_ADMIN_KEYS = new Set([
+  'bac si',
+  'bac si kham',
+  'bac si chi dinh',
+  'bac si doc ket qua',
+  'nguoi doc',
+  'nguoi thuc hien',
+  'nguoi lay mau',
+  'doctor',
+  'doctor name',
+  'khoa',
+  'khoa phong',
+  'department',
+]);
+
+const PATHOLOGY_KEYS = new Set([
+  'grossDescription',
+  'microscopicDescription',
+  'pathologicalDiagnosis',
+  'immunohistochemistry',
+  'surgicalMargins',
+  'margins',
+  'lymphNodes',
+  'histologicalType',
+  'histologicalGrade',
+  'tumorSize',
+  'invasionDepth',
+  'stainingMethod',
+  'siteOfBiopsy',
+]);
+
+const EXTRACTED_FIELD_DISPLAY_OVERRIDES: Record<string, string> = {
+  'bowel preparation score': 'Điểm làm sạch đại tràng (Boston)',
+  bowelpreparationscore: 'Điểm làm sạch đại tràng (Boston)',
+};
+
+function extractFilteredExtractedFields(
+  event: HealthEvent,
+  options?: { includeDeepDiveAdminDrops?: boolean; extraRedundancyCorpus?: string },
+): { fields: DistilledExtractedField[]; hasPathology: boolean } {
+  if (!event.extractedData || typeof event.extractedData !== 'object') {
+    return { fields: [], hasPathology: false };
+  }
+
+  const imagingCombined = [
+    ...(event.imagingResults || []).map((img) => `${img.findings || ''} ${img.conclusion || ''}`),
+    options?.extraRedundancyCorpus || '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  const narrativeKeys = new Set([
+    'grossDescription',
+    'microscopicDescription',
+    'pathologicalDiagnosis',
+    'conclusion',
+    'immunohistochemistry',
+    'clinicalHistory',
+  ]);
+
+  let hasPathology = false;
+  const fields: DistilledExtractedField[] = [];
+
+  for (const [rawKey, value] of Object.entries(event.extractedData)) {
+    if (value === null || value === undefined) continue;
+    const strVal = typeof value === 'object' ? JSON.stringify(value) : String(value).trim();
+    if (!strVal) continue;
+
+    const normKey = normNoAccents(
+      rawKey.replace(/([a-z0-9])([A-Z])/g, '$1 $2'),
+    )
+      .replace(/[_-]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    if (NON_MEDICAL_EXTRACTED_KEYS.has(normKey)) continue;
+    if (options?.includeDeepDiveAdminDrops && DEEPDIVE_EXTRA_ADMIN_KEYS.has(normKey)) continue;
+    // Bỏ qua giá trị chỉ là URL / số điện thoại / mã vạch thuần số >= 6 chữ số
+    if (/^https?:\/\//i.test(strVal) || /^\d{6,}$/.test(strVal)) continue;
+
+    // Bỏ qua nếu thông tin này đã nằm nguyên vẹn trong phần chẩn đoán hình ảnh hoặc văn bản tham chiếu
+    if (
+      imagingCombined &&
+      strVal.length >= 12 &&
+      areClausesSemanticallyRedundant(strVal, imagingCombined)
+    ) {
+      continue;
+    }
+
+    if (PATHOLOGY_KEYS.has(rawKey)) {
+      hasPathology = true;
+    }
+
+    const compactKey = normKey.replace(/\s+/g, '');
+    const overrideLabel =
+      EXTRACTED_FIELD_DISPLAY_OVERRIDES[normKey] || EXTRACTED_FIELD_DISPLAY_OVERRIDES[compactKey];
+
+    fields.push({
+      key: rawKey,
+      ...(overrideLabel ? { label: overrideLabel } : {}),
+      value,
+      isNarrative: narrativeKeys.has(rawKey) || strVal.length > 70 || strVal.includes('\n'),
+    });
+  }
+
+  return { fields, hasPathology };
+}
+
+export function distillExtractedDataForDisplay(
+  event: HealthEvent,
+): { fields: DistilledExtractedField[]; sectionTitle: string } {
+  const { fields, hasPathology } = extractFilteredExtractedFields(event);
+
+  // Ẩn khối "Thông tin chuyên môn bổ sung:" nếu không có dữ liệu giải phẫu bệnh thực sự
+  if (!hasPathology) {
+    return {
+      fields: [],
+      sectionTitle: '',
+    };
+  }
+
+  return {
+    fields,
+    sectionTitle: 'Chi tiết giải phẫu bệnh:',
+  };
+}
+
+/**
+ * Chắt lọc `extractedData` cho AI 4 lớp: loại bỏ trường hành chính/lặp nội dung nhưng giữ đầy đủ giải phẫu bệnh và chỉ số lâm sàng chuyên sâu.
+ */
+export function distillMedicalExtractedDataForDeepDive(
+  event: HealthEvent,
+  extraRedundancyCorpus = '',
+): Record<string, JsonValue> | undefined {
+  const { fields } = extractFilteredExtractedFields(event, {
+    includeDeepDiveAdminDrops: true,
+    extraRedundancyCorpus,
+  });
+  if (fields.length === 0) return undefined;
+  const result: Record<string, JsonValue> = {};
+  for (const field of fields) {
+    result[field.key] = field.value;
+  }
+  return result;
+}
+
+/**
+ * Các mẫu câu hành chính / tuyên bố miễn trừ trách nhiệm phòng xét nghiệm / chân trang đơn thuốc
+ * không có giá trị tra cứu y khoa đối với bệnh nhân trên tab Hồ sơ.
+ */
+const BOILERPLATE_SENTENCE_PATTERNS: RegExp[] = [
+  /ket qua (?:xet nghiem )?phu thuoc vao (?:mau|chat luong)/i,
+  /(?:ket qua )?xet nghiem la cong cu de giup chan doan/i,
+  /can than trong khi dien giai/i,
+  /mau lap lai duoc chap nhan theo yeu cau/i,
+  /thoi gian tra ket qua co the bi anh huong/i,
+  /chung toi rat tiec ve su bat tien nay/i,
+  /ket qua co the khac nhau giua cac phong xet nghiem/i,
+  /ket qua chi co gia tri tren mau xet nghiem tuong ung/i,
+  /mau benh pham (?:tuong ung )?duoc luu tru/i,
+  /ket qua in dam nam ngoai nguong/i,
+  /nam trong\/?ngoai nguong tham chieu/i,
+  /yeu cau gap bac si chi dinh/i,
+  /de nghi mang ket qua den gap bac si/i,
+  /cac chi so huyet hoc va dong mau nam trong gioi han binh thuong/i,
+  /ket qua xet nghiem tong phan tich te bao mau ngoai vi va dong mau nam trong gioi han binh thuong/i,
+  /chung nhan iso\s*15189/i,
+  /dat chuan iso\s*15189/i,
+  /xet nghiem duoc thuc hien tai .+ ngay/i,
+  /^ket qua xet nghiem (?:huyet hoc|sinh hoa|mien dich|nuoc tieu|va tong phan tich)/i,
+  /tra cuu ho so suc khoe thong qua website/i,
+  /https?:\/\/\S+/i,
+  /quet ma qr/i,
+  /dat lich hen qua tong dai/i,
+  /dien thoai\s*[\d\s.]+\s*de dat lich/i,
+  /khong tu y mua thuoc su dung them/i,
+  /mang theo don thuoc nay/i,
+  /khi tai kham nho mang theo/i,
+  /mang theo ket qua nay cho lan kham sau/i,
+  /mang theo cac ket qua de doi chieu/i,
+  /ten bo hoac me cua tre/i,
+  /doi voi tre duoi 72 thang tuoi/i,
+  /don thuoc co gia tri mua trong vong/i,
+  /benh nhan khong dung lai don thuoc nay/i,
+  /^da giao thuoc\.?$/i,
+  /^ket qua binh thuong\.?$/i,
+  /^ma ho so\s*:/i,
+  /^doc ket qua tu cac phieu kham/i,
+  /^ho so kham suc khoe dinh ky/i,
+  /^don thuoc dinh ky dieu tri\b/i,
+  /^thu thuat noi soi .+ co gay me/i,
+  /^thu thuat noi soi .+ co cat polyp/i,
+  /^lay mau (?:vao sang|sinh thiet) /i,
+  /^muc do lam sach chuan bi dai trang/i,
+];
+
+function isMedicalBoilerplateSentence(sentence: string): boolean {
+  const norm = normNoAccents(sentence);
+  if (!norm || norm.length < 3) return true;
+  if (/^[-–—.*•]+$/.test(norm)) return true;
+  return BOILERPLATE_SENTENCE_PATTERNS.some((re) => re.test(norm));
+}
+
+function splitTextIntoClinicalSentences(text?: string): string[] {
+  if (!text || typeof text !== 'string') return [];
+  const ABBR_DOT = '\uE000';
+  const preCleaned = text
+    // Nối lại lỗi ngắt dòng sau chữ viết tắt "P.\nKSK" hoặc "BS.\n"
+    .replace(/\b(P|PK|BS|ThS|TS|PGS|GS|BSCK|BSCKI|BSCKII|TP|BV)\.\s*\n+\s*/gi, '$1. ')
+    // Bỏ phần placeholder trống như ", Thang điểm đau: --"
+    .replace(/,?\s*Thang\s*điểm\s*đau\s*:\s*[-–—]+/gi, '')
+    // Bảo vệ dấu chấm sau chữ viết tắt khỏi bị tách nhầm thành hết câu
+    .replace(/\b(P|PK|BS|ThS|TS|PGS|GS|BSCK|BSCKI|BSCKII|DS|ĐD|CN|KTV|TP|BV|Q)\.(?=\s)/gi, `$1${ABBR_DOT}`);
+  return preCleaned
+    .split(/\n+|(?<=[.!?;])\s+/)
+    .map((s) =>
+      s
+        .replace(new RegExp(ABBR_DOT, 'g'), '.')
+        .trim()
+        .replace(/^[-*•+]\s*/, '')
+        .replace(/^\(\d+\)\s*/, '')
+        .replace(/^\d+[\.\/\)]\s*/, '')
+        .trim(),
+    )
+    .filter((s) => s.length >= 3);
+}
+
+function isFollowUpAppointmentSentence(sentence: string): boolean {
+  const norm = normNoAccents(sentence);
+  return /^(?:hen )?tai kham\b/.test(norm) || /^kham (?:kiem tra )?lai\b/.test(norm);
+}
+
+function hasSpecificLocationOrDoctorInfo(sentence: string): boolean {
+  const norm = normNoAccents(sentence);
+  return /(?:phong|tang|khoa|pk|bs|bac si|chuyen khoa|sau \d+)/i.test(norm);
+}
+
+export function distillGuidanceForDisplay(
+  event: HealthEvent,
+  extractedFields: DistilledExtractedField[],
+): {
+  advice?: string;
+  recommendations: string[];
+  notes?: string;
+  followUpText?: string;
+} {
+  const acceptedClauses: string[] = [];
+
+  // Đưa các nội dung đã hiển thị ở extractedFields hoặc chẩn đoán hình ảnh vào danh sách tham chiếu để không lặp lại ở Ghi chú
+  const alreadyDisplayedCorpus = [
+    ...(event.imagingResults || []).map((img) => `${img.findings || ''} ${img.conclusion || ''}`),
+    ...extractedFields.map((f) => (typeof f.value === 'string' ? f.value : '')),
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  let followUpRoomDetail = '';
+
+  const tryAcceptSentence = (rawSentence: string, allowFollowUpExtraction = true): string | null => {
+    const clean = rawSentence.trim().replace(/[;,]$/, '').trim();
+    if (!clean || isMedicalBoilerplateSentence(clean)) return null;
+
+    // Nếu đã có event.nextFollowUp, gom thông tin phòng khám/giờ hẹn vào dòng Hẹn tái khám duy nhất thay vì lặp lại 3-4 nơi
+    if (event.nextFollowUp && isFollowUpAppointmentSentence(clean)) {
+      if (allowFollowUpExtraction && hasSpecificLocationOrDoctorInfo(clean)) {
+        const detail = clean
+          .replace(/^(?:hẹn\s*)?tái\s*khám\s*(?:định\s*kỳ\s*)?[:\-–]?\s*/i, '')
+          .replace(/\.$/, '')
+          .trim();
+        if (detail && detail.length > followUpRoomDetail.length && !/^theo lịch hẹn$/i.test(detail)) {
+          followUpRoomDetail = detail;
+        }
+      }
+      const norm = normNoAccents(clean);
+      // Nếu chỉ là câu chung chung ("Hẹn tái khám định kỳ", "Tái khám ngày 04/12/2026", "Hẹn tái khám: Sáng 14/12 tại...") -> bỏ khỏi Lời dặn/Ghi chú
+      if (
+        !/(?:xet nghiem|giai phau benh|chuyen khoa|sau \d+ (?:tuan|thang))/i.test(norm) ||
+        /^hen tai kham\b/.test(norm)
+      ) {
+        return null;
+      }
+    }
+
+    if (acceptedClauses.some((existing) => areClausesSemanticallyRedundant(existing, clean))) {
+      return null;
+    }
+
+    acceptedClauses.push(clean);
+    return /[.!?]$/.test(clean) ? clean : `${clean}.`;
+  };
+
+  // 1. Chắt lọc Lời dặn (advice)
+  const adviceSentences = splitTextIntoClinicalSentences(event.advice);
+  const keptAdvice: string[] = [];
+  for (const s of adviceSentences) {
+    const accepted = tryAcceptSentence(s);
+    if (accepted) keptAdvice.push(accepted);
+  }
+
+  // 2. Chắt lọc Khuyến nghị & theo dõi (recommendations)
+  const keptRecommendations: string[] = [];
+  for (const rec of event.recommendations || []) {
+    const subSentences = splitTextIntoClinicalSentences(rec);
+    const keptParts: string[] = [];
+    for (const sub of subSentences) {
+      const accepted = tryAcceptSentence(sub);
+      if (accepted) keptParts.push(accepted);
+    }
+    if (keptParts.length > 0) {
+      keptRecommendations.push(keptParts.join(' '));
+    }
+  }
+
+  // 3. Chắt lọc Ghi chú (notes)
+  const noteSentences = splitTextIntoClinicalSentences(event.notes);
+  const keptNotes: string[] = [];
+  for (const s of noteSentences) {
+    if (
+      alreadyDisplayedCorpus &&
+      s.length >= 12 &&
+      areClausesSemanticallyRedundant(s, alreadyDisplayedCorpus)
+    ) {
+      continue;
+    }
+    const accepted = tryAcceptSentence(s);
+    if (accepted) keptNotes.push(accepted);
+  }
+
+  let followUpText: string | undefined;
+  if (event.nextFollowUp) {
+    const formattedDate = formatDateVN(event.nextFollowUp);
+    if (followUpRoomDetail) {
+      const cleanedDetail = followUpRoomDetail
+        .replace(new RegExp(formattedDate.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), '')
+        .replace(/^\s*[-–:,]\s*/, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      followUpText = cleanedDetail ? `${formattedDate} (${cleanedDetail})` : formattedDate;
+    } else {
+      followUpText = formattedDate;
+    }
+  }
+
+  return {
+    advice: keptAdvice.length > 0 ? keptAdvice.join('\n') : undefined,
+    recommendations: keptRecommendations,
+    notes: keptNotes.length > 0 ? keptNotes.join(' ') : undefined,
+    followUpText,
+  };
+}
+
+/**
+ * Cơ chế chắt lọc toàn diện một sự kiện y tế để hiển thị lên tab Hồ sơ:
+ * KHÔNG làm thay đổi dữ liệu gốc trong JSON thành viên, chỉ tạo bản hiển thị cô đọng, sạch trùng lặp và giàu giá trị y khoa.
+ */
+export function distillHealthEventForDisplay(event: HealthEvent): DistilledTimelineEvent {
+  const facility = cleanFacilityDisplay(event.facility);
+  const doctorName = cleanDoctorNameDisplay(event.doctorName, facility);
+  const { samplingTime, reportTime } = cleanLabTimestampsDisplay(event);
+  const diagnoses = distillDiagnosesForDisplay(event.diagnoses || []);
+  const medications = distillMedicationsForDisplay(event.medications || []);
+  const { metrics, metricDisplayNames } = distillMetricsForDisplay(event.metrics || []);
+  const imagingResults = distillImagingResultsForDisplay(event.imagingResults);
+  const { fields: extractedFields, sectionTitle: extractedSectionTitle } =
+    distillExtractedDataForDisplay(event);
+  const { advice, recommendations, notes, followUpText } = distillGuidanceForDisplay(
+    event,
+    extractedFields,
+  );
+
+  return {
+    facility,
+    doctorName,
+    samplingTime,
+    reportTime,
+    diagnoses,
+    medications,
+    metrics,
+    metricDisplayNames,
+    imagingResults,
+    extractedFields,
+    extractedSectionTitle,
+    advice,
+    recommendations,
+    notes,
+    followUpText,
+  };
+}

@@ -619,4 +619,29 @@ describe('Overview vital signs (height, weight, blood pressure)', () => {
     expect(parsed.title).toBe('Phiếu xét nghiệm Diag');
     expect(parsed.metrics?.map((m) => m.name)).toEqual(['WBC', 'RBC']);
   });
+
+  it('excludes non-chartable qualitative metrics from overview options and avoids false abnormal flags on normal microscopy/ESR_2H', () => {
+    const timeline: HealthEvent[] = [
+      makeEvent('2025-10-12', [
+        { name: 'KÝ SINH TRÙNG', value: 'Dương tính', unit: '', status: 'positive' },
+        { name: 'TẾ BÀO THƯỢNG BÌ', value: '+', unit: '', status: 'abnormal' },
+        { name: 'TẾ BÀO THƯỢNG BÌ (Nhuộm dịch huyết trắng)', value: '(+)', unit: '', refRange: '(+) - (++)', status: 'abnormal' },
+        { name: 'KÝ SINH TRÙNG', value: 'Không thấy', unit: '', status: 'abnormal' },
+        { name: 'Máu lắng 2h (VS 2h)', value: 18, unit: 'mm/2h', refRange: '< 25 mm', status: 'high' },
+      ]),
+    ];
+
+    const { abnormal, normal } = partitionHealthMetricsForDisplay(timeline[0].metrics, 'female');
+    expect(abnormal.map((item) => item.metric.name)).toEqual(['KÝ SINH TRÙNG']);
+    expect(normal.map((item) => item.metric.name)).toEqual([
+      'TẾ BÀO THƯỢNG BÌ',
+      'TẾ BÀO THƯỢNG BÌ (Nhuộm dịch huyết trắng)',
+      'KÝ SINH TRÙNG',
+      'Máu lắng 2h (VS 2h)',
+    ]);
+
+    // Qualitative abnormal metrics have no numeric chart series, so overview trend options must not list empty chart tabs
+    expect(extractAbnormalHealthMetricOptions(timeline, 'female')).toEqual([]);
+    expect(extractOverviewHealthMetricOptions(timeline, 'female')).toEqual([]);
+  });
 });

@@ -1,5 +1,5 @@
 import { Type } from '@google/genai';
-import { prepareDataForDeepDive } from './healthRecordService';
+import { prepareDataForDeepDive } from './deepDiveDataPrep';
 import {
   filterMedicalAssistantCitations,
   normalizeHealthAssistantHistory,
@@ -410,9 +410,9 @@ Nhiệm vụ: Phân tích 4 lớp y khoa chuyên sâu cho thành viên ${memberN
 - TẦNG TỔNG QUÁT (100% DÒNG THỜI GIAN): Sử dụng toàn bộ 100% các mốc khám trong "tm" (từ "period.from" đến "period.to") cùng tiền sử bệnh ("h") để có cái nhìn tổng quát về nền tảng sức khỏe, thời điểm khởi phát bệnh lý, các đợt điều trị/nhập viện và diễn tiến dài hạn.
 - TẦNG PHÂN TÍCH CHUYÊN SÂU & KHUYẾN NGHỊ CHUYÊN GIA (TRỌNG TÂM 3 NĂM GẦN NHẤT): Tập trung phân tích sâu vào các mốc thuộc 3 năm gần nhất ("focusWindow", các mốc có "inFocus3Y": true) để đánh giá thực trạng hiện tại, xu hướng biến động cận kỳ và đưa ra lời khuyên y khoa chính xác, thiết thực nhất.
 
-DỮ LIỆU HỒ SƠ SỨC KHỎE (100% dòng thời gian theo thứ tự thời gian):
+DỮ LIỆU HỒ SƠ SỨC KHỎE (100% dòng thời gian đã cô đọng chống trùng lặp & chuẩn hóa lâm sàng):
 ${JSON.stringify(pruned, null, 2)}
-(Chú thích: p=patient, n=name, g=gender, b=birthDate, h=medicalHistory, totalEvents=tổng số mốc khám, period=toàn bộ khoảng thời gian hồ sơ, focusWindow=khung 3 năm gần nhất để phân tích chuyên sâu, inFocus3Y=mốc thuộc 3 năm gần nhất, tm=toàn bộ timeline, d=date, t=title, diag=diagnoses, meds=medications, img=modality/finding/conclusion của kết quả hình ảnh, phys=physicalExam, bp=bloodPressure, st=status, val=value, hosp=hospitalization, vacc=vaccinations, adv=advice)
+(Chú thích: p=patient, n=name, g=gender, b=birthDate, h=medicalHistory, totalEvents=tổng số mốc khám, period=toàn bộ khoảng thời gian hồ sơ, focusWindow=khung 3 năm gần nhất để phân tích chuyên sâu, inFocus3Y=mốc thuộc 3 năm gần nhất, cycles=chu kỳ kinh nguyệt gần nhất nếu có, tm=toàn bộ timeline theo thứ tự thời gian, d=date, t=title, diag=diagnoses đã khử trùng, meds=medications đã gộp trùng [dos=liều, freq=tần suất, dur=thời gian, inst=hướng dẫn], metrics=chỉ số đã khử trùng & phân loại lại theo chuẩn lâm sàng [st=normal/warning_high/warning_low/critical_high/critical_low/abnormal, val=value, val2=secondaryValue], img=kết quả hình ảnh đã gộp trùng giữ đủ finding+conclusion, ext=dữ liệu giải phẫu bệnh & chuyên môn đã lọc nhiễu hành chính, phys=physicalExam, bp=bloodPressure, hosp=hospitalization, vacc=vaccinations, adv=advice, rec=recommendations, followUp=lịch tái khám)
 
 YÊU CẦU PHÂN TÍCH (BẮT BUỘC):
 1. ĐÁNH GIÁ TỔNG QUAN & ĐIỂM SỨC KHỎE (overallAssessment, healthScore): Khái quát bức tranh tổng thể dựa trên 100% lịch sử khám chữa bệnh, sau đó đi sâu đánh giá thực trạng sức khỏe hiện tại dựa trên dữ liệu 3 năm gần nhất.
