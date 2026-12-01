@@ -945,6 +945,86 @@ describe('Deduplication Service', () => {
       expect(preserved.metrics.find((m) => m.standardKey === 'BILIRUBIN_INDIRECT')?.value).toBe(3.2);
       expect(preserved.metrics.find((m) => m.standardKey === 'VITAMIN_D')?.value).toBe(24);
     });
+
+    it('losslessly splits pre-merged PDW/PLT, HGB/MCH, NRBC, and eAG/fasting-glucose records and rejects incompatible secondary units', () => {
+      const cleaned = cleanAndDeduplicateEventData({
+        metrics: [
+          {
+            category: 'Huyết học',
+            name: 'Độ Phân Bố Kích Thước Tiểu Cầu (PDW)',
+            standardKey: 'PLT',
+            value: 271,
+            unit: '10³/µL',
+            secondaryValue: 13.8,
+            secondaryUnit: '10 GSD',
+            refRange: '150 - 419',
+          },
+          {
+            category: 'Huyết học',
+            name: 'Huyết Sắc Tố (Hb)',
+            standardKey: 'HGB',
+            value: 14.3,
+            unit: 'g/dL',
+            secondaryValue: 28.8,
+            secondaryUnit: 'pg',
+            refRange: '13 - 17',
+          },
+          {
+            category: 'Huyết học',
+            name: 'Bạch Cầu (WBC)',
+            standardKey: 'WBC',
+            value: 4.7,
+            unit: '10³/µL',
+            secondaryValue: 51.9,
+            secondaryUnit: '%',
+            refRange: '4 - 10',
+          },
+          {
+            category: 'Sinh hóa',
+            name: 'Ước Lượng Glucose Máu Trung Bình (eAG)',
+            standardKey: 'GLUCOSE',
+            value: 4.86,
+            unit: 'mmol/L',
+            secondaryValue: 105,
+            secondaryUnit: 'mg/dL',
+            refRange: '3.9-5.5',
+          },
+          {
+            category: 'Sinh hóa',
+            name: 'Chỉ số đặc biệt',
+            standardKey: 'CUSTOM_X',
+            value: 12,
+            unit: '%',
+          },
+          {
+            category: 'Sinh hóa',
+            name: 'Chỉ số đặc biệt',
+            standardKey: 'CUSTOM_X',
+            value: 4.5,
+            unit: 'g/L',
+          },
+        ],
+      });
+
+      const byKey = new Map((cleaned.metrics || []).map((m) => [`${m.standardKey}::${m.unit}`, m]));
+      expect(byKey.get('PLT::10³/µL')?.value).toBe(271);
+      expect(byKey.get('PLT::10³/µL')?.secondaryValue).toBeUndefined();
+      expect(byKey.get('PDW::10 GSD')?.value).toBe(13.8);
+
+      expect(byKey.get('HGB::g/dL')?.value).toBe(14.3);
+      expect(byKey.get('HGB::g/dL')?.secondaryValue).toBeUndefined();
+      expect(byKey.get('MCH::pg')?.value).toBe(28.8);
+
+      expect(byKey.get('WBC::10³/µL')?.value).toBe(4.7);
+      expect(byKey.get('WBC::10³/µL')?.secondaryValue).toBeUndefined();
+
+      expect(byKey.get('GLUCOSE::mmol/L')?.value).toBe(4.86);
+      expect(byKey.get('GLUCOSE::mmol/L')?.secondaryValue).toBeUndefined();
+      expect(byKey.get('EAG::mg/dL')?.value).toBe(105);
+
+      // Incompatible units on unknown keys stay distinct instead of folding into secondaryValue
+      expect(byKey.get('CUSTOM_X::%')?.value).toBe(12);
+      expect(byKey.get('CUSTOM_X::g/L')?.value).toBe(4.5);
+    });
   });
 });
-

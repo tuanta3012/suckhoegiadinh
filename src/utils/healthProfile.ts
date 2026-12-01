@@ -10,16 +10,29 @@ import type {
   JsonValue,
 } from '../types';
 import {
+  cleanAndDeduplicateDiagnoses,
   cleanAndDeduplicateEventData,
   consolidateTimelineEvents,
   mergeHealthEvents,
 } from './deduplicationService';
+import { formatDateVN } from './formatters';
 import {
   classifyHealthEventType,
   cleanHospitalizationRecord,
   HEALTH_EVENT_TYPES,
 } from './healthEventType';
+import {
+  classifyHealthMetricForDisplay,
+  getHealthMetricStandardKey,
+  parseMetricNumericWithOperator,
+} from './healthMetricService';
+import {
+  normalizeMetricUnitToken,
+  sanitizeMetricCrossColumnLeak,
+  standardizeMetricKey,
+} from './healthRecordService';
 import { buildCycleSummaryForAi, mergeCycleEntries } from './menstrualCycleService';
+import { sanitizeOcrPatientName } from './ocrSubjectRouting';
 
 const EVENT_TYPES = new Set<HealthEvent['type']>(HEALTH_EVENT_TYPES);
 
@@ -40,7 +53,9 @@ function isHealthMetric(value: unknown): value is HealthMetric {
         typeof value.secondaryValue === 'string') &&
       (value.secondaryUnit === undefined || typeof value.secondaryUnit === 'string') &&
       (value.interpretationNote === undefined || typeof value.interpretationNote === 'string') &&
-      (value.needsAttention === undefined || typeof value.needsAttention === 'boolean'),
+      (value.needsAttention === undefined || typeof value.needsAttention === 'boolean') &&
+      (value.needsReview === undefined || typeof value.needsReview === 'boolean') &&
+      (value.reviewNote === undefined || typeof value.reviewNote === 'string'),
   );
 }
 
@@ -83,9 +98,10 @@ function isHealthEvent(value: unknown): value is HealthEvent {
       (value.vitals === undefined || isJsonRecord(value.vitals)) &&
       (value.recommendations === undefined || (Array.isArray(value.recommendations) && value.recommendations.every((item) => typeof item === 'string'))) &&
       isNonEmptyString(value.recordedAt) &&
-      ['facility', 'advice', 'nextFollowUp', 'notes', 'patientName', 'patientBirthDate', 'patientGender'].every(
+      ['facility', 'advice', 'nextFollowUp', 'notes', 'patientName', 'patientBirthDate', 'patientGender', 'reviewNote', 'reviewedAt'].every(
         (key) => value[key] === undefined || typeof value[key] === 'string',
       ) &&
+      (value.needsReview === undefined || typeof value.needsReview === 'boolean') &&
       (value.extractedData === undefined || isJsonRecord(value.extractedData)),
   );
 }
@@ -98,6 +114,7 @@ function isHealthSource(value: unknown): value is HealthSource {
       typeof value.mimeType === 'string' &&
       isNonEmptyString(value.uploadedAt) &&
       (value.status === 'pending' || value.status === 'processed') &&
+      (value.needsSync === undefined || typeof value.needsSync === 'boolean') &&
       (value.subjectStatus === undefined || value.subjectStatus === 'unresolved') &&
       (value.digitizedAt === undefined || typeof value.digitizedAt === 'string') &&
       (value.restoredAt === undefined || typeof value.restoredAt === 'string') &&
@@ -229,6 +246,159 @@ export function upsertDeletionTombstones(
   );
 }
 
+function mergeSourceContributionsList(
+  ...collections: Array<HealthSource['sourceContributions']>
+): HealthSource['sourceContributions'] {
+  const rawContributions = collections.flatMap((c) => c || []);
+  if (rawContributions.length === 0) return undefined;
+  const uniqueContributions = new Map<string, NonNullable<HealthSource['sourceContributions']>[number]>();
+  for (const item of rawContributions) {
+    const hashKey = item.fileHash?.trim().toLowerCase();
+    const key = hashKey ? `hash:${hashKey}` : `name:${item.fileName.trim().toLowerCase()}`;
+    const existing = uniqueContributions.get(key);
+    if (!existing || (item.uploadedAt || '') >= (existing.uploadedAt || '')) {
+      uniqueContributions.set(key, item);
+    }
+  }
+  const merged = [...uniqueContributions.values()];
+  return merged.length > 0 ? merged : undefined;
+}
+
+function scoreOwnedSourceCandidate(source: HealthSource): number {
+  let score = 0;
+  if (!source.rawDeletedAt) score += 1000;
+  if (source.status === 'processed') score += 500;
+  if (source.digitizedAt) score += 200;
+  if (typeof source.processedPages === 'number' && source.processedPages > 0) score += 100 + source.processedPages;
+  if (source.sourceContributions?.length) score += 20;
+  return score;
+}
+
+function annotateSourceSyncFlag(source: HealthSource): HealthSource {
+  const isUnprocessedPending =
+    !source.rawDeletedAt &&
+    (source.status === 'pending' || (source.processedPages === 0 && !source.digitizedAt));
+  if (isUnprocessedPending) {
+    return { ...source, needsSync: true };
+  }
+  if ('needsSync' in source && source.needsSync !== undefined) {
+    const { needsSync: _ignored, ...rest } = source;
+    return rest;
+  }
+  return source;
+}
+
+export function normalizeProfileSources(
+  sources: HealthSource[],
+  memberId?: string,
+  existingDeletedSources?: HealthDeletionTombstone[],
+  now = new Date().toISOString(),
+): {
+  sources: HealthSource[];
+  deletedSources: HealthDeletionTombstone[];
+} {
+  const extraTombstones: HealthDeletionTombstone[] = [];
+  const ownedById = new Map<string, HealthSource>();
+
+  for (const rawSource of sources) {
+    if (!rawSource || !rawSource.driveFileId) continue;
+    // Loại bỏ khỏi sources các tài liệu đã chuyển sang hồ sơ thành viên khác
+    if (
+      rawSource.relocatedToMemberId &&
+      (!memberId || rawSource.relocatedToMemberId !== memberId)
+    ) {
+      extraTombstones.push({
+        id: rawSource.driveFileId,
+        deletedAt: rawSource.rawDeletedAt || now,
+      });
+      continue;
+    }
+
+    const sanitizedSource: HealthSource =
+      rawSource.relocatedToMemberId && memberId && rawSource.relocatedToMemberId === memberId
+        ? { ...rawSource, relocatedToMemberId: undefined }
+        : rawSource;
+
+    const prev = ownedById.get(sanitizedSource.driveFileId);
+    if (!prev) {
+      ownedById.set(sanitizedSource.driveFileId, sanitizedSource);
+    } else {
+      const preferred =
+        scoreOwnedSourceCandidate(sanitizedSource) >= scoreOwnedSourceCandidate(prev)
+          ? sanitizedSource
+          : prev;
+      const other = preferred === prev ? sanitizedSource : prev;
+      const mergedContribs = mergeSourceContributionsList(
+        other.sourceContributions,
+        preferred.sourceContributions,
+      );
+      ownedById.set(sanitizedSource.driveFileId, {
+        ...other,
+        ...preferred,
+        ...(mergedContribs ? { sourceContributions: mergedContribs } : {}),
+      });
+    }
+  }
+
+  // Khử trùng lặp các mục sở hữu có cùng fileHash
+  const byHash = new Map<string, HealthSource>();
+  const noHashSources: HealthSource[] = [];
+
+  for (const source of ownedById.values()) {
+    const normHash = source.fileHash?.trim().toLowerCase();
+    if (!normHash) {
+      noHashSources.push(source);
+      continue;
+    }
+    const existing = byHash.get(normHash);
+    if (!existing) {
+      byHash.set(normHash, source);
+      continue;
+    }
+
+    const keepIncoming = scoreOwnedSourceCandidate(source) > scoreOwnedSourceCandidate(existing);
+    const canonical = keepIncoming ? source : existing;
+    const dropped = keepIncoming ? existing : source;
+    const droppedAsContribution: NonNullable<HealthSource['sourceContributions']>[number] = {
+      fileName: dropped.fileName,
+      fileHash: normHash,
+      hashAlgorithm: /^[a-f0-9]{32}$/.test(normHash) ? 'md5' : 'sha256',
+      uploadedAt: dropped.uploadedAt,
+      disposition: 'duplicate',
+      reason: 'Khử trùng lặp theo fileHash trong danh sách nguồn',
+      ...(dropped.fileSize !== undefined ? { fileSize: dropped.fileSize } : {}),
+      ...(dropped.totalPages !== undefined ? { totalPages: dropped.totalPages } : {}),
+      sourceDriveFileId: dropped.driveFileId,
+    };
+    const mergedContribs = mergeSourceContributionsList(
+      dropped.sourceContributions,
+      canonical.sourceContributions,
+      [droppedAsContribution],
+    );
+    byHash.set(normHash, {
+      ...canonical,
+      ...(mergedContribs ? { sourceContributions: mergedContribs } : {}),
+    });
+    if (dropped.driveFileId !== canonical.driveFileId) {
+      extraTombstones.push({
+        id: dropped.driveFileId,
+        deletedAt: dropped.rawDeletedAt || now,
+      });
+    }
+  }
+
+  const normalizedSources = [...byHash.values(), ...noHashSources]
+    .map(annotateSourceSyncFlag)
+    .sort((left, right) => left.uploadedAt.localeCompare(right.uploadedAt));
+
+  const activeIds = new Set(normalizedSources.map((s) => s.driveFileId));
+  const deletedSources = upsertDeletionTombstones(existingDeletedSources, extraTombstones).filter(
+    (item) => !activeIds.has(item.id),
+  );
+
+  return { sources: normalizedSources, deletedSources };
+}
+
 export function mergeHealthProfiles(
   current: HealthProfile,
   incoming: HealthProfile,
@@ -333,12 +503,19 @@ export function mergeHealthProfiles(
     }
   }
 
+  const profileMemberId = incoming.member?.id || current.member?.id;
+  const normalizedSourcesResult = normalizeProfileSources(
+    [...sources.values()],
+    profileMemberId,
+    [...deletedSourceMap.values()],
+    now,
+  );
   const timeline = [...events.values()].sort(
     (left, right) => left.date.localeCompare(right.date) || left.recordedAt.localeCompare(right.recordedAt),
   );
-  const mergedSources = [...sources.values()].sort((left, right) => left.uploadedAt.localeCompare(right.uploadedAt));
+  const mergedSources = normalizedSourcesResult.sources;
   const mergedDeletedEvents = upsertDeletionTombstones([...deletedEventMap.values()]);
-  const mergedDeletedSources = upsertDeletionTombstones([...deletedSourceMap.values()]);
+  const mergedDeletedSources = normalizedSourcesResult.deletedSources;
 
   const changedFromCurrent = didTimelineEventsChange(current.timeline, timeline);
   const changedFromIncoming = didTimelineEventsChange(incoming.timeline, timeline);
@@ -493,13 +670,19 @@ export function mergeHealthProfiles(
     nextCycleSettingsUpdatedAt = currentCycleSettingsTs;
   }
 
+  const resolvedMember = incoming.member || current.member;
+  const auditedTimeline = auditProfileAnomalies(timeline, resolvedMember);
   const cycleSummary = mergedCycles.length > 0 ? buildCycleSummaryForAi(mergedCycles, nextCycleSettings) : undefined;
-  const baseSummary = summarizeTimeline(timeline, incoming.summary.narrative || current.summary.narrative);
+  const baseSummary = summarizeTimeline(
+    auditedTimeline,
+    incoming.summary.narrative || current.summary.narrative,
+    resolvedMember,
+  );
 
   return {
     schemaVersion: 2,
-    member: incoming.member || current.member,
-    timeline,
+    member: resolvedMember,
+    timeline: auditedTimeline,
     ...(timelineUpdatedAt ? { timelineUpdatedAt } : {}),
     sources: mergedSources,
     ...(mergedDeletedEvents.length > 0 ? { deletedEvents: mergedDeletedEvents } : {}),
@@ -590,8 +773,12 @@ function normalizeTimelineSignature(timeline: HealthEvent[]): string {
         facility: item.facility || '',
         doctorName: item.doctorName || '',
         patientInfo: item.patientInfo || null,
+        patientName: item.patientName || '',
+        patientBirthDate: item.patientBirthDate || '',
+        patientGender: item.patientGender || '',
         labMetadata: item.labMetadata || null,
         vitals: item.vitals || null,
+        physicalExam: item.physicalExam || null,
         diagnoses: item.diagnoses || [],
         medications: item.medications || [],
         metrics: item.metrics || [],
@@ -602,6 +789,7 @@ function normalizeTimelineSignature(timeline: HealthEvent[]): string {
         advice: item.advice || '',
         nextFollowUp: item.nextFollowUp || '',
         notes: item.notes || '',
+        reviewedAt: item.reviewedAt || '',
         extractedData: item.extractedData || null,
       })),
   );
@@ -650,21 +838,22 @@ export function digitizeHealthSource(
   const timeline = [...profile.timeline, { ...event, title: event.title.trim() }].sort(
     (left, right) => left.date.localeCompare(right.date) || left.recordedAt.localeCompare(right.recordedAt),
   );
+  const auditedTimeline = auditProfileAnomalies(timeline, profile.member);
   const sources = profile.sources.map((item) =>
     item.driveFileId === event.sourceFileId
-      ? { ...item, status: 'processed' as const, subjectStatus: undefined, digitizedAt: now }
+      ? annotateSourceSyncFlag({ ...item, status: 'processed' as const, subjectStatus: undefined, digitizedAt: now })
       : item,
   );
   const nextDeletedEvents = profile.deletedEvents?.filter((item) => item.id !== event.id);
   const nextDeletedSources = profile.deletedSources?.filter((item) => item.id !== event.sourceFileId);
   return {
     ...profile,
-    timeline,
+    timeline: auditedTimeline,
     timelineUpdatedAt: now,
     sources,
     ...(nextDeletedEvents?.length ? { deletedEvents: nextDeletedEvents } : { deletedEvents: undefined }),
     ...(nextDeletedSources?.length ? { deletedSources: nextDeletedSources } : { deletedSources: undefined }),
-    summary: summarizeTimeline(timeline, profile.summary.narrative),
+    summary: summarizeTimeline(auditedTimeline, profile.summary.narrative, profile.member),
     aiDeepAnalysis: undefined,
     aiAnalysis: undefined,
     aiAnalysisInvalidatedAt: now,
@@ -688,9 +877,28 @@ export function updateTimelineEventInProfile(
     throw new Error('Cần nhập tiêu đề sự kiện y tế.');
   }
 
+  const cleanedEditedPhysicalExam = editedEvent.physicalExam
+    ? (() => {
+        const { needsReview: _pnr, reviewNote: _prn, ...rest } = editedEvent.physicalExam;
+        return Object.values(rest).some((item) => item !== undefined && item !== '')
+          ? rest
+          : undefined;
+      })()
+    : undefined;
+
+  const cleanedEditedMetrics = Array.isArray(editedEvent.metrics)
+    ? editedEvent.metrics.map((metric) => {
+        const { needsReview: _mnr, reviewNote: _mrn, ...rest } = metric;
+        return rest;
+      })
+    : existing.metrics;
+
+  const { needsReview: _existingNr, reviewNote: _existingRn, ...existingBase } = existing;
+  const { needsReview: _editedNr, reviewNote: _editedRn, ...editedBase } = editedEvent;
+
   const normalized = cleanAndDeduplicateEventData({
-    ...existing,
-    ...editedEvent,
+    ...existingBase,
+    ...editedBase,
     id: existing.id,
     sourceFileId: existing.sourceFileId,
     sourceFileName: existing.sourceFileName,
@@ -699,21 +907,30 @@ export function updateTimelineEventInProfile(
     date: editedEvent.date.trim(),
     facility: editedEvent.facility?.trim() || undefined,
     doctorName: editedEvent.doctorName?.trim() || undefined,
+    patientName: editedEvent.patientName?.trim() || undefined,
+    patientBirthDate: editedEvent.patientBirthDate?.trim() || undefined,
+    patientGender: editedEvent.patientGender?.trim() || undefined,
+    physicalExam: cleanedEditedPhysicalExam,
+    metrics: cleanedEditedMetrics,
     advice: editedEvent.advice?.trim() || undefined,
     nextFollowUp: editedEvent.nextFollowUp?.trim() || undefined,
     notes: editedEvent.notes?.trim() || undefined,
+    reviewedAt: now,
     recordedAt: now,
   });
 
-  const nextTimeline = profile.timeline
-    .map((item) => (item.id === existing.id ? normalized : item))
-    .sort((left, right) => left.date.localeCompare(right.date) || left.recordedAt.localeCompare(right.recordedAt));
+  const nextTimeline = auditProfileAnomalies(
+    profile.timeline
+      .map((item) => (item.id === existing.id ? normalized : item))
+      .sort((left, right) => left.date.localeCompare(right.date) || left.recordedAt.localeCompare(right.recordedAt)),
+    profile.member,
+  );
 
   return {
     ...profile,
     timeline: nextTimeline,
     timelineUpdatedAt: now,
-    summary: summarizeTimeline(nextTimeline, profile.summary.narrative),
+    summary: summarizeTimeline(nextTimeline, profile.summary.narrative, profile.member),
     aiDeepAnalysis: undefined,
     aiAnalysis: undefined,
     aiAnalysisInvalidatedAt: now,
@@ -731,8 +948,6 @@ export function canDeleteRawSource(profile: HealthProfile, sourceFileId: string)
       profile.timeline.some((event) => event.sourceFileId === sourceFileId),
   );
 }
-
-import { standardizeMetricKey } from './healthRecordService';
 
 function normalizeExtractedKey(key: string): string {
   return key
@@ -793,9 +1008,559 @@ function extractBloodInfoFromNotes(notes?: string): { bloodGroup?: string; rhFac
   };
 }
 
+function parseFlexibleDateParts(raw?: string): { year?: string; iso?: string } {
+  if (!raw || typeof raw !== 'string') return {};
+  const trimmed = raw.trim();
+  if (!trimmed) return {};
+  const isoMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (isoMatch) {
+    return { year: isoMatch[1], iso: trimmed };
+  }
+  const vnMatch = trimmed.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
+  if (vnMatch) {
+    const day = vnMatch[1].padStart(2, '0');
+    const month = vnMatch[2].padStart(2, '0');
+    return { year: vnMatch[3], iso: `${vnMatch[3]}-${month}-${day}` };
+  }
+  const yearMatch = trimmed.match(/\b(19\d{2}|20\d{2})\b/);
+  return yearMatch ? { year: yearMatch[1] } : {};
+}
+
+function normalizeComparableGender(raw?: string): 'male' | 'female' | undefined {
+  if (!raw || typeof raw !== 'string') return undefined;
+  const norm = raw
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[đĐ]/g, 'd');
+  if (norm === 'male' || norm === 'nam' || norm === 'm') return 'male';
+  if (norm === 'female' || norm === 'nu' || norm === 'f') return 'female';
+  return undefined;
+}
+
+function computeNumericMedian(values: number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+function getIsoDaysBetween(leftIso?: string, rightIso?: string): number | null {
+  if (!leftIso || !rightIso) return null;
+  const leftMs = Date.parse(`${leftIso.slice(0, 10)}T00:00:00.000Z`);
+  const rightMs = Date.parse(`${rightIso.slice(0, 10)}T00:00:00.000Z`);
+  if (!Number.isFinite(leftMs) || !Number.isFinite(rightMs)) return null;
+  return Math.round(Math.abs(rightMs - leftMs) / 86400000);
+}
+
+/**
+ * Rà soát bất thường hành chính (ngày sinh, giới tính, rác OCR tên), sinh hiệu phi sinh lý
+ * và biến động xét nghiệm đơn lẻ để gắn cờ needsReview + reviewNote mà KHÔNG ghi đè số liệu gốc.
+ */
+export function auditProfileAnomalies(
+  timeline: HealthEvent[],
+  member?: FamilyMember,
+): HealthEvent[] {
+  if (!Array.isArray(timeline) || timeline.length === 0) return [];
+
+  const chronological = [...timeline]
+    .map((evt, originalIndex) => ({ evt, originalIndex }))
+    .sort(
+      (a, b) =>
+        (a.evt.date || a.evt.recordedAt || '').localeCompare(b.evt.date || b.evt.recordedAt || '') ||
+        a.originalIndex - b.originalIndex,
+    );
+
+  // 1. Thu thập chuỗi cân nặng & chiều cao để phát hiện giá trị lệch phi sinh lý
+  const weights: number[] = [];
+  const heights: number[] = [];
+  for (const { evt } of chronological) {
+    const w = evt.physicalExam?.weight_kg ?? evt.vitals?.weightKg ?? undefined;
+    if (typeof w === 'number' && Number.isFinite(w) && w > 5 && w < 300) {
+      weights.push(w);
+    }
+    const h = evt.physicalExam?.height_cm ?? evt.vitals?.heightCm ?? undefined;
+    if (typeof h === 'number' && Number.isFinite(h) && h > 40 && h < 250) {
+      heights.push(h);
+    }
+  }
+  const medianWeight = weights.length >= 3 ? computeNumericMedian(weights) : undefined;
+  const medianHeight = heights.length >= 3 ? computeNumericMedian(heights) : undefined;
+  const memberBirthParts = parseFlexibleDateParts(member?.birthDate);
+  const memberGender = normalizeComparableGender(member?.gender);
+  const memberBirthYear = memberBirthParts.year ? Number(memberBirthParts.year) : undefined;
+
+  // 2. Gom chuỗi lịch sử từng chỉ số xét nghiệm theo standardKey để phát hiện đỉnh đơn lẻ thoáng qua
+  interface MetricSeriesItem {
+    eventIdx: number;
+    metricIdx: number;
+    date: string;
+    numeric?: number;
+    isAbnormal: boolean;
+  }
+  const metricSeries = new Map<string, MetricSeriesItem[]>();
+  chronological.forEach(({ evt }, chronoIdx) => {
+    if (!Array.isArray(evt.metrics)) return;
+    evt.metrics.forEach((m, metricIdx) => {
+      if (!m || !m.name) return;
+      const key = getHealthMetricStandardKey(m);
+      if (!key) return;
+      const parsedNum = parseMetricNumericWithOperator(m.value)?.num;
+      const { isAbnormal } = classifyHealthMetricForDisplay(m, memberGender);
+      const list = metricSeries.get(key) || [];
+      list.push({
+        eventIdx: chronoIdx,
+        metricIdx,
+        date: evt.date || '',
+        numeric: parsedNum,
+        isAbnormal,
+      });
+      metricSeries.set(key, list);
+    });
+  });
+
+  const flaggedMetricLocations = new Map<string, string>();
+  for (const [, series] of metricSeries.entries()) {
+    if (series.length < 2) continue;
+    for (let i = 0; i < series.length; i++) {
+      const curr = series[i];
+      if (!curr.isAbnormal) continue;
+      const prev = i > 0 ? series[i - 1] : undefined;
+      const next = i + 1 < series.length ? series[i + 1] : undefined;
+      if (!next || next.isAbnormal) continue;
+
+      const daysToNext = getIsoDaysBetween(curr.date, next.date);
+      const isShortReturnNormal = daysToNext !== null && daysToNext <= 30;
+      const isFlankedNormalReturn =
+        Boolean(prev && !prev.isAbnormal) &&
+        daysToNext !== null &&
+        daysToNext <= 180;
+
+      const sharpNumericDrop =
+        curr.numeric !== undefined &&
+        next.numeric !== undefined &&
+        next.numeric > 0 &&
+        curr.numeric / next.numeric >= 1.5;
+
+      const highSpikeBetweenNormal =
+        (isShortReturnNormal && (sharpNumericDrop || curr.numeric === undefined)) ||
+        (isFlankedNormalReturn && (sharpNumericDrop || curr.numeric === undefined));
+
+      if (highSpikeBetweenNormal) {
+        flaggedMetricLocations.set(
+          `${curr.eventIdx}:${curr.metricIdx}`,
+          'Chỉ số tăng vọt đơn lẻ rồi trở về bình thường ở lần đo kế tiếp; cần đối chiếu khả năng sai số mẫu hoặc OCR.',
+        );
+      }
+    }
+  }
+
+  const auditedByChronoIdx = chronological.map(({ evt }, chronoIdx) => {
+    const eventReasons: string[] = [];
+
+    // Làm sạch tên bệnh nhân dính ký tự rác OCR
+    const rawPatientName = evt.patientName || evt.patientInfo?.name;
+    const cleanedPatientName = rawPatientName
+      ? sanitizeOcrPatientName(rawPatientName) || rawPatientName.trim()
+      : undefined;
+
+    if (typeof evt.reviewedAt === 'string' && evt.reviewedAt.trim()) {
+      const strippedPhysicalExam = evt.physicalExam
+        ? (() => {
+            const { needsReview: _nr, reviewNote: _rn, ...rest } = evt.physicalExam;
+            return rest;
+          })()
+        : undefined;
+      const hasMetricReviewFlags =
+        Array.isArray(evt.metrics) && evt.metrics.some((m) => m.needsReview || m.reviewNote);
+      const strippedMetrics = hasMetricReviewFlags
+        ? evt.metrics.map((m) => {
+            if (!m.needsReview && !m.reviewNote) return m;
+            const { needsReview: _mnr, reviewNote: _mrn, ...rest } = m;
+            return rest;
+          })
+        : evt.metrics;
+      const reviewedPatientInfo = evt.patientInfo
+        ? {
+            ...evt.patientInfo,
+            ...(cleanedPatientName && evt.patientInfo.name
+              ? { name: cleanedPatientName }
+              : {}),
+          }
+        : undefined;
+      const { needsReview: _evNr, reviewNote: _evRn, ...restEvt } = evt;
+      return {
+        ...restEvt,
+        ...(cleanedPatientName && evt.patientName ? { patientName: cleanedPatientName } : {}),
+        ...(reviewedPatientInfo ? { patientInfo: reviewedPatientInfo } : {}),
+        ...(strippedPhysicalExam ? { physicalExam: strippedPhysicalExam } : {}),
+        ...(hasMetricReviewFlags ? { metrics: strippedMetrics } : {}),
+      };
+    }
+
+    // Đối chiếu ngày sinh / năm sinh
+    const eventBirthRaw = evt.patientBirthDate || evt.patientInfo?.birthDate;
+    const eventBirthParts = parseFlexibleDateParts(eventBirthRaw);
+    if (memberBirthParts.year && eventBirthParts.year) {
+      if (eventBirthParts.year !== memberBirthParts.year) {
+        eventReasons.push(
+          `Năm sinh trên phiếu (${eventBirthRaw}) khác hồ sơ (${member?.birthDate}).`,
+        );
+      } else if (
+        memberBirthParts.iso &&
+        eventBirthParts.iso &&
+        eventBirthParts.iso !== memberBirthParts.iso
+      ) {
+        eventReasons.push(
+          `Ngày sinh trên phiếu (${eventBirthRaw}) khác hồ sơ (${member?.birthDate}).`,
+        );
+      }
+    }
+
+    // Đối chiếu giới tính
+    const eventGenderRaw = evt.patientGender || evt.patientInfo?.gender;
+    const eventGender = normalizeComparableGender(eventGenderRaw);
+    if (memberGender && eventGender && eventGender !== memberGender) {
+      eventReasons.push(
+        `Giới tính trên phiếu (${eventGenderRaw}) khác hồ sơ (${memberGender === 'male' ? 'Nam' : 'Nữ'}).`,
+      );
+    }
+
+    // Kiểm tra thể lực (cân nặng / chiều cao / BMI)
+    const physReasons: string[] = [];
+    const weightKg = evt.physicalExam?.weight_kg ?? evt.vitals?.weightKg ?? undefined;
+    const heightCm = evt.physicalExam?.height_cm ?? evt.vitals?.heightCm ?? undefined;
+
+    if (
+      medianWeight !== undefined &&
+      typeof weightKg === 'number' &&
+      Number.isFinite(weightKg)
+    ) {
+      const diffKg = Math.abs(weightKg - medianWeight);
+      const pct = medianWeight > 0 ? diffKg / medianWeight : 0;
+      if (diffKg >= 8 && pct >= 0.15) {
+        const msg = `Cân nặng (${weightKg} kg) lệch đáng kể so với chuỗi lịch sử (~${Number(medianWeight.toFixed(1))} kg); cần đối chiếu đo đạc/OCR.`;
+        physReasons.push(msg);
+        eventReasons.push(msg);
+      }
+    }
+
+    const eventYear = evt.date ? Number(evt.date.slice(0, 4)) : undefined;
+    const isAdultAtEvent =
+      memberBirthYear !== undefined && eventYear !== undefined
+        ? eventYear - memberBirthYear >= 20
+        : (medianHeight ?? 0) >= 150;
+    if (
+      isAdultAtEvent &&
+      medianHeight !== undefined &&
+      typeof heightCm === 'number' &&
+      Number.isFinite(heightCm) &&
+      Math.abs(heightCm - medianHeight) >= 6
+    ) {
+      const msg = `Chiều cao (${heightCm} cm) lệch bất thường so với chuỗi lịch sử (~${Number(medianHeight.toFixed(1))} cm); cần đối chiếu.`;
+      physReasons.push(msg);
+      eventReasons.push(msg);
+    }
+
+    if (
+      typeof weightKg === 'number' &&
+      typeof heightCm === 'number' &&
+      heightCm > 50 &&
+      typeof evt.physicalExam?.bmi === 'number'
+    ) {
+      const calcBmi = weightKg / Math.pow(heightCm / 100, 2);
+      if (Math.abs(calcBmi - evt.physicalExam.bmi) >= 2.5) {
+        const msg = `BMI ghi nhận (${evt.physicalExam.bmi}) không khớp cân nặng/chiều cao (~${calcBmi.toFixed(1)}).`;
+        physReasons.push(msg);
+        eventReasons.push(msg);
+      }
+    }
+
+    // Đối chiếu nhầm lẫn eAG vs Glucose lúc đói & thiếu RBC khi có NRBC trong Huyết học
+    const hba1cPctMetric = Array.isArray(evt.metrics)
+      ? evt.metrics.find((m) => {
+          if (getHealthMetricStandardKey(m) !== 'HBA1C') return false;
+          const unitNorm = normalizeMetricUnitToken(m.unit || '');
+          const num = parseMetricNumericWithOperator(m.value)?.num;
+          return (
+            num !== undefined &&
+            num >= 3.5 &&
+            num <= 20 &&
+            (!unitNorm || unitNorm === '%')
+          );
+        })
+      : undefined;
+    const hba1cPctValue = hba1cPctMetric
+      ? parseMetricNumericWithOperator(hba1cPctMetric.value)?.num
+      : undefined;
+    const expectedEagMgDl =
+      hba1cPctValue !== undefined ? 28.7 * hba1cPctValue - 46.7 : undefined;
+    const expectedEagMmol =
+      expectedEagMgDl !== undefined ? expectedEagMgDl / 18.0182 : undefined;
+
+    const eventMetricKeys = new Set(
+      (Array.isArray(evt.metrics) ? evt.metrics : [])
+        .map((m) => getHealthMetricStandardKey(m))
+        .filter(Boolean),
+    );
+    const hasSeparateEagMetric = eventMetricKeys.has('EAG');
+    const hasNrbcInEvent = eventMetricKeys.has('NRBC') || eventMetricKeys.has('NRBC_PCT');
+    const hasRbcInEvent = eventMetricKeys.has('RBC');
+    const redCellSupportCount = ['HGB', 'HCT', 'MCV', 'MCH', 'MCHC', 'RDW_CV', 'RDW_SD'].filter(
+      (k) => eventMetricKeys.has(k),
+    ).length;
+    const isMissingRbcWithNrbc = hasNrbcInEvent && !hasRbcInEvent && redCellSupportCount >= 2;
+    const missingRbcNote =
+      'Thiếu chỉ số Hồng cầu (RBC) trong bảng Huyết học dù có NRBC và các chỉ số dòng hồng cầu (có thể NRBC đã ghi đè lên RBC khi OCR); cần đối chiếu phiếu gốc.';
+
+    // Kiểm tra chỉ số xét nghiệm đơn lẻ & lỗi gộp OCR
+    let metricsChanged = false;
+    const nextMetrics = Array.isArray(evt.metrics)
+      ? evt.metrics.map((m, metricIdx) => {
+          const metricKey = getHealthMetricStandardKey(m);
+          const spikeNote = flaggedMetricLocations.get(`${chronoIdx}:${metricIdx}`);
+          let collisionNote: string | undefined;
+
+          if (metricKey === 'GLUCOSE') {
+            const glucoseNum = parseMetricNumericWithOperator(m.value)?.num;
+            const glucoseUnitNorm = normalizeMetricUnitToken(m.unit || '');
+            const hasEagNote = /\beag\b|ước\s*lượng\s*glucose\s*máu\s*trung\s*bình/i.test(
+              m.interpretationNote || '',
+            );
+
+            let matchesAdagEag = false;
+            if (
+              !hasSeparateEagMetric &&
+              glucoseNum !== undefined &&
+              expectedEagMmol !== undefined &&
+              expectedEagMgDl !== undefined
+            ) {
+              if (glucoseUnitNorm === 'mg/dl' || (!glucoseUnitNorm && glucoseNum >= 35)) {
+                matchesAdagEag = Math.abs(glucoseNum - expectedEagMgDl) <= 2.5;
+              } else {
+                matchesAdagEag = Math.abs(glucoseNum - expectedEagMmol) <= 0.09;
+              }
+            }
+
+            if (matchesAdagEag && expectedEagMmol !== undefined && expectedEagMgDl !== undefined) {
+              collisionNote = `Giá trị Glucose (${m.value} ${m.unit || ''}) trùng khớp với eAG ước lượng từ HbA1c (${hba1cPctValue}% ≈ ${expectedEagMmol.toFixed(2)} mmol/L / ${Math.round(expectedEagMgDl)} mg/dL); có thể OCR đã lấy nhầm dòng eAG thay cho Glucose lúc đói.`;
+            } else if (hasEagNote) {
+              collisionNote =
+                'Ghi chú diễn giải của Glucose chứa nội dung eAG (ước lượng glucose máu trung bình); cần đối chiếu lại với dòng Glucose lúc đói trên phiếu gốc.';
+            } else if (/\bsau\s*an|2h|postprandial/i.test(m.name || '')) {
+              collisionNote =
+                'Chỉ số mang tên Glucose sau ăn nhưng đang gán mã Glucose lúc đói; cần đối chiếu thời điểm đo.';
+            }
+          } else if (metricKey === 'CALCIUM') {
+            const caNum = parseMetricNumericWithOperator(m.value)?.num;
+            const caUnitNorm = normalizeMetricUnitToken(m.unit || '');
+            if (
+              caNum !== undefined &&
+              caNum > 0.5 &&
+              caNum <= 1.5 &&
+              (caUnitNorm === 'mmol/l' || !caUnitNorm) &&
+              (/\bion\b|ca\+\+|canxi\+\+/i.test(m.name || '') || /\bion\b|ca\+\+|canxi\+\+/i.test(m.interpretationNote || ''))
+            ) {
+              collisionNote = `Giá trị Canxi (${m.value} ${m.unit || ''}) tương ứng với khoảng Canxi ion hóa (1.12 - 1.32 mmol/L) thay vì Canxi toàn phần; có thể OCR đã lấy nhầm dòng Canxi ion.`;
+            }
+          } else if (metricKey === 'ALBUMIN') {
+            const albNum = parseMetricNumericWithOperator(m.value)?.num;
+            const albUnitNorm = normalizeMetricUnitToken(m.unit || '');
+            if (
+              albNum !== undefined &&
+              albNum >= 0.5 &&
+              albNum <= 3.0 &&
+              albUnitNorm !== 'g/dl' &&
+              (/\ba\s*\/\s*g\b|ratio|ty\s*le/i.test(m.name || '') || /\ba\s*\/\s*g\b|ratio|ty\s*le/i.test(m.interpretationNote || ''))
+            ) {
+              collisionNote = `Giá trị Albumin (${m.value} ${m.unit || ''}) tương ứng với Tỷ lệ A/G (1.2 - 2.0) thay vì nồng độ Albumin huyết thanh (35 - 52 g/L); có thể OCR đã lấy nhầm dòng tỷ lệ A/G.`;
+            }
+          } else if (metricKey === 'BILIRUBIN_TOTAL') {
+            if (/\btruc\s*tiep|direct|\btt\b/i.test(m.name || '')) {
+              collisionNote =
+                'Chỉ số mang tên Bilirubin trực tiếp nhưng đang bị gán mã Bilirubin toàn phần; cần đối chiếu phiếu gốc.';
+            }
+          } else if (isMissingRbcWithNrbc && (metricKey === 'NRBC' || metricKey === 'NRBC_PCT')) {
+            collisionNote = missingRbcNote;
+          }
+
+          const combinedMetricNote = [spikeNote, collisionNote].filter(Boolean).join(' ').trim();
+          if (combinedMetricNote) {
+            metricsChanged = true;
+            eventReasons.push(`${m.name}: ${combinedMetricNote}`);
+            return {
+              ...m,
+              needsReview: true,
+              reviewNote:
+                m.reviewNote && m.reviewNote !== combinedMetricNote && !/(?:tăng vọt đơn lẻ|dòng eAG|ước lượng từ HbA1c|Thiếu chỉ số Hồng cầu \(RBC\)|Canxi ion|Tỷ lệ A\/G|Bilirubin trực tiếp|Glucose sau ăn)/i.test(m.reviewNote)
+                  ? `${m.reviewNote} ${combinedMetricNote}`
+                  : combinedMetricNote,
+            };
+          }
+
+          if (
+            m.needsReview &&
+            typeof m.reviewNote === 'string' &&
+            /(?:tăng vọt đơn lẻ|dòng eAG|ước lượng từ HbA1c|Thiếu chỉ số Hồng cầu \(RBC\)|Canxi ion|Tỷ lệ A\/G|Bilirubin trực tiếp|Glucose sau ăn)/i.test(m.reviewNote)
+          ) {
+            metricsChanged = true;
+            const { needsReview: _mnr, reviewNote: _mrn, ...restMetric } = m;
+            return restMetric;
+          }
+          return m;
+        })
+      : evt.metrics;
+
+    const nextPhysicalExam = evt.physicalExam
+      ? physReasons.length > 0
+        ? {
+            ...evt.physicalExam,
+            needsReview: true,
+            reviewNote: physReasons.join(' '),
+          }
+        : evt.physicalExam.needsReview
+          ? (() => {
+              const { needsReview: _nr, reviewNote: _rn, ...rest } = evt.physicalExam;
+              return rest;
+            })()
+          : evt.physicalExam
+      : undefined;
+
+    const nextPatientInfo = evt.patientInfo
+      ? {
+          ...evt.patientInfo,
+          ...(cleanedPatientName && evt.patientInfo.name
+            ? { name: cleanedPatientName }
+            : {}),
+        }
+      : undefined;
+
+    const combinedEventNote = eventReasons.length > 0 ? Array.from(new Set(eventReasons)).join(' ') : undefined;
+
+    return {
+      ...evt,
+      ...(cleanedPatientName && evt.patientName ? { patientName: cleanedPatientName } : {}),
+      ...(nextPatientInfo ? { patientInfo: nextPatientInfo } : {}),
+      ...(nextPhysicalExam ? { physicalExam: nextPhysicalExam } : {}),
+      ...(metricsChanged ? { metrics: nextMetrics } : {}),
+      ...(combinedEventNote
+        ? { needsReview: true, reviewNote: combinedEventNote }
+        : evt.needsReview &&
+            typeof evt.reviewNote === 'string' &&
+            /(?:Năm sinh|Ngày sinh|Giới tính|Cân nặng|Chiều cao|BMI|tăng vọt đơn lẻ|ước lượng từ HbA1c|dòng eAG|Thiếu chỉ số Hồng cầu \(RBC\)|Canxi ion|Tỷ lệ A\/G|Bilirubin trực tiếp|Glucose sau ăn)/i.test(evt.reviewNote)
+          ? { needsReview: undefined, reviewNote: undefined }
+          : {}),
+    };
+  });
+
+  // Restore original order from input if needed, or maintain chronological order consistently
+  const result = new Array<HealthEvent>(timeline.length);
+  chronological.forEach(({ originalIndex }, chronoIdx) => {
+    result[originalIndex] = auditedByChronoIdx[chronoIdx];
+  });
+  return result;
+}
+
+function collectClinicalPendingItems(chronologicalTimeline: HealthEvent[]): string[] {
+  const items: string[] = [];
+  const seen = new Set<string>();
+  const pushUnique = (text: string) => {
+    const clean = text.replace(/\s+/g, ' ').trim();
+    if (!clean || seen.has(clean.toLowerCase())) return;
+    seen.add(clean.toLowerCase());
+    items.push(clean);
+  };
+
+  for (let i = 0; i < chronologicalTimeline.length; i++) {
+    const evt = chronologicalTimeline[i];
+    const laterEvents = chronologicalTimeline.slice(i + 1);
+    const dateLabel = evt.date ? formatDateVN(evt.date) : 'chưa rõ ngày';
+
+    // 1. Chờ kết quả giải phẫu bệnh / sinh thiết / tế bào học chưa có kết quả ở lần sau
+    const combinedClinicalText = [
+      evt.title,
+      ...(evt.diagnoses || []),
+      evt.advice,
+      evt.notes,
+      ...(evt.recommendations || []),
+      ...(evt.imagingResults || []).map((img) => `${img.findings || ''} ${img.conclusion || ''}`),
+      ...(evt.extractedData ? Object.values(evt.extractedData).map((v) => String(v ?? '')) : []),
+    ]
+      .filter(Boolean)
+      .join(' ');
+
+    if (/chờ\s*(?:kết\s*quả|kq)\s*(?:giải\s*phẫu\s*bệnh|sinh\s*thiết|tế\s*bào|hpv|mô\s*bệnh\s*học|xét\s*nghiệm)|chưa\s*có\s*kết\s*quả\s*(?:giải\s*phẫu\s*bệnh|sinh\s*thiết)/i.test(combinedClinicalText)) {
+      const hasFollowUpPathology = laterEvents.some((later) => {
+        const laterText = [
+          later.title,
+          later.notes,
+          ...(later.diagnoses || []),
+          ...(later.extractedData ? Object.values(later.extractedData).map((v) => String(v ?? '')) : []),
+        ]
+          .filter(Boolean)
+          .join(' ');
+        return (
+          /(?:giải\s*phẫu\s*bệnh|sinh\s*thiết|mô\s*bệnh\s*học)/i.test(laterText) &&
+          !/chờ\s*(?:kết\s*quả|kq)|chưa\s*có\s*kết\s*quả/i.test(laterText)
+        );
+      });
+      if (!hasFollowUpPathology) {
+        pushUnique(`Chờ đối chiếu kết quả giải phẫu bệnh/sinh thiết từ sự kiện ngày ${dateLabel} (${evt.title}).`);
+      }
+    }
+
+    // 2. Đơn thuốc trống thuốc (hoặc đợt khám có dặn dùng thuốc nhưng chưa trích xuất được danh sách thuốc)
+    const isPrescriptionDoc = evt.type === 'prescription' || /đơn\s*thuốc/i.test(evt.title);
+    const hasNoMeds = !Array.isArray(evt.medications) || evt.medications.length === 0;
+    const mentionsTakingMeds =
+      typeof evt.advice === 'string' && /uống\s*thuốc|theo\s*đơn|dùng\s*thuốc/i.test(evt.advice);
+    if (hasNoMeds && (isPrescriptionDoc || (evt.diagnoses.length > 0 && mentionsTakingMeds))) {
+      pushUnique(`Đơn thuốc/đợt khám ngày ${dateLabel} (${evt.title}) chưa ghi nhận chi tiết thuốc điều trị.`);
+    }
+
+    // 3. Khuyến nghị kiểm tra lại / tiêm nhắc lại mà chưa thấy dữ liệu kiểm tra kế tiếp
+    const recCandidates = [
+      ...(evt.recommendations || []),
+      ...(typeof evt.advice === 'string' ? evt.advice.split(/[\n.;]+/) : []),
+    ]
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    for (const sentence of recCandidates) {
+      const isRepeatOrBooster =
+        /(?:kiểm\s*tra\s*lại|xét\s*nghiệm\s*lại|tái\s*khám|theo\s*dõi|tiêm\s*nhắc|nhắc\s*lại|siêu\s*âm\s*lại|nội\s*soi\s*lại)/i.test(
+          sentence,
+        );
+      if (!isRepeatOrBooster || sentence.length < 8 || sentence.length > 180) continue;
+
+      const mentionsHba1c = /hba1c/i.test(sentence);
+      const mentionsHbsab = /hbsab|viêm\s*gan\s*b/i.test(sentence);
+      const fulfilledLater = laterEvents.some((later) => {
+        if (mentionsHba1c) {
+          return (later.metrics || []).some((m) => getHealthMetricStandardKey(m) === 'HBA1C');
+        }
+        if (mentionsHbsab) {
+          return (
+            (later.vaccinations || []).some((v) => /viêm\s*gan\s*b|hep\s*b|engerix|gene\s*hbvax/i.test(`${v.vaccineName} ${v.targetDisease || ''}`)) ||
+            (later.metrics || []).some((m) => getHealthMetricStandardKey(m) === 'HBSAB')
+          );
+        }
+        return false;
+      });
+
+      if (!fulfilledLater && (mentionsHba1c || mentionsHbsab || laterEvents.length === 0)) {
+        pushUnique(`Theo dõi từ ${dateLabel}: ${sentence}`);
+      }
+    }
+  }
+
+  return items.slice(0, 8);
+}
+
 export function summarizeTimeline(
   timeline: HealthEvent[],
   narrative?: string,
+  member?: FamilyMember,
 ): HealthProfile['summary'] {
   const chronologicalTimeline = [...timeline].sort((a, b) =>
     (a?.date || a?.recordedAt || '').localeCompare(b?.date || b?.recordedAt || ''),
@@ -811,8 +1576,9 @@ export function summarizeTimeline(
     const eventDate = event.date || '';
 
     if (Array.isArray(event.metrics)) {
-      for (const metric of event.metrics) {
-        if (!metric) continue;
+      for (const rawMetric of event.metrics) {
+        if (!rawMetric) continue;
+        const metric = sanitizeMetricCrossColumnLeak(rawMetric);
         let resolvedValue: number | string | undefined;
         if (typeof metric.value === 'number' && Number.isFinite(metric.value)) {
           resolvedValue = metric.value;
@@ -832,12 +1598,19 @@ export function summarizeTimeline(
         const stdKey = standardizeMetricKey(rawKey, metric.unit || '', metric.name, metric.category || '');
         if (!stdKey) continue;
 
+        const { rangeStatus, isAbnormal } = classifyHealthMetricForDisplay(
+          { ...metric, value: resolvedValue, standardKey: stdKey },
+          member?.gender,
+        );
+
         const previous = latestMetrics[stdKey];
         if (!previous || !previous.date || (eventDate && eventDate >= previous.date)) {
           latestMetrics[stdKey] = {
             ...metric,
             value: resolvedValue,
             standardKey: stdKey,
+            ...(rangeStatus !== 'unknown' ? { status: rangeStatus } : {}),
+            needsAttention: isAbnormal,
             date: eventDate,
           };
         }
@@ -928,18 +1701,38 @@ export function summarizeTimeline(
       : bloodGroupValue
     : undefined;
 
-  const followUp = [...timeline]
+  // Chọn lịch tái khám hợp lệ theo trình tự thời gian (không giữ lịch cũ đã có các đợt khám sau vượt qua)
+  const latestEventDateIso = latest?.date || '';
+  const followUp = [...chronologicalTimeline]
     .reverse()
-    .map((event) => event.nextFollowUp)
-    .find((value): value is string => typeof value === 'string' && value.length > 0);
+    .map((event) => ({
+      eventDate: event.date || '',
+      nextFollowUp: typeof event.nextFollowUp === 'string' ? event.nextFollowUp.trim() : '',
+    }))
+    .find((candidate) => {
+      if (!candidate.nextFollowUp) return false;
+      const parsedFollowUp = parseFlexibleDateParts(candidate.nextFollowUp);
+      if (parsedFollowUp.iso && latestEventDateIso) {
+        // Nếu đã có sự kiện khám xảy ra sau ngày hẹn (và sau ngày đặt hẹn), mốc hẹn cũ đã qua thời hiệu
+        if (latestEventDateIso > parsedFollowUp.iso && latestEventDateIso > candidate.eventDate) {
+          return false;
+        }
+        return true;
+      }
+      // Chuỗi tương đối (VD "Sau 3 tháng") chỉ hợp lệ nếu đến từ lần khám mới nhất
+      return !latestEventDateIso || !candidate.eventDate || candidate.eventDate >= latestEventDateIso;
+    })?.nextFollowUp;
+
+  const clinicalPendingItems = collectClinicalPendingItems(chronologicalTimeline);
 
   return {
     latestEventDate: latest?.date,
-    latestDiagnoses: latest?.diagnoses || [],
+    latestDiagnoses: latest?.diagnoses ? cleanAndDeduplicateDiagnoses(latest.diagnoses) : [],
     latestMetrics,
     ...(Object.keys(latestExtractedData).length > 0 ? { latestExtractedData } : {}),
     ...(bloodType ? { bloodType } : {}),
     nextFollowUp: followUp,
+    ...(clinicalPendingItems.length > 0 ? { clinicalPendingItems } : {}),
     narrative,
   };
 }
@@ -960,6 +1753,10 @@ function sanitizeTimelineEvent(raw: any): HealthEvent | null {
         classification: typeof raw.physicalExam.classification === 'string' && raw.physicalExam.classification.trim()
           ? raw.physicalExam.classification.trim()
           : undefined,
+        ...(typeof raw.physicalExam.needsReview === 'boolean' ? { needsReview: raw.physicalExam.needsReview } : {}),
+        ...(typeof raw.physicalExam.reviewNote === 'string' && raw.physicalExam.reviewNote.trim()
+          ? { reviewNote: raw.physicalExam.reviewNote.trim() }
+          : {}),
       }
     : undefined;
   const physicalExam =
@@ -997,7 +1794,15 @@ function sanitizeTimelineEvent(raw: any): HealthEvent | null {
       })
     : [];
   const hospitalization = cleanHospitalizationRecord(raw.hospitalization);
-  const patientInfo = isJsonRecord(raw.patientInfo) ? raw.patientInfo : undefined;
+  const rawPatientInfo = isJsonRecord(raw.patientInfo) ? raw.patientInfo : undefined;
+  const patientInfo = rawPatientInfo
+    ? {
+        ...rawPatientInfo,
+        ...(typeof rawPatientInfo.name === 'string' && rawPatientInfo.name.trim()
+          ? { name: sanitizeOcrPatientName(rawPatientInfo.name) || rawPatientInfo.name.trim() }
+          : {}),
+      }
+    : undefined;
   const labMetadata = isJsonRecord(raw.labMetadata) ? raw.labMetadata : undefined;
   const vitals = isJsonRecord(raw.vitals)
     ? {
@@ -1008,6 +1813,9 @@ function sanitizeTimelineEvent(raw: any): HealthEvent | null {
     : undefined;
   const recommendations = Array.isArray(raw.recommendations)
     ? raw.recommendations.filter((item: unknown): item is string => typeof item === 'string' && item.trim().length > 0).map((item: string) => item.trim())
+    : undefined;
+  const cleanedPatientName = raw.patientName
+    ? sanitizeOcrPatientName(String(raw.patientName)) || String(raw.patientName).trim()
     : undefined;
   return cleanAndDeduplicateEventData({
     id: String(raw.id || `event_${crypto.randomUUID().slice(0, 8)}`),
@@ -1035,9 +1843,12 @@ function sanitizeTimelineEvent(raw: any): HealthEvent | null {
     advice: raw.advice ? String(raw.advice) : undefined,
     nextFollowUp: raw.nextFollowUp ? String(raw.nextFollowUp) : undefined,
     notes: raw.notes ? String(raw.notes) : undefined,
-    patientName: raw.patientName ? String(raw.patientName) : undefined,
+    patientName: cleanedPatientName,
     patientBirthDate: raw.patientBirthDate ? String(raw.patientBirthDate) : undefined,
     patientGender: raw.patientGender ? String(raw.patientGender) : undefined,
+    ...(typeof raw.needsReview === 'boolean' ? { needsReview: raw.needsReview } : {}),
+    ...(typeof raw.reviewNote === 'string' && raw.reviewNote.trim() ? { reviewNote: raw.reviewNote.trim() } : {}),
+    ...(typeof raw.reviewedAt === 'string' && raw.reviewedAt.trim() ? { reviewedAt: raw.reviewedAt.trim() } : {}),
     extractedData: raw.extractedData || undefined,
   }) as HealthEvent;
 }
@@ -1050,6 +1861,7 @@ function sanitizeHealthSource(raw: any): HealthSource | null {
     mimeType: String(raw.mimeType || 'application/octet-stream'),
     uploadedAt: String(raw.uploadedAt || new Date().toISOString()),
     status: raw.status === 'processed' ? 'processed' : 'pending',
+    ...(typeof raw.needsSync === 'boolean' ? { needsSync: raw.needsSync } : {}),
     subjectStatus: raw.subjectStatus === 'unresolved' ? 'unresolved' : undefined,
     digitizedAt: raw.digitizedAt ? String(raw.digitizedAt) : undefined,
     restoredAt: raw.restoredAt ? String(raw.restoredAt) : undefined,
@@ -1157,11 +1969,19 @@ export function parseHealthProfile(value: unknown, member: FamilyMember): Health
   const deletedEvents = upsertDeletionTombstones(
     Array.isArray(data.deletedEvents) ? data.deletedEvents : undefined,
   );
-  const deletedSources = upsertDeletionTombstones(
+  const rawDeletedSources = upsertDeletionTombstones(
     Array.isArray(data.deletedSources) ? data.deletedSources : undefined,
   );
   const deletedCycles = upsertDeletionTombstones(
     Array.isArray(data.deletedCycles) ? data.deletedCycles : undefined,
+  );
+
+  const normalizedMember: FamilyMember = { ...(data.member || member), ...member };
+  const auditedTimeline = auditProfileAnomalies(timeline, normalizedMember);
+  const normalizedSourcesResult = normalizeProfileSources(
+    sources,
+    normalizedMember.id,
+    rawDeletedSources,
   );
 
   const rawCycles = Array.isArray(data.cycles)
@@ -1172,12 +1992,14 @@ export function parseHealthProfile(value: unknown, member: FamilyMember): Health
 
   const normalized: HealthProfile = {
     schemaVersion: 2,
-    member: { ...(data.member || member), ...member },
-    timeline,
+    member: normalizedMember,
+    timeline: auditedTimeline,
     ...(typeof data.timelineUpdatedAt === 'string' ? { timelineUpdatedAt: data.timelineUpdatedAt } : {}),
-    sources,
+    sources: normalizedSourcesResult.sources,
     ...(deletedEvents.length > 0 ? { deletedEvents } : {}),
-    ...(deletedSources.length > 0 ? { deletedSources } : {}),
+    ...(normalizedSourcesResult.deletedSources.length > 0
+      ? { deletedSources: normalizedSourcesResult.deletedSources }
+      : {}),
     ...(deletedCycles.length > 0 ? { deletedCycles } : {}),
     summary: data.summary || { latestDiagnoses: [], latestMetrics: {} },
     ...(rawCycles && rawCycles.length > 0 ? { cycles: rawCycles } : {}),
@@ -1200,7 +2022,7 @@ export function parseHealthProfile(value: unknown, member: FamilyMember): Health
   return {
     ...normalized,
     summary: {
-      ...summarizeTimeline(normalized.timeline, normalized.summary?.narrative),
+      ...summarizeTimeline(normalized.timeline, normalized.summary?.narrative, normalizedMember),
       ...(cycleSummary ? { menstrualCycleSummary: cycleSummary } : {}),
     },
   };
@@ -1291,15 +2113,21 @@ export function mergeDuplicateMemberProfiles(
   const absorbedEventIds = duplicateProfile.timeline.map((event) => event.id);
 
   const activeEventIds = new Set(consolidatedTimeline.map((event) => event.id));
-  const activeSourceIds = new Set(sourcesById.keys());
   const mergedDeletedEvents = upsertDeletionTombstones(
     primaryProfile.deletedEvents,
     duplicateProfile.deletedEvents,
   ).filter((item) => !activeEventIds.has(item.id));
-  const mergedDeletedSources = upsertDeletionTombstones(
+  const rawDeletedSources = upsertDeletionTombstones(
     primaryProfile.deletedSources,
     duplicateProfile.deletedSources,
-  ).filter((item) => !activeSourceIds.has(item.id));
+  );
+  const normalizedSourcesResult = normalizeProfileSources(
+    [...sourcesById.values()],
+    mergedMember.id,
+    rawDeletedSources,
+    now,
+  );
+  const mergedDeletedSources = normalizedSourcesResult.deletedSources;
 
   const primarySurgeries = primaryProfile.medicalHistory?.surgeries || [];
   const dupSurgeries = duplicateProfile.medicalHistory?.surgeries || [];
@@ -1329,21 +2157,24 @@ export function mergeDuplicateMemberProfiles(
     duplicateProfile.timeline.length > 0 ||
     didTimelineEventsChange(primaryProfile.timeline, consolidatedTimeline);
 
+  const auditedConsolidatedTimeline = auditProfileAnomalies(consolidatedTimeline, mergedMember);
+
   const mergedProfile: HealthProfile = {
     schemaVersion: 2,
     member: mergedMember,
-    timeline: consolidatedTimeline,
+    timeline: auditedConsolidatedTimeline,
     ...(timelineGrew
       ? { timelineUpdatedAt: now }
       : primaryProfile.timelineUpdatedAt
         ? { timelineUpdatedAt: primaryProfile.timelineUpdatedAt }
         : {}),
-    sources: [...sourcesById.values()].sort((left, right) => left.uploadedAt.localeCompare(right.uploadedAt)),
+    sources: normalizedSourcesResult.sources,
     ...(mergedDeletedEvents.length > 0 ? { deletedEvents: mergedDeletedEvents } : {}),
     ...(mergedDeletedSources.length > 0 ? { deletedSources: mergedDeletedSources } : {}),
     summary: summarizeTimeline(
-      consolidatedTimeline,
+      auditedConsolidatedTimeline,
       primaryProfile.summary.narrative || duplicateProfile.summary.narrative,
+      mergedMember,
     ),
     ...(timelineGrew
       ? {

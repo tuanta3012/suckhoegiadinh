@@ -367,6 +367,62 @@ describe('mergeExtractedBatches', () => {
       needsAttention: true,
     });
   });
-});
 
+  it('keeps eAG separate from fasting GLUCOSE and separates CBC sub-metrics even when OCR mislabels keys or categories', () => {
+    const merged = mergeExtractedBatches([
+      {
+        firstPage: 1,
+        lastPage: 2,
+        extracted: {
+          title: 'Kết quả xét nghiệm Diag',
+          date: '2026-11-29',
+          type: 'test_result',
+          patient_info: { name: 'TRƯƠNG QUANG MINH', birth_date: '2007-11-04', gender: 'Nam' },
+          tests: [
+            { category: 'Huyết học', name: 'Bạch Cầu (WBC)', standardKey: 'WBC', value: '4.7', unit: '10^3/µL', reference_range: '4 - 10' },
+            { category: 'Huyết học', name: 'Bạch Cầu Đoạn Trung Tính (NEU)', standardKey: 'WBC', value: '51.9', unit: '%', reference_range: '40 - 74' },
+            { category: 'Nước tiểu', name: 'Bạch Cầu Hạt Ưa Axit (EOS)', standardKey: 'URINE_LEU', value: '0.22', unit: '10^3/µL', reference_range: '0.02 - 0.5' },
+            { category: 'Huyết học', name: 'Hồng Cầu (RBC)', standardKey: 'RBC', value: '4.96', unit: '10^6/µL', reference_range: '4.5 - 5.5' },
+            { category: 'Huyết học', name: 'Hồng Cầu Nhân (NRBC)', standardKey: 'RBC', value: '0', unit: '10^3/µL', reference_range: '0' },
+            { category: 'Huyết học', name: 'Hồng Cầu Nhân % (NRBC%)', standardKey: 'RBC', value: '0', unit: '%', reference_range: '0' },
+            { category: 'Huyết học', name: 'Huyết Sắc Tố (Hb)', standardKey: 'HGB', value: '14.3', unit: 'g/dL', reference_range: '13 - 17' },
+            { category: 'Huyết học', name: 'Huyết Sắc Tố Trung Bình HC (MCH)', standardKey: 'HGB', value: '28.8', unit: 'pg', reference_range: '27 - 32' },
+            { category: 'Huyết học', name: 'Tiểu Cầu (PLT)', standardKey: 'PLT', value: '271', unit: '10^3/µL', reference_range: '150 - 419' },
+            { category: 'Huyết học', name: 'Độ Phân Bố Kích Thước Tiểu Cầu (PDW)', standardKey: 'PLT', value: '13.8', unit: '10 GSD', reference_range: '10 - 17' },
+            { category: 'Sinh hóa', name: 'HbA1c (NGSP)', standardKey: 'HBA1C', value: '5.4', unit: '%', reference_range: 'Bình thường: <5.7' },
+            { category: 'Sinh hóa', name: 'Ước Lượng Glucose Máu Trung Bình (eAG)', standardKey: 'GLUCOSE', value: '6.01', unit: 'mmol/L', secondary_value: '108', secondary_unit: 'mg/dL' },
+            { category: 'Sinh hóa', name: 'Định lượng Glucose lúc đói [Huyết Tương]', standardKey: 'GLUCOSE', value: '4.21', unit: 'mmol/L', secondary_value: '76', secondary_unit: 'mg/dL', reference_range: 'Bình thường: 3.9-5.5; Tiền tiểu đường: 5.6-6.9; Tiểu đường: >=7' },
+            { category: 'Sinh hóa', name: 'Tỷ lệ Cholesterol/HDL', standardKey: 'CHOLESTEROL', value: '2.75', unit: '', reference_range: '< 5' },
+          ],
+          pageTexts: ['P1', 'P2'],
+        },
+      },
+    ], '2026', '26020922005_vi.PDF');
+
+    const metrics = merged.metrics as Array<Record<string, unknown>>;
+    const byKey = new Map(metrics.map((m) => [m.standardKey, m]));
+
+    expect(byKey.get('EAG')).toMatchObject({ value: 6.01, unit: 'mmol/L', secondaryValue: 108, secondaryUnit: 'mg/dL' });
+    expect(byKey.get('GLUCOSE')).toMatchObject({
+      value: 4.21,
+      unit: 'mmol/L',
+      secondaryValue: 76,
+      secondaryUnit: 'mg/dL',
+      status: 'normal',
+      needsAttention: false,
+    });
+    expect(byKey.get('WBC')).toMatchObject({ value: 4.7, unit: '10^3/µL' });
+    expect(byKey.get('WBC')?.secondaryValue).toBeUndefined();
+    expect(byKey.get('NEU_PCT')).toMatchObject({ value: 51.9, unit: '%' });
+    expect(byKey.get('EOS_#')).toMatchObject({ value: 0.22, unit: '10^3/µL', category: 'Huyết học' });
+    expect(byKey.get('RBC')).toMatchObject({ value: 4.96, unit: '10^6/µL' });
+    expect(byKey.get('NRBC')).toMatchObject({ value: 0, unit: '10^3/µL' });
+    expect(byKey.get('NRBC_PCT')).toMatchObject({ value: 0, unit: '%' });
+    expect(byKey.get('HGB')).toMatchObject({ value: 14.3, unit: 'g/dL' });
+    expect(byKey.get('MCH')).toMatchObject({ value: 28.8, unit: 'pg' });
+    expect(byKey.get('PLT')).toMatchObject({ value: 271, unit: '10^3/µL' });
+    expect(byKey.get('PDW')).toMatchObject({ value: 13.8, unit: '10 GSD' });
+    expect(byKey.get('CHOL_HDL_RATIO')).toMatchObject({ value: 2.75 });
+  });
+});
 

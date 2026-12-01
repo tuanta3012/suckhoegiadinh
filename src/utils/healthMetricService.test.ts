@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import type { HealthEvent, HealthMetric } from '../types';
-import { parseRobustJson, standardizeMetricKey } from './healthRecordService';
+import { parseRobustJson, sanitizeMetricCrossColumnLeak, standardizeMetricKey } from './healthRecordService';
 import {
   buildHealthMetricChartData,
   extractAbnormalHealthMetricOptions,
   extractOverviewHealthMetricOptions,
+  formatUnifiedMetricForDisplay,
   getHealthMetricBasicDescription,
   getHealthMetricInfo,
   getHealthMetricRangeStatus,
@@ -46,7 +47,7 @@ describe('health metric standardization', () => {
     ['White Blood Cell Count', 'WBC'],
     ['Định lượng Canxi (Ca) [Huyết Thanh]', 'CALCIUM'],
     ['Canxi Ion Hóa (Ca2+)', 'CA_ION'],
-    ['CA 72-4', 'CA 72-4'],
+    ['CA 72-4', 'CA_72_4'],
     ['Thể Tích Trung Bình Tiểu Cầu (MPV)', 'MPV'],
     ['25-OH Vitamin D', 'VITAMIN_D'],
     ['T4 Tự Do', 'FT4'],
@@ -328,7 +329,7 @@ describe('extractAbnormalHealthMetricOptions & resolveHealthMetricDisplayInfo', 
       { key: 'MPV', label: 'MPV' },
       { key: 'FT4', label: 'FT4' },
       { key: 'VITAMIN_D', label: 'Vitamin D' },
-      { key: 'ĐỊNH LƯỢNG IPTH [HUYẾT THANH]', label: 'iPTH' },
+      { key: 'IPTH', label: 'iPTH' },
     ]);
 
     const caInfo = resolveHealthMetricDisplayInfo('CALCIUM', timeline, 'male');
@@ -346,7 +347,7 @@ describe('extractAbnormalHealthMetricOptions & resolveHealthMetricDisplayInfo', 
     expect(ft4Info.minNormal).toBe(9.01);
     expect(ft4Info.maxNormal).toBe(19.05);
 
-    const ipthInfo = resolveHealthMetricDisplayInfo('ĐỊNH LƯỢNG IPTH [HUYẾT THANH]', timeline, 'male');
+    const ipthInfo = resolveHealthMetricDisplayInfo('IPTH', timeline, 'male');
     expect(ipthInfo.name).toBe('iPTH');
     expect(ipthInfo.normalRangeText).toBe('15 - 65 pg/mL');
     expect(ipthInfo.minNormal).toBe(15);
@@ -644,4 +645,170 @@ describe('Overview vital signs (height, weight, blood pressure)', () => {
     expect(extractAbnormalHealthMetricOptions(timeline, 'female')).toEqual([]);
     expect(extractOverviewHealthMetricOptions(timeline, 'female')).toEqual([]);
   });
+
+  it('enforces strict < / > refRange bounds (HbA1c 5.7 vs < 5.7) and semi-quantitative dipstick positives', () => {
+    const hba1cBorderline: HealthMetric = {
+      name: 'HbA1c (NGSP)',
+      value: 5.7,
+      unit: '%',
+      refRange: 'Bình thường: < 5.7; Tiền đái tháo đường: 5.7 - 6.4; Đái tháo đường: >= 6.5',
+    };
+    expect(getHealthMetricRangeStatus(hba1cBorderline, 'female')).toBe('warning_high');
+
+    const { abnormal, normal } = partitionHealthMetricsForDisplay(
+      [
+        hba1cBorderline,
+        { name: 'Máu', standardKey: 'URINE_BLOOD', value: '1+', unit: '', refRange: 'Âm Tính' },
+        { name: 'Bạch Cầu', standardKey: 'URINE_LEU', value: '1+', unit: '', refRange: 'Âm Tính' },
+        { name: 'Đạm', standardKey: 'URINE_PRO', value: 'Vết', unit: '', refRange: 'Âm Tính' },
+        { name: 'TẾ BÀO THƯỢNG BÌ', value: '+', unit: '', status: 'abnormal' },
+      ],
+      'female',
+    );
+    expect(abnormal.map((item) => item.metric.name)).toEqual([
+      'HbA1c (NGSP)',
+      'Máu',
+      'Bạch Cầu',
+      'Đạm',
+    ]);
+    expect(normal.map((item) => item.metric.name)).toEqual(['TẾ BÀO THƯỢNG BÌ']);
+  });
+
+  it('disambiguates NRBC, EAG, PT_COAG, HIV_AG_AB, urine Đường, and Anti-HBs without conflation', () => {
+    expect(standardizeMetricKey('NRBC', '%', 'Hồng Cầu Nhân (NRBC)')).toBe('NRBC');
+    expect(standardizeMetricKey('EAG', 'mg/dL', 'eAG (Đường huyết trung bình)')).toBe('EAG');
+    expect(standardizeMetricKey('PT', 's', 'PT (Thời gian Prothrombin)')).toBe('PT_COAG');
+    expect(standardizeMetricKey('HIV', '', 'Kháng nguyên / Kháng thể HIV miễn dịch tự động')).toBe('HIV_AG_AB');
+    expect(standardizeMetricKey('Đường', '', 'Đường')).toBe('URINE_GLU');
+    expect(standardizeMetricKey('HBSAG', 'mIU/mL', 'Kháng thể miễn dịch tự động (Anti-HBs)')).toBe('HBSAB');
+  });
+
+  it('strips OCR cross-column secondary leaks and unifies abnormal chips to 1 canonical unit + 1 primary ref clause', () => {
+    const pltLeak = sanitizeMetricCrossColumnLeak({
+      name: 'Tiểu Cầu (PLT)',
+      standardKey: 'PLT',
+      value: 430,
+      unit: '10^3/µL',
+      secondaryValue: '12.1',
+      secondaryUnit: '10 GSD',
+      refRange: '150 - 419',
+    });
+    expect(pltLeak.secondaryValue).toBeUndefined();
+    expect(pltLeak.secondaryUnit).toBeUndefined();
+
+    const rbcLeak = sanitizeMetricCrossColumnLeak({
+      name: 'Hồng Cầu (RBC)',
+      standardKey: 'RBC',
+      value: 4.82,
+      unit: '10^6/µL',
+      secondaryValue: 0,
+      secondaryUnit: '%',
+      refRange: '3.8 - 4.8',
+    });
+    expect(rbcLeak.secondaryValue).toBeUndefined();
+
+    const gluLeak = sanitizeMetricCrossColumnLeak({
+      name: 'Glucose',
+      standardKey: 'GLUCOSE',
+      value: 5.5,
+      unit: 'mmol/L',
+      secondaryValue: '115',
+      secondaryUnit: 'eAG',
+    });
+    expect(gluLeak.secondaryValue).toBeUndefined();
+
+    const unifiedCreatinin = formatUnifiedMetricForDisplay(
+      {
+        name: 'Creatinin',
+        value: 0.56,
+        unit: 'mg/dL',
+        refRange: '50.4 - 70.7',
+      },
+      'female',
+    );
+    expect(unifiedCreatinin.valueText).toBe('49.5');
+    expect(unifiedCreatinin.unitText).toBe('µmol/L');
+    expect(unifiedCreatinin.primaryRefRangeText).toBe('50.4 - 70.7');
+    expect(unifiedCreatinin.rawDetailText).toContain('0.56 mg/dL');
+
+    const unifiedTrig = formatUnifiedMetricForDisplay(
+      {
+        name: 'Triglycerides',
+        value: 105,
+        unit: 'mg/dL',
+        refRange: 'Optimal: < 1.00; Borderline high: 1.00 - 1.50; High: > 1.50',
+      },
+      'female',
+    );
+    expect(unifiedTrig.valueText).toBe('1.19');
+    expect(unifiedTrig.unitText).toBe('mmol/L');
+    expect(unifiedTrig.primaryRefRangeText).toBe('< 1.00');
+
+    const unifiedHbsab = formatUnifiedMetricForDisplay({
+      name: 'HBsAb định lượng',
+      standardKey: 'HBSAB',
+      value: 2.52,
+      unit: 'mIU/mL',
+      refRange: 'Không đủ kháng thể bảo vệ Viêm Gan B: < 10; Đủ kháng thể bảo vệ Viêm Gan B: >= 10',
+    });
+    expect(unifiedHbsab.primaryRefRangeText).toBe('>= 10');
+  });
+
+  it('prevents cross-metric collisions across eAG/GLUCOSE, WBC differentials, RBC/NRBC, PLT/PDW, HGB/MCH, PCT/Procalcitonin, and lipid ratios', () => {
+    expect(
+      standardizeMetricKey('GLUCOSE', 'mmol/L', 'Ước Lượng Glucose Máu Trung Bình (eAG)', 'Sinh hóa'),
+    ).toBe('EAG');
+    expect(
+      standardizeMetricKey('GLUCOSE', 'mmol/L', 'Định lượng Glucose lúc đói [Huyết Tương]', 'Sinh hóa'),
+    ).toBe('GLUCOSE');
+    expect(
+      standardizeMetricKey('GLUCOSE', 'mmol/L', 'Định lượng Glucose sau ăn 2 giờ', 'Sinh hóa'),
+    ).toBe('GLUCOSE_POSTPRANDIAL');
+
+    expect(
+      standardizeMetricKey('PLT', '10³/µL', 'Độ Phân Bố Kích Thước Tiểu Cầu (PDW)', 'Huyết học'),
+    ).toBe('PDW');
+    expect(
+      standardizeMetricKey('HGB', 'pg', 'Huyết sắc tố trung bình hồng cầu (MCH)', 'Huyết học'),
+    ).toBe('MCH');
+    expect(
+      standardizeMetricKey('RBC', '10³/µL', 'Hồng Cầu Nhân (NRBC)', 'Huyết học'),
+    ).toBe('NRBC');
+    expect(
+      standardizeMetricKey('NRBC%', '%', 'Tỷ lệ Hồng cầu nhân (NRBC %)', 'Huyết học'),
+    ).toBe('NRBC_PCT');
+
+    expect(
+      standardizeMetricKey('WBC', '%', 'Bạch cầu đoạn trung tính (NEU %)', 'Huyết học'),
+    ).toBe('NEU_PCT');
+    expect(
+      standardizeMetricKey('NEU', '10^3/µL', 'Bạch cầu đoạn trung tính (NEU)', 'Huyết học'),
+    ).toBe('NEU_#');
+    expect(
+      standardizeMetricKey('URINE_LEU', '10^3/µL', 'Bạch Cầu Hạt Ưa Axit (EOS)', 'Nước tiểu'),
+    ).toBe('EOS_#');
+    expect(
+      standardizeMetricKey('IG', '%', 'Bạch cầu hạt chưa trưởng thành (IG%)', 'Huyết học'),
+    ).toBe('IG_PCT');
+    expect(
+      standardizeMetricKey('IG', '10^3/µL', 'Bạch cầu hạt chưa trưởng thành (IG#)', 'Huyết học'),
+    ).toBe('IG_#');
+
+    expect(standardizeMetricKey('PCT', 'ng/mL', 'Procalcitonin (PCT)')).toBe('PROCALCITONIN');
+    expect(standardizeMetricKey('PCT', '%', 'Thể Tích Khối Tiểu Cầu (PCT)', 'Huyết học')).toBe('PCT');
+    expect(standardizeMetricKey('CHOLESTEROL', '', 'Tỷ lệ Cholesterol/HDL', 'Sinh hóa')).toBe('CHOL_HDL_RATIO');
+
+    // EAG must not synthesize fasting glucose abnormal bounds when lab omits refRange
+    const eagMetric: HealthMetric = { name: 'eAG', standardKey: 'EAG', value: 108, unit: 'mg/dL' };
+    const eagSeries = buildHealthMetricChartData(
+      [makeEvent('2026-11-29', [eagMetric])],
+      'EAG',
+    );
+    expect(eagSeries).toHaveLength(1);
+    expect(eagSeries[0].value).toBeCloseTo(6.0, 1);
+    expect(eagSeries[0].unit).toBe('mmol/L');
+    expect(getHealthMetricRangeStatus(eagMetric, 'male')).toBe('unknown');
+    expect(partitionHealthMetricsForDisplay([eagMetric], 'male').abnormal).toHaveLength(0);
+  });
 });
+

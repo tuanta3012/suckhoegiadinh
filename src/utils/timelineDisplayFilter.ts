@@ -20,7 +20,7 @@ import {
   formatFallbackMetricDisplayName,
   getHealthMetricStandardKey,
 } from './healthMetricService';
-import { isKnownCanonicalMetricKey } from './healthRecordService';
+import { isKnownCanonicalMetricKey, sanitizeMetricCrossColumnLeak } from './healthRecordService';
 
 export type DistilledImagingResult = ImagingResult;
 
@@ -465,8 +465,9 @@ export function distillMetricsForDisplay(metrics: HealthMetric[]): {
   }
 
   const dedupMap = new Map<string, HealthMetric>();
-  for (const met of metrics) {
-    if (!met || !met.name || !met.name.trim()) continue;
+  for (const rawMet of metrics) {
+    if (!rawMet || !rawMet.name || !rawMet.name.trim()) continue;
+    const met = sanitizeMetricCrossColumnLeak(rawMet);
     const key = buildDisplayMetricDedupKey(met);
     const existing = dedupMap.get(key);
     if (!existing) {
@@ -481,6 +482,12 @@ export function distillMetricsForDisplay(metrics: HealthMetric[]): {
         dedupMap.set(key, {
           ...met,
           refRange: met.refRange || existing.refRange,
+          ...(met.needsReview || existing.needsReview
+            ? {
+                needsReview: Boolean(met.needsReview || existing.needsReview),
+                reviewNote: met.reviewNote || existing.reviewNote,
+              }
+            : {}),
         });
       } else if (!existing.refRange && met.refRange) {
         dedupMap.set(key, { ...existing, refRange: met.refRange });

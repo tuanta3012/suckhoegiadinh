@@ -148,6 +148,7 @@ import {
 import {
   buildHealthMetricChartData,
   extractOverviewHealthMetricOptions,
+  formatUnifiedMetricForDisplay,
   getHealthMetricBasicDescription,
   getHealthMetricDisplayName,
   getHealthMetricRangeStatus,
@@ -7413,14 +7414,14 @@ export function HealthDashboard({
          if (sourceOwner) {
            const ownerProfile = currentProfiles[sourceOwner.id];
            if (ownerProfile) {
+             const relocatedAt = new Date().toISOString();
              const relocatedProfile: HealthProfile = {
                ...ownerProfile,
-               sources: ownerProfile.sources.map((source) =>
-                 source.driveFileId === draft.source.id
-                   ? { ...source, subjectStatus: undefined, relocatedToMemberId: effectiveMember.id }
-                   : source,
-               ),
-               updatedAt: new Date().toISOString(),
+               sources: ownerProfile.sources.filter((source) => source.driveFileId !== draft.source.id),
+               deletedSources: upsertDeletionTombstones(ownerProfile.deletedSources, [
+                 { id: draft.source.id, deletedAt: relocatedAt },
+               ]),
+               updatedAt: relocatedAt,
              };
              const savedOwner = await saveHealthProfile(sourceOwner.profileFileId, relocatedProfile);
              currentProfiles[sourceOwner.id] = savedOwner;
@@ -9156,6 +9157,17 @@ export function HealthDashboard({
                                       <HighlightedKeywordText text={event.customCategory} keyword={timelineKeyword} />
                                     </span>
                                   )}
+                                  {(event.needsReview ||
+                                    event.physicalExam?.needsReview ||
+                                    event.metrics?.some((m) => m.needsReview)) && (
+                                    <span
+                                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-900 font-bold text-[10px] border border-amber-300 shrink-0"
+                                      title={event.reviewNote || event.physicalExam?.reviewNote || 'Cần đối chiếu dữ liệu gốc'}
+                                    >
+                                      <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
+                                      Cần đối chiếu
+                                    </span>
+                                  )}
                                 </div>
                                 <div className="text-[11px] font-mono tabular-nums text-slate-500 mt-0.5 leading-tight">
                                   <HighlightedKeywordText text={formatDateVN(event.date) || 'Chưa rõ ngày'} keyword={timelineKeyword} />
@@ -9299,6 +9311,12 @@ export function HealthDashboard({
                             <h4 className="text-base font-extrabold text-slate-900 leading-snug break-words w-full">
                               <HighlightedKeywordText text={event.title} keyword={timelineKeyword} />
                             </h4>
+                            {event.needsReview && event.reviewNote && (
+                              <div className="rounded-xl border border-amber-200 bg-amber-50/80 px-2.5 py-1.5 text-[11px] font-medium text-amber-950 flex items-start gap-1.5">
+                                <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0 mt-0.5" />
+                                <span className="break-words">{event.reviewNote}</span>
+                              </div>
+                            )}
                             {(distilled.facility || distilled.doctorName) && (
                               <div
                                 className={`flex flex-col ${
@@ -9523,21 +9541,26 @@ export function HealthDashboard({
                               keyIndex: number,
                             ) => {
                               const displayName = distilled.metricDisplayNames.get(met) || met.name;
+                              const unified = formatUnifiedMetricForDisplay(met, selectedMember?.gender);
+                              const primaryRef = unified.primaryRefRangeText || met.refRange;
                               const isCritical = rangeStatus === 'critical_high' || rangeStatus === 'critical_low';
                               const isWarning =
                                 isAbnormalChip ||
                                 rangeStatus === 'warning_high' ||
                                 rangeStatus === 'warning_low';
                               const isSelectedAbnormal = isAbnormalChip && selectedAbnormalIndex === keyIndex;
+                              const selectedRingClass = isSelectedAbnormal
+                                ? isCritical
+                                  ? ' ring-2 ring-rose-500'
+                                  : ' ring-2 ring-amber-500'
+                                : '';
                               const chipClass = `inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs tabular-nums ${
                                 isCritical
                                   ? 'bg-rose-100 border-rose-300 text-rose-950 font-bold'
                                   : isWarning
                                     ? 'bg-amber-100 border-amber-300 text-amber-950 font-bold'
                                     : 'bg-teal-50 border-teal-200 text-teal-900 font-semibold'
-                              }${isAbnormalChip ? ' text-left cursor-pointer transition-all active:scale-[0.98]' : ''}${
-                                isSelectedAbnormal ? ' ring-2 ring-emerald-300' : ''
-                              }`;
+                              }${isAbnormalChip ? ' text-left cursor-pointer transition-all active:scale-[0.98]' : ''}${selectedRingClass}`;
 
                               const chipContent = (
                                 <>
@@ -9547,22 +9570,17 @@ export function HealthDashboard({
                                   <span>
                                     <HighlightedKeywordText text={displayName} keyword={timelineKeyword} />:{' '}
                                     <strong>
-                                      <HighlightedKeywordText text={String(met.value)} keyword={timelineKeyword} />
-                                    </strong>{' '}
-                                    <HighlightedKeywordText text={met.unit} keyword={timelineKeyword} />
-                                    {met.secondaryValue !== undefined && met.secondaryValue !== '' && (
-                                      <span className="ml-1 text-[11px] font-medium opacity-85">
-                                        (
-                                        <HighlightedKeywordText
-                                          text={`${met.secondaryValue}${met.secondaryUnit ? ` ${met.secondaryUnit}` : ''}`}
-                                          keyword={timelineKeyword}
-                                        />
-                                        )
-                                      </span>
-                                    )}
-                                    {isWarning && met.refRange ? (
+                                      <HighlightedKeywordText text={unified.valueText} keyword={timelineKeyword} />
+                                    </strong>
+                                    {unified.unitText ? (
+                                      <>
+                                        {' '}
+                                        <HighlightedKeywordText text={unified.unitText} keyword={timelineKeyword} />
+                                      </>
+                                    ) : null}
+                                    {isWarning && primaryRef ? (
                                       <span className="ml-1 text-[11px] font-normal opacity-80">
-                                        (<HighlightedKeywordText text={met.refRange} keyword={timelineKeyword} />)
+                                        (<HighlightedKeywordText text={primaryRef} keyword={timelineKeyword} />)
                                       </span>
                                     ) : null}
                                   </span>
@@ -9575,7 +9593,7 @@ export function HealthDashboard({
                                     key={keyIndex}
                                     type="button"
                                     aria-expanded={isSelectedAbnormal}
-                                    aria-label={`${displayName}: ${met.value} ${met.unit}${isCritical ? ', cảnh báo nghiêm trọng' : ', vượt khoảng tham chiếu'}. Bấm để xem mô tả cơ bản`}
+                                    aria-label={`${displayName}: ${unified.valueText}${unified.unitText ? ` ${unified.unitText}` : ''}${isCritical ? ', cảnh báo nghiêm trọng' : ', vượt khoảng tham chiếu'}. Bấm để xem mô tả cơ bản`}
                                     onClick={() =>
                                       setSelectedAbnormalMetricByEvent((prev) => ({
                                         ...prev,
@@ -9592,7 +9610,7 @@ export function HealthDashboard({
                               return (
                                 <span
                                   key={keyIndex}
-                                  aria-label={`${displayName}: ${met.value} ${met.unit}`}
+                                  aria-label={`${displayName}: ${unified.valueText}${unified.unitText ? ` ${unified.unitText}` : ''}`}
                                   className={chipClass}
                                 >
                                   {chipContent}
@@ -9617,16 +9635,32 @@ export function HealthDashboard({
                                   )}
                                 </div>
 
-                                {selectedAbnormalItem && (
-                                  <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-2.5 text-xs leading-relaxed text-emerald-950 font-medium">
-                                    <p>
-                                      {getHealthMetricBasicDescription(
-                                        selectedAbnormalItem.metric,
-                                        selectedAbnormalItem.rangeStatus,
+                                {selectedAbnormalItem && (() => {
+                                  const selectedUnified = formatUnifiedMetricForDisplay(
+                                    selectedAbnormalItem.metric,
+                                    selectedMember?.gender,
+                                  );
+                                  return (
+                                    <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-2.5 text-xs leading-relaxed text-emerald-950 font-medium space-y-1.5">
+                                      <p>
+                                        {getHealthMetricBasicDescription(
+                                          selectedAbnormalItem.metric,
+                                          selectedAbnormalItem.rangeStatus,
+                                        )}
+                                      </p>
+                                      {selectedUnified.rawDetailText && (
+                                        <p className="text-[11px] text-emerald-900/80 pt-1 border-t border-emerald-200/70">
+                                          {selectedUnified.rawDetailText}
+                                        </p>
                                       )}
-                                    </p>
-                                  </div>
-                                )}
+                                      {selectedAbnormalItem.metric.reviewNote && (
+                                        <p className="text-[11px] font-semibold text-amber-900 bg-amber-100/70 rounded-lg px-2 py-1 border border-amber-200">
+                                          ⚠️ {selectedAbnormalItem.metric.reviewNote}
+                                        </p>
+                                      )}
+                                    </div>
+                                  );
+                                })()}
 
                                 {normal.length > 0 && isNormalExpanded && (
                                   <div className="flex flex-wrap items-center gap-2 rounded-xl border border-teal-100 bg-teal-50/40 p-2.5">
@@ -10981,6 +11015,11 @@ export function HealthDashboard({
       {editingTimelineEvent && (
         <TimelineEventEditModal
           event={editingTimelineEvent.event}
+          member={
+            members.find((m) => m.id === editingTimelineEvent.memberId) ||
+            selectedMember ||
+            undefined
+          }
           eventTypeOptions={EVENT_TYPE_OPTIONS}
           isSaving={isSavingTimelineEvent}
           onClose={() => {

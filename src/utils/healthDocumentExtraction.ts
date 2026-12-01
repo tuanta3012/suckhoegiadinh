@@ -1,12 +1,20 @@
 import type { HealthMetric, LabMetadata, PatientMetadata, VitalsSnapshot } from '../types';
 import {
+  areDistinctClinicalTests,
   cleanAndDeduplicateDiagnoses,
   cleanAndDeduplicateMedications,
   deduplicateAdviceText,
   normalizeModalityKey,
 } from './deduplicationService';
 import { classifyHealthMetricForDisplay } from './healthMetricService';
-import { standardizeMetricKey } from './healthRecordService';
+import {
+  areCompatibleMetricUnits,
+  extractSplitRecoveredMetrics,
+  isAllowedSecondaryMetricUnit,
+  normalizeMetricUnitToken,
+  sanitizeMetricCrossColumnLeak,
+  standardizeMetricKey,
+} from './healthRecordService';
 import { classifyHealthEventType, cleanHospitalizationRecord } from './healthEventType';
 import {
   extractPatientNameFallbackFromText,
@@ -424,96 +432,190 @@ export function cleanExtractedJson(value: unknown): JsonRecord {
           metric.status !== undefined,
       );
 
-      const { __fromTests: _discardFlag, ...metricBase } = metric;
-      const cleanedMetric: JsonRecord = {
-        ...metricBase,
+      const sanitizedMetric = sanitizeMetricCrossColumnLeak({
+        category,
         name,
         standardKey,
         value: parsedPrimary.value,
         unit: parsedPrimary.unit,
+        ...(parsedSecondary ? { secondaryValue: parsedSecondary.value, ...(parsedSecondary.unit ? { secondaryUnit: parsedSecondary.unit } : {}) } : {}),
+        refRange: cleanOptionalString(metric.refRange),
+      });
+
+      const { __fromTests: _discardFlag, ...metricBase } = metric;
+      const baseCleanedMetric: JsonRecord = {
+        ...metricBase,
+        name: sanitizedMetric.name,
+        standardKey: sanitizedMetric.standardKey || standardKey,
+        value: sanitizedMetric.value,
+        unit: sanitizedMetric.unit,
       };
 
       if (category) {
-        cleanedMetric.category = category;
+        baseCleanedMetric.category = category;
       } else {
-        delete cleanedMetric.category;
+        delete baseCleanedMetric.category;
       }
 
-      if (parsedSecondary) {
-        cleanedMetric.secondaryValue = parsedSecondary.value;
-        if (parsedSecondary.unit) {
-          cleanedMetric.secondaryUnit = parsedSecondary.unit;
+      if (sanitizedMetric.secondaryValue !== undefined) {
+        baseCleanedMetric.secondaryValue = sanitizedMetric.secondaryValue;
+        if (sanitizedMetric.secondaryUnit) {
+          baseCleanedMetric.secondaryUnit = sanitizedMetric.secondaryUnit;
         }
       } else {
-        delete cleanedMetric.secondaryValue;
-        delete cleanedMetric.secondaryUnit;
+        delete baseCleanedMetric.secondaryValue;
+        delete baseCleanedMetric.secondaryUnit;
       }
 
       const refRange = cleanOptionalString(metric.refRange);
       if (refRange) {
-        cleanedMetric.refRange = refRange;
+        baseCleanedMetric.refRange = refRange;
       } else {
-        delete cleanedMetric.refRange;
+        delete baseCleanedMetric.refRange;
       }
 
       const interpretationNote = cleanOptionalString(metric.interpretationNote);
       if (interpretationNote) {
-        cleanedMetric.interpretationNote = interpretationNote;
+        baseCleanedMetric.interpretationNote = interpretationNote;
       } else {
-        delete cleanedMetric.interpretationNote;
+        delete baseCleanedMetric.interpretationNote;
       }
 
       const rawStatus = cleanOptionalString(metric.status);
       if (rawStatus) {
-        cleanedMetric.status = rawStatus;
+        baseCleanedMetric.status = rawStatus;
       } else {
-        delete cleanedMetric.status;
+        delete baseCleanedMetric.status;
       }
 
-      if (hasRichExtractionFields) {
-        const classification = classifyHealthMetricForDisplay(
-          cleanedMetric as unknown as HealthMetric,
-          resolvedGender,
-        );
-        cleanedMetric.needsAttention = classification.isAbnormal;
-        if (!classification.isAbnormal && classification.rangeStatus === 'normal') {
-          cleanedMetric.status = 'normal';
-        } else if (!cleanedMetric.status && classification.rangeStatus !== 'unknown') {
-          cleanedMetric.status = classification.rangeStatus;
-        }
-      }
+      const recoveredMetrics = extractSplitRecoveredMetrics({
+        standardKey: String(baseCleanedMetric.standardKey || standardKey),
+        name: String(baseCleanedMetric.name),
+        value: baseCleanedMetric.value as number | string,
+        unit: String(baseCleanedMetric.unit || ''),
+        ...(baseCleanedMetric.secondaryValue !== undefined
+          ? { secondaryValue: baseCleanedMetric.secondaryValue as number | string }
+          : {}),
+        ...(typeof baseCleanedMetric.secondaryUnit === 'string'
+          ? { secondaryUnit: baseCleanedMetric.secondaryUnit }
+          : {}),
+        ...(typeof baseCleanedMetric.refRange === 'string'
+          ? { refRange: baseCleanedMetric.refRange }
+          : {}),
+        ...(typeof baseCleanedMetric.category === 'string'
+          ? { category: baseCleanedMetric.category }
+          : {}),
+        ...(typeof baseCleanedMetric.status === 'string'
+          ? { status: baseCleanedMetric.status }
+          : {}),
+        ...(typeof baseCleanedMetric.interpretationNote === 'string'
+          ? { interpretationNote: baseCleanedMetric.interpretationNote }
+          : {}),
+        ...(typeof baseCleanedMetric.needsAttention === 'boolean'
+          ? { needsAttention: baseCleanedMetric.needsAttention }
+          : {}),
+      });
 
-      const identity = standardKey.toUpperCase();
-      const existing = metrics.get(identity);
-      if (!existing) {
-        metrics.set(identity, cleanedMetric);
-      } else {
-        const existingUnit = String(existing.unit || '').trim().toLowerCase();
-        const newUnit = String(cleanedMetric.unit || '').trim().toLowerCase();
-        if (existingUnit && newUnit && existingUnit !== newUnit && existing.secondaryValue === undefined) {
-          existing.secondaryValue = cleanedMetric.value;
-          existing.secondaryUnit = cleanedMetric.unit;
-        } else if (!existing.unit && cleanedMetric.unit) {
-          existing.unit = cleanedMetric.unit;
+      const itemsToInsert: JsonRecord[] = recoveredMetrics.map((recovered, recoveredIdx) => {
+        const item: JsonRecord =
+          recoveredIdx === 0 && recoveredMetrics.length === 1
+            ? { ...baseCleanedMetric, ...recovered }
+            : { ...recovered };
+        if (hasRichExtractionFields) {
+          const classification = classifyHealthMetricForDisplay(
+            item as unknown as HealthMetric,
+            resolvedGender,
+          );
+          item.needsAttention = classification.isAbnormal;
+          if (!classification.isAbnormal && classification.rangeStatus === 'normal') {
+            item.status = 'normal';
+          } else if (!item.status && classification.rangeStatus !== 'unknown') {
+            item.status = classification.rangeStatus;
+          }
         }
-        if (!existing.category && cleanedMetric.category) {
-          existing.category = cleanedMetric.category;
+        return item;
+      });
+
+      for (const cleanedMetric of itemsToInsert) {
+        const baseIdentity = String(cleanedMetric.standardKey || standardKey)
+          .toUpperCase()
+          .replace(/\s+/g, '_');
+        let targetKey = baseIdentity;
+        let existing = metrics.get(targetKey);
+
+        if (
+          existing &&
+          (areDistinctClinicalTests(
+            existing as unknown as HealthMetric,
+            cleanedMetric as unknown as HealthMetric,
+          ) ||
+            !areCompatibleMetricUnits(
+              baseIdentity,
+              String(existing.unit || ''),
+              String(cleanedMetric.unit || ''),
+            ))
+        ) {
+          const unitToken = normalizeMetricUnitToken(String(cleanedMetric.unit || '')) || 'alt';
+          const nameSuffix = String(cleanedMetric.name || '')
+            .toLowerCase()
+            .replace(/[^a-z0-9]/g, '')
+            .slice(0, 10);
+          targetKey = `${baseIdentity}::${unitToken}_${nameSuffix || 'sub'}`;
+          existing = metrics.get(targetKey);
         }
-        if (!existing.refRange && cleanedMetric.refRange) {
-          existing.refRange = cleanedMetric.refRange;
-        }
-        if (!existing.interpretationNote && cleanedMetric.interpretationNote) {
-          existing.interpretationNote = cleanedMetric.interpretationNote;
-        }
-        if (existing.secondaryValue === undefined && cleanedMetric.secondaryValue !== undefined) {
-          existing.secondaryValue = cleanedMetric.secondaryValue;
-          if (cleanedMetric.secondaryUnit) existing.secondaryUnit = cleanedMetric.secondaryUnit;
-        }
-        if (!existing.status && cleanedMetric.status) {
-          existing.status = cleanedMetric.status;
-        }
-        if (cleanedMetric.needsAttention !== undefined && existing.needsAttention === undefined) {
-          existing.needsAttention = cleanedMetric.needsAttention;
+
+        if (!existing) {
+          metrics.set(targetKey, cleanedMetric);
+        } else {
+          const existingUnit = normalizeMetricUnitToken(String(existing.unit || ''));
+          const newUnit = normalizeMetricUnitToken(String(cleanedMetric.unit || ''));
+          if (
+            existingUnit &&
+            newUnit &&
+            existingUnit !== newUnit &&
+            existing.secondaryValue === undefined &&
+            isAllowedSecondaryMetricUnit(
+              baseIdentity,
+              String(existing.unit || ''),
+              String(cleanedMetric.unit || ''),
+              existing.value as number | string,
+              cleanedMetric.value as number | string,
+            )
+          ) {
+            existing.secondaryValue = cleanedMetric.value;
+            existing.secondaryUnit = cleanedMetric.unit;
+          } else if (!existing.unit && cleanedMetric.unit) {
+            existing.unit = cleanedMetric.unit;
+          }
+          if (!existing.category && cleanedMetric.category) {
+            existing.category = cleanedMetric.category;
+          }
+          if (!existing.refRange && cleanedMetric.refRange) {
+            existing.refRange = cleanedMetric.refRange;
+          }
+          if (!existing.interpretationNote && cleanedMetric.interpretationNote) {
+            existing.interpretationNote = cleanedMetric.interpretationNote;
+          }
+          if (
+            existing.secondaryValue === undefined &&
+            cleanedMetric.secondaryValue !== undefined &&
+            isAllowedSecondaryMetricUnit(
+              baseIdentity,
+              String(existing.unit || ''),
+              String(cleanedMetric.secondaryUnit || ''),
+              existing.value as number | string,
+              cleanedMetric.secondaryValue as number | string,
+            )
+          ) {
+            existing.secondaryValue = cleanedMetric.secondaryValue;
+            if (cleanedMetric.secondaryUnit) existing.secondaryUnit = cleanedMetric.secondaryUnit;
+          }
+          if (!existing.status && cleanedMetric.status) {
+            existing.status = cleanedMetric.status;
+          }
+          if (cleanedMetric.needsAttention !== undefined && existing.needsAttention === undefined) {
+            existing.needsAttention = cleanedMetric.needsAttention;
+          }
         }
       }
     }

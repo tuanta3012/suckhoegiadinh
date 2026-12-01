@@ -185,4 +185,88 @@ describe('prepareDataForDeepDive', () => {
     expect(recent.followUp).toBe('20/12/2026');
     expect(prepared.cycles).toEqual([{ start: '2026-11-08', end: '2026-11-12', flow: 'medium' }]);
   });
+
+  it('normalizes metrics to 1 canonical unit/ref, forwards needsReview & clinicalPendingItems, and keeps vaccine target/lot', () => {
+    const profile: HealthProfile = {
+      schemaVersion: 2,
+      member: femaleMember,
+      timeline: [
+        {
+          id: 'evt-unified',
+          sourceFileId: 's-1',
+          sourceFileName: 'diag.pdf',
+          type: 'comprehensive_exam',
+          title: 'Khám tổng quát',
+          date: '2026-02-07',
+          needsReview: true,
+          reviewNote: 'Cân nặng lệch bất thường so với chuỗi lịch sử.',
+          diagnoses: ['Khám tổng quát'],
+          medications: [],
+          metrics: [
+            {
+              name: 'Creatinin',
+              value: 0.56,
+              unit: 'mg/dL',
+              refRange: '50.4 - 70.7',
+              needsReview: true,
+              reviewNote: 'Cần đối chiếu.',
+            },
+            {
+              name: 'Triglycerides',
+              value: 105,
+              unit: 'mg/dL',
+              refRange: 'Optimal: < 1.00; Borderline high: 1.00 - 1.50; High: > 1.50',
+            },
+          ],
+          vaccinations: [
+            {
+              vaccineName: 'Engerix B',
+              targetDisease: 'Viêm gan B',
+              doseNumber: 1,
+              lotNumber: 'AHBVC123',
+              administeredDate: '2026-02-07',
+            },
+          ],
+          recordedAt: '2026-02-07T09:00:00.000Z',
+        },
+      ],
+      sources: [],
+      summary: {
+        latestDiagnoses: ['Khám tổng quát'],
+        latestMetrics: {},
+        clinicalPendingItems: ['Chờ đối chiếu kết quả giải phẫu bệnh từ sự kiện 01/02/2026.'],
+      },
+      createdAt: '2026-02-07T00:00:00.000Z',
+      updatedAt: '2026-02-07T09:00:00.000Z',
+    };
+
+    const prepared = prepareDataForDeepDive(femaleMember, profile);
+    const creatinin = prepared.tm[0].metrics?.find((m) => m.key === 'CREATININ');
+    const trig = prepared.tm[0].metrics?.find((m) => m.key === 'TRIGLYCERID');
+
+    expect(creatinin).toMatchObject({
+      val: '49.5',
+      unit: 'µmol/L',
+      ref: '50.4 - 70.7',
+      needsReview: true,
+      reviewNote: 'Cần đối chiếu.',
+    });
+    expect(trig).toMatchObject({
+      val: '1.19',
+      unit: 'mmol/L',
+      ref: '< 1.00',
+    });
+    expect(prepared.summary?.clinicalPendingItems).toEqual([
+      'Chờ đối chiếu kết quả giải phẫu bệnh từ sự kiện 01/02/2026.',
+    ]);
+    expect(prepared.dataReviewAlerts).toEqual([
+      '2026-02-07 (Khám tổng quát): Cân nặng lệch bất thường so với chuỗi lịch sử.',
+    ]);
+    expect(prepared.tm[0].vacc?.[0]).toMatchObject({
+      n: 'Engerix B',
+      target: 'Viêm gan B',
+      lot: 'AHBVC123',
+      dose: 1,
+    });
+  });
 });

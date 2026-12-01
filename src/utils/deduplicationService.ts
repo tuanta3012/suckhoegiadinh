@@ -8,10 +8,19 @@ import type {
   LabMetadata,
   Medication,
   PatientMetadata,
+  VaccinationRecord,
   VitalsSnapshot,
 } from '../types';
 import { cleanHospitalizationRecord } from './healthEventType';
-import { standardizeMetricKey } from './healthRecordService';
+import {
+  areCompatibleMetricUnits,
+  extractSplitRecoveredMetrics,
+  isAllowedSecondaryMetricUnit,
+  normalizeMetricUnitToken,
+  sanitizeMetricCrossColumnLeak,
+  standardizeMetricKey,
+} from './healthRecordService';
+import { sanitizeOcrPatientName } from './ocrSubjectRouting';
 
 /**
  * Tính mã băm SHA-256 của tệp để định danh nội dung chính xác
@@ -676,36 +685,171 @@ function mergeMetricRecord(existing: HealthMetric, incoming: HealthMetric): Heal
   const preferIncomingNumeric =
     !keepExistingNumeric && typeof incoming.value === 'number' && Number.isFinite(incoming.value);
 
-  const existingUnitLower = (existing.unit || '').trim().toLowerCase();
-  const incomingUnitLower = (incoming.unit || '').trim().toLowerCase();
-  let secondaryValue = existing.secondaryValue ?? incoming.secondaryValue;
-  let secondaryUnit = existing.secondaryUnit || incoming.secondaryUnit;
+  const resolvedKey = resolveCanonicalMetricKey(existing);
+  const existingUnitLower = normalizeMetricUnitToken(existing.unit || '');
+  const incomingUnitLower = normalizeMetricUnitToken(incoming.unit || '');
+  const primaryValue = preferIncomingNumeric ? incoming.value : existing.value;
+  const primaryUnit = existing.unit || incoming.unit || '';
+
+  let secondaryValue =
+    existing.secondaryValue !== undefined &&
+    isAllowedSecondaryMetricUnit(
+      resolvedKey,
+      primaryUnit,
+      existing.secondaryUnit || '',
+      primaryValue,
+      existing.secondaryValue,
+    )
+      ? existing.secondaryValue
+      : undefined;
+  let secondaryUnit = secondaryValue !== undefined ? existing.secondaryUnit : undefined;
+
+  if (
+    secondaryValue === undefined &&
+    incoming.secondaryValue !== undefined &&
+    isAllowedSecondaryMetricUnit(
+      resolvedKey,
+      primaryUnit,
+      incoming.secondaryUnit || '',
+      primaryValue,
+      incoming.secondaryValue,
+    )
+  ) {
+    secondaryValue = incoming.secondaryValue;
+    secondaryUnit = incoming.secondaryUnit;
+  }
+
   if (
     secondaryValue === undefined &&
     existingUnitLower &&
     incomingUnitLower &&
-    existingUnitLower !== incomingUnitLower
+    existingUnitLower !== incomingUnitLower &&
+    isAllowedSecondaryMetricUnit(
+      resolvedKey,
+      existing.unit || '',
+      incoming.unit || '',
+      existing.value,
+      incoming.value,
+    )
   ) {
     secondaryValue = incoming.value;
     secondaryUnit = incoming.unit;
   }
 
-  return {
+  return sanitizeMetricCrossColumnLeak({
     ...incoming,
     ...existing,
     name: existing.name.length >= incoming.name.length ? existing.name : incoming.name,
     category: existing.category || incoming.category,
-    value: preferIncomingNumeric ? incoming.value : existing.value,
-    unit: existing.unit || incoming.unit || '',
-    ...(secondaryValue !== undefined ? { secondaryValue } : {}),
-    ...(secondaryUnit ? { secondaryUnit } : {}),
+    value: primaryValue,
+    unit: primaryUnit,
+    ...(secondaryValue !== undefined ? { secondaryValue } : { secondaryValue: undefined }),
+    ...(secondaryUnit ? { secondaryUnit } : { secondaryUnit: undefined }),
     standardKey: existing.standardKey || incoming.standardKey,
     refRange: existing.refRange || incoming.refRange,
     status: existing.status || incoming.status,
     interpretationNote: existing.interpretationNote || incoming.interpretationNote,
     needsAttention:
       existing.needsAttention !== undefined ? existing.needsAttention : incoming.needsAttention,
+    ...(existing.needsReview || incoming.needsReview
+      ? {
+          needsReview: Boolean(existing.needsReview || incoming.needsReview),
+          reviewNote: existing.reviewNote || incoming.reviewNote,
+        }
+      : {}),
+  });
+}
+
+/**
+ * Kiểm tra xem 2 bản ghi chỉ số xét nghiệm có phải là 2 xét nghiệm lâm sàng hoàn toàn KHÁC NHAU hay không
+ * (VD: Đường đói vs Đường sau ăn, Canxi toàn phần vs Canxi ion, Bilirubin toàn phần vs Trực tiếp, Tỷ lệ vs Định lượng).
+ * Tuyệt đối ngăn chặn việc ghi đè hoặc xoá nhầm kết quả xét nghiệm khác trong cùng 1 sự kiện.
+ */
+export function areDistinctClinicalTests(
+  existing: Partial<HealthMetric>,
+  incoming: Partial<HealthMetric>,
+): boolean {
+  const normNameA = normalizeMedicalText(removeVietnameseAccents(existing.name || ''));
+  const normNameB = normalizeMedicalText(removeVietnameseAccents(incoming.name || ''));
+  if (!normNameA || !normNameB) return false;
+  if (normNameA === normNameB) return false;
+
+  const distinctiveTokens = [
+    { a: /\b(luc\s*doi|fasting|0h)\b/, b: /\b(sau\s*an|postprandial|2h|1h)\b/ },
+    { a: /\b(toan\s*phan|total|tp)\b/, b: /\b(truc\s*tiep|direct|tt|gian\s*tiep|indirect|gt)\b/ },
+    { a: /\b(toan\s*phan|total)\b/, b: /\b(ion|ca2|ca\+\+|canxi\+\+|tu\s*do|free)\b/ },
+    { a: /\b(nuoc\s*tieu|urine|nieu)\b/, b: /\b(mau|blood|serum|huyet\s*thanh|huyet\s*tuong)\b/ },
+    { a: /\b(ty\s*le|ti\s*le|ratio)\b/, b: /^(?!.*(ty\s*le|ti\s*le|ratio)).*$/ },
+    { a: /\b(eag|glucose\s*trung\s*binh)\b/, b: /\b(glucose\s*luc\s*doi|duong\s*doi|dinh\s*luong\s*glucose)\b/ },
+    { a: /\b(tu\s*do|free)\b/, b: /\b(toan\s*phan|total)\b/ },
+  ];
+
+  for (const pair of distinctiveTokens) {
+    if (
+      (pair.a.test(normNameA) && pair.b.test(normNameB)) ||
+      (pair.a.test(normNameB) && pair.b.test(normNameA))
+    ) {
+      return true;
+    }
+  }
+
+  // Nếu cả 2 đều có giá trị số hợp lệ nhưng lệch nhau > 8% trong cùng đơn vị đo và tên khác nhau
+  const parseVal = (val: unknown) => {
+    if (typeof val === 'number') return Number.isFinite(val) ? val : undefined;
+    if (typeof val === 'string') {
+      const parsed = Number(val.trim().replace(/^[><]=?\s*/, '').replace(',', '.'));
+      return Number.isFinite(parsed) ? parsed : undefined;
+    }
+    return undefined;
   };
+  const valA = parseVal(existing.value);
+  const valB = parseVal(incoming.value);
+  if (valA !== undefined && valB !== undefined && valA > 0 && valB > 0) {
+    const unitA = normalizeMetricUnitToken(existing.unit || '');
+    const unitB = normalizeMetricUnitToken(incoming.unit || '');
+    if (unitA === unitB && unitA !== '') {
+      const diff = Math.abs(valA - valB) / Math.max(valA, valB);
+      if (diff > 0.08) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+function insertMetricIntoDedupMap(metricMap: Map<string, HealthMetric>, metric: HealthMetric): void {
+  const expanded = extractSplitRecoveredMetrics(metric);
+  for (const item of expanded) {
+    const baseKey = resolveCanonicalMetricKey(item);
+    const current = metricMap.get(baseKey);
+    if (!current) {
+      metricMap.set(baseKey, item);
+      continue;
+    }
+    if (areDistinctClinicalTests(current, item)) {
+      const itemKey = resolveCanonicalMetricKey(item);
+      const currentKey = resolveCanonicalMetricKey(current);
+      if (itemKey !== currentKey && !metricMap.has(itemKey)) {
+        metricMap.set(itemKey, item);
+        continue;
+      }
+      const subToken = normalizeMetricUnitToken(item.unit || '') || 'alt';
+      const safeSuffix = removeVietnameseAccents(item.name).toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 10);
+      const distinctKey = `${baseKey}::${subToken}_${safeSuffix || 'sub'}`;
+      const existingSub = metricMap.get(distinctKey);
+      metricMap.set(distinctKey, existingSub ? mergeMetricRecord(existingSub, item) : item);
+      continue;
+    }
+    if (areCompatibleMetricUnits(baseKey, current.unit || '', item.unit || '')) {
+      metricMap.set(baseKey, mergeMetricRecord(current, item));
+      continue;
+    }
+    const unitToken = normalizeMetricUnitToken(item.unit || '') || 'alt';
+    const altKey = `${baseKey}::${unitToken}`;
+    const altCurrent = metricMap.get(altKey);
+    metricMap.set(altKey, altCurrent ? mergeMetricRecord(altCurrent, item) : item);
+  }
 }
 
 function mergePatientInfoPair(primary?: PatientMetadata, secondary?: PatientMetadata): PatientMetadata | undefined {
@@ -799,6 +943,7 @@ export function cleanAndDeduplicateEventData<T extends Partial<HealthEvent>>(eve
         stdKey = standardizeMetricKey(stdKey, parsedPrimary.unit, name, category || '');
       }
 
+      const resolvedStdKey = stdKey || m.standardKey;
       const normalizedMetric: HealthMetric = {
         ...m,
         ...(category ? { category } : {}),
@@ -807,17 +952,11 @@ export function cleanAndDeduplicateEventData<T extends Partial<HealthEvent>>(eve
         unit: parsedPrimary.unit,
         ...(parsedSecondary ? { secondaryValue: parsedSecondary.value } : {}),
         ...(parsedSecondary?.unit ? { secondaryUnit: parsedSecondary.unit } : {}),
-        standardKey: stdKey || m.standardKey,
-        refRange: m.refRange,
+        ...(resolvedStdKey ? { standardKey: resolvedStdKey } : {}),
+        ...(m.refRange !== undefined ? { refRange: m.refRange } : {}),
       };
 
-      const key = resolveCanonicalMetricKey(normalizedMetric);
-      const existing = metricMap.get(key);
-      if (!existing) {
-        metricMap.set(key, normalizedMetric);
-      } else {
-        metricMap.set(key, mergeMetricRecord(existing, normalizedMetric));
-      }
+      insertMetricIntoDedupMap(metricMap, normalizedMetric);
     }
     cleanedMetrics = Array.from(metricMap.values());
   }
@@ -861,17 +1000,61 @@ export function cleanAndDeduplicateEventData<T extends Partial<HealthEvent>>(eve
     cleanedImagingResults = Array.from(imgMap.values());
   }
 
+  // 4b. Khử trùng lặp Tiêm chủng (Vaccinations)
+  let cleanedVaccinations: VaccinationRecord[] | undefined = undefined;
+  if (Array.isArray(event.vaccinations)) {
+    const vaxMap = new Map<string, VaccinationRecord>();
+    for (const vax of event.vaccinations) {
+      if (!vax || typeof vax.vaccineName !== 'string' || !vax.vaccineName.trim()) continue;
+      const vaxKey = [
+        removeVietnameseAccents(vax.vaccineName.toLowerCase().trim()),
+        (vax.administeredDate || '').trim(),
+        (vax.lotNumber || '').trim().toLowerCase(),
+      ].join('|');
+      const existing = vaxMap.get(vaxKey);
+      if (!existing) {
+        vaxMap.set(vaxKey, { ...vax, vaccineName: vax.vaccineName.trim() });
+      } else {
+        vaxMap.set(vaxKey, {
+          ...existing,
+          targetDisease: existing.targetDisease || vax.targetDisease,
+          doseNumber: existing.doseNumber ?? vax.doseNumber,
+          lotNumber: existing.lotNumber || vax.lotNumber,
+          manufacturer: existing.manufacturer || vax.manufacturer,
+          injectionSite: existing.injectionSite || vax.injectionSite,
+          nextDoseDate: existing.nextDoseDate || vax.nextDoseDate,
+          reactionNotes: existing.reactionNotes || vax.reactionNotes,
+        });
+      }
+    }
+    cleanedVaccinations = Array.from(vaxMap.values());
+  }
+
   // 5. Khử trùng lặp Lời dặn & Ghi chú (Advice & Notes) & Khuyến nghị
   const cleanedAdvice = typeof event.advice === 'string' ? deduplicateAdviceText(event.advice) : event.advice;
   const cleanedNotes = typeof event.notes === 'string' ? deduplicateAdviceText(event.notes) : event.notes;
   const cleanedRecommendations = deduplicateRecommendationsList(event.recommendations);
+  const cleanedPatientName = typeof event.patientName === 'string'
+    ? (sanitizeOcrPatientName(event.patientName) || event.patientName.trim())
+    : event.patientName;
+  const cleanedPatientInfo = event.patientInfo
+    ? {
+        ...event.patientInfo,
+        ...(event.patientInfo.name
+          ? { name: sanitizeOcrPatientName(event.patientInfo.name) || event.patientInfo.name.trim() }
+          : {}),
+      }
+    : event.patientInfo;
 
   return {
     ...event,
+    ...(cleanedPatientName !== undefined ? { patientName: cleanedPatientName } : {}),
+    ...(cleanedPatientInfo !== undefined ? { patientInfo: cleanedPatientInfo } : {}),
     diagnoses: cleanedDiagnoses ?? event.diagnoses,
     medications: cleanedMedications ?? event.medications,
     metrics: cleanedMetrics ?? event.metrics,
     imagingResults: cleanedImagingResults ?? event.imagingResults,
+    vaccinations: cleanedVaccinations ?? event.vaccinations,
     ...(cleanedRecommendations ? { recommendations: cleanedRecommendations } : {}),
     advice: cleanedAdvice,
     notes: cleanedNotes,
@@ -1459,13 +1642,7 @@ export function mergeHealthEvents(
   // 3. Gộp chỉ số đo (Metrics) - Chuẩn hóa key để không trùng tên biến thể, bảo toàn giá trị gốc & đơn vị quy đổi
   const metricMap = new Map<string, HealthMetric>();
   for (const m of [...primary.metrics, ...secondary.metrics]) {
-    const key = resolveCanonicalMetricKey(m);
-    const current = metricMap.get(key);
-    if (!current) {
-      metricMap.set(key, m);
-    } else {
-      metricMap.set(key, mergeMetricRecord(current, m));
-    }
+    insertMetricIntoDedupMap(metricMap, m);
   }
 
   // 4. Gộp kết quả chẩn đoán hình ảnh (Imaging Results: Siêu âm, X-quang, CT, MRI, ECG...)
@@ -1512,6 +1689,12 @@ export function mergeHealthEvents(
         bp_mmHg: primary.physicalExam?.bp_mmHg || secondary.physicalExam?.bp_mmHg,
         pulse_bpm: primary.physicalExam?.pulse_bpm ?? secondary.physicalExam?.pulse_bpm,
         classification: primary.physicalExam?.classification || secondary.physicalExam?.classification,
+        ...(primary.physicalExam?.needsReview || secondary.physicalExam?.needsReview
+          ? {
+              needsReview: Boolean(primary.physicalExam?.needsReview || secondary.physicalExam?.needsReview),
+              reviewNote: primary.physicalExam?.reviewNote || secondary.physicalExam?.reviewNote,
+            }
+          : {}),
       }
     : undefined;
 
@@ -1617,8 +1800,31 @@ export function mergeHealthEvents(
     ...(secondary.recommendations || []),
   ]);
 
+  const mergedReviewedAt =
+    primary.reviewedAt && secondary.reviewedAt
+      ? primary.reviewedAt >= secondary.reviewedAt
+        ? primary.reviewedAt
+        : secondary.reviewedAt
+      : primary.reviewedAt || secondary.reviewedAt;
+
+  const finalPhysicalExam =
+    mergedPhysicalExam && mergedReviewedAt
+      ? (() => {
+          const { needsReview: _pnr, reviewNote: _prn, ...rest } = mergedPhysicalExam;
+          return rest;
+        })()
+      : mergedPhysicalExam;
+
+  const finalMetrics = Array.from(metricMap.values()).map((metric) => {
+    if (!mergedReviewedAt || (!metric.needsReview && !metric.reviewNote)) return metric;
+    const { needsReview: _mnr, reviewNote: _mrn, ...rest } = metric;
+    return rest;
+  });
+
+  const { needsReview: _evNr, reviewNote: _evRn, ...primaryWithoutReviewFlags } = primary;
+
   return cleanAndDeduplicateEventData({
-    ...primary,
+    ...(mergedReviewedAt ? primaryWithoutReviewFlags : primary),
     id: cleanExisting.id,
     sourceFileId: primary.sourceFileId || secondary.sourceFileId,
     sourceFileName: primary.sourceFileName || secondary.sourceFileName,
@@ -1631,12 +1837,15 @@ export function mergeHealthEvents(
     ...(mergedLabMetadata ? { labMetadata: mergedLabMetadata } : {}),
     ...(mergedVitals ? { vitals: mergedVitals } : {}),
     additionalSources: mergedSources.length > 1 ? mergedSources : primary.additionalSources,
-    physicalExam: mergedPhysicalExam,
+    physicalExam: finalPhysicalExam,
     diagnoses: mergedDiagnoses,
     medications: mergedMedications,
-    metrics: Array.from(metricMap.values()),
+    metrics: finalMetrics,
     imagingResults: Array.from(imgMap.values()),
-    vaccinations: primary.vaccinations?.length ? primary.vaccinations : secondary.vaccinations,
+    vaccinations:
+      primary.vaccinations?.length || secondary.vaccinations?.length
+        ? [...(primary.vaccinations || []), ...(secondary.vaccinations || [])]
+        : undefined,
     hospitalization: cleanHospitalizationRecord(primary.hospitalization) ||
       cleanHospitalizationRecord(secondary.hospitalization),
     ...(mergedExtractedData ? { extractedData: mergedExtractedData } : {}),
@@ -1647,6 +1856,7 @@ export function mergeHealthEvents(
     patientName: primary.patientName || secondary.patientName,
     patientBirthDate: primary.patientBirthDate || secondary.patientBirthDate,
     patientGender: primary.patientGender || secondary.patientGender,
+    ...(mergedReviewedAt ? { reviewedAt: mergedReviewedAt } : {}),
     recordedAt: now,
   });
 }
@@ -1981,5 +2191,6 @@ export function preserveOrganizedEventClinicalData(
     patientName: original.patientName || organized.patientName,
     patientBirthDate: original.patientBirthDate || organized.patientBirthDate,
     patientGender: original.patientGender || organized.patientGender,
+    ...(original.reviewedAt ? { reviewedAt: original.reviewedAt } : {}),
   });
 }

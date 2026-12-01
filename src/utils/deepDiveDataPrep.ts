@@ -1,5 +1,9 @@
 import type { HealthEvent, HealthMetric, HealthProfile, JsonValue } from '../types';
-import { classifyHealthMetricForDisplay, getHealthMetricStandardKey } from './healthMetricService';
+import {
+  classifyHealthMetricForDisplay,
+  formatUnifiedMetricForDisplay,
+  getHealthMetricStandardKey,
+} from './healthMetricService';
 import { sanitizeMetricName } from './healthRecordService';
 import {
   distillHealthEventForDisplay,
@@ -85,18 +89,20 @@ export function prepareDataForDeepDive(member: any, profile: any) {
         const isCore = isCoreIndicator(standardKey, cleanName);
 
         // Trong 3 năm gần nhất: giữ toàn bộ chỉ số đã khử trùng; trước 3 năm: giữ toàn bộ chỉ số bất thường thực sự và chỉ số cốt lõi
-        if (inFocus3Y || isAbnormal || isCore) {
+        if (inFocus3Y || isAbnormal || isCore || m.needsReview) {
+          const unified = formatUnifiedMetricForDisplay(m, resolvedGender);
+          const refOut = unified.primaryRefRangeText || m.refRange;
           return {
             name: cleanName,
             key: standardKey,
-            val: m.value,
-            unit: m.unit || '',
+            val: unified.valueText,
+            unit: unified.unitText,
             st,
-            ...(m.refRange ? { ref: m.refRange } : {}),
-            ...(m.secondaryValue !== undefined
+            ...(refOut ? { ref: refOut } : {}),
+            ...(m.needsReview
               ? {
-                  val2: m.secondaryValue,
-                  ...(m.secondaryUnit ? { unit2: m.secondaryUnit } : {}),
+                  needsReview: true,
+                  ...(m.reviewNote ? { reviewNote: m.reviewNote } : {}),
                 }
               : {}),
           };
@@ -137,7 +143,9 @@ export function prepareDataForDeepDive(member: any, profile: any) {
           .slice(0, 15)
           .map((v) => ({
             n: v.vaccineName.trim(),
+            ...(v.targetDisease ? { target: String(v.targetDisease).trim() } : {}),
             ...(v.doseNumber !== undefined ? { dose: v.doseNumber } : {}),
+            ...(v.lotNumber ? { lot: String(v.lotNumber).trim() } : {}),
             ...(v.administeredDate ? { d: v.administeredDate } : {}),
           }))
       : [];
@@ -172,6 +180,12 @@ export function prepareDataForDeepDive(member: any, profile: any) {
           ...(evt.physicalExam.bmi !== undefined ? { bmi: evt.physicalExam.bmi } : {}),
           ...(evt.physicalExam.pulse_bpm !== undefined ? { pulse: evt.physicalExam.pulse_bpm } : {}),
           ...(evt.physicalExam.classification ? { cls: evt.physicalExam.classification } : {}),
+          ...(evt.physicalExam.needsReview
+            ? {
+                needsReview: true,
+                ...(evt.physicalExam.reviewNote ? { reviewNote: evt.physicalExam.reviewNote } : {}),
+              }
+            : {}),
         }
       : undefined;
 
@@ -193,6 +207,12 @@ export function prepareDataForDeepDive(member: any, profile: any) {
       ...(distilled.notes ? { notes: distilled.notes } : {}),
       ...(distilled.followUpText ? { followUp: distilled.followUpText } : {}),
       ...(phys && Object.keys(phys).length > 0 ? { phys } : {}),
+      ...(evt.needsReview
+        ? {
+            needsReview: true,
+            ...(evt.reviewNote ? { reviewNote: evt.reviewNote } : {}),
+          }
+        : {}),
     };
   });
 
@@ -216,6 +236,11 @@ export function prepareDataForDeepDive(member: any, profile: any) {
           }))
       : [];
 
+  const reviewAlerts = sortedEvents
+    .filter((evt) => Boolean(evt.needsReview && evt.reviewNote))
+    .map((evt) => `${evt.date || 'N/A'} (${evt.title}): ${evt.reviewNote}`)
+    .slice(0, 10);
+
   return {
     p: { n: memberName, g: gender, b: birthDate },
     h: medicalHistory,
@@ -238,9 +263,14 @@ export function prepareDataForDeepDive(member: any, profile: any) {
               : [],
             ...(profile.summary.bloodType ? { bloodType: profile.summary.bloodType } : {}),
             nextFollowUp: profile.summary.nextFollowUp,
+            ...(Array.isArray(profile.summary.clinicalPendingItems) &&
+            profile.summary.clinicalPendingItems.length > 0
+              ? { clinicalPendingItems: profile.summary.clinicalPendingItems }
+              : {}),
           },
         }
       : {}),
+    ...(reviewAlerts.length > 0 ? { dataReviewAlerts: reviewAlerts } : {}),
     tm: prunedEvents,
   };
 }

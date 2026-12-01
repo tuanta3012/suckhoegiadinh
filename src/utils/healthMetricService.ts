@@ -1,5 +1,5 @@
 import type { HealthEvent, HealthMetric } from '../types';
-import { standardizeMetricKey } from './healthRecordService';
+import { sanitizeMetricCrossColumnLeak, standardizeMetricKey } from './healthRecordService';
 
 export const VITAL_HEIGHT_KEY = 'VITAL_HEIGHT';
 export const VITAL_WEIGHT_KEY = 'VITAL_WEIGHT';
@@ -91,12 +91,46 @@ const METRIC_DISPLAY_NAMES: Record<string, string> = {
   URINE_KET: 'Ketone niệu',
   URINE_NIT: 'Nitrit niệu',
   URINE_ASC: 'Ascorbic Acid niệu',
+  NRBC: 'Hồng cầu nhân (NRBC)',
+  NRBC_PCT: 'Hồng cầu nhân (NRBC %)',
+  EAG: 'Glucose máu TB ước tính (eAG)',
+  GLUCOSE_POSTPRANDIAL: 'Glucose sau ăn',
+  CHOL_HDL_RATIO: 'Tỷ lệ Cholesterol/HDL',
+  LDL_HDL_RATIO: 'Tỷ lệ LDL/HDL',
+  ALP: 'ALP (Phosphatase kiềm)',
+  PROCALCITONIN: 'Procalcitonin',
+  RETIC: 'Hồng cầu lưới (Retic)',
+  PT_COAG: 'PT (Đông máu)',
+  APTT: 'APTT',
+  INR: 'INR',
+  HIV_AG_AB: 'HIV Ag/Ab',
   AFP: 'AFP',
   CEA: 'CEA',
   CA_72_4: 'CA 72-4',
   CA_125: 'CA 125',
+  CA_15_3: 'CA 15-3',
   CA_19_9: 'CA 19-9',
   CYFRA_21_1: 'CYFRA 21-1',
+  IPTH: 'iPTH',
+  P_LCR: 'P-LCR',
+  RDW_SD: 'RDW-SD',
+  IG_PCT: 'IG%',
+  'IG_#': 'IG#',
+  'NEU_#': 'NEU#',
+  'LYM_#': 'LYM#',
+  'MONO_#': 'MONO#',
+  'EOS_#': 'EOS#',
+  'BASO_#': 'BASO#',
+  PSA_TOTAL: 'PSA toàn phần',
+  PSA_FREE: 'PSA tự do',
+  PSA_FREE_RATIO: 'Tỷ lệ Free/Total PSA',
+  T4: 'T4 toàn phần',
+  T3: 'T3 toàn phần',
+  PT_PCT: 'Tỷ lệ Prothrombin (%)',
+  TG_HDL_RATIO: 'Tỷ lệ Triglycerid/HDL',
+  URINE_CREATININE: 'Creatinin niệu',
+  URINE_URIC_ACID: 'Acid Uric niệu',
+  CREATININE_CLEARANCE: 'Độ thanh thải Creatinin',
   [VITAL_HEIGHT_KEY]: 'Chiều cao',
   [VITAL_WEIGHT_KEY]: 'Cân nặng',
   [VITAL_BP_KEY]: 'Huyết áp',
@@ -181,9 +215,9 @@ function normalizeMetricForChart(
     if (normalized === 'umol/l') return { value, unit: 'µmol/L' };
   }
 
-  if (standardKey === 'GLUCOSE') {
-    if (normalized === 'mmol/l') return { value: value * 18.0182, unit: 'mg/dL' };
-    if (normalized === 'mg/dl') return { value, unit: 'mg/dL' };
+  if (standardKey === 'GLUCOSE' || standardKey === 'EAG' || standardKey === 'GLUCOSE_POSTPRANDIAL') {
+    if (normalized === 'mg/dl') return { value: Number((value * 0.0555).toFixed(2)), unit: 'mmol/L' };
+    if (normalized === 'mmol/l') return { value, unit: 'mmol/L' };
   }
 
   if (
@@ -221,16 +255,14 @@ function normalizeMetricForChart(
     if (normalized === 'pmol/l') return { value, unit: 'pmol/L' };
   }
 
-  if (standardKey === 'WBC' && (normalized === '10^9/l' || normalized === 'g/l')) {
+  if (
+    (standardKey === 'WBC' || standardKey === 'PLT' || standardKey === 'NRBC' || standardKey.endsWith('_#')) &&
+    (normalized === '10^9/l' || normalized === '10^3/ul' || normalized === 'k/ul' || normalized === 'g/l')
+  ) {
     return { value, unit: '10⁹/L' };
   }
 
-  if (standardKey === 'HGB') {
-    if (normalized === 'g/dl') return { value: Number((value * 10).toFixed(1)), unit: 'g/L' };
-    if (normalized === 'g/l') return { value, unit: 'g/L' };
-  }
-
-  if (standardKey === 'ALBUMIN') {
+  if (standardKey === 'HGB' || standardKey === 'ALBUMIN' || standardKey === 'MCHC' || standardKey === 'PROTEIN_TOTAL') {
     if (normalized === 'g/dl') return { value: Number((value * 10).toFixed(1)), unit: 'g/L' };
     if (normalized === 'g/l') return { value, unit: 'g/L' };
   }
@@ -561,7 +593,7 @@ function normalizeClinicalMetricValue(
     if (source === 'mg/dl' && target === 'umol/l') return value * 88.4;
     if (source === 'umol/l' && target === 'mg/dl') return value / 88.4;
   }
-  if (standardKey === 'GLUCOSE') {
+  if (standardKey === 'GLUCOSE' || standardKey === 'EAG' || standardKey === 'GLUCOSE_POSTPRANDIAL') {
     if (source === 'mg/dl' && target === 'mmol/l') return value / 18.0182;
     if (source === 'mmol/l' && target === 'mg/dl') return value * 18.0182;
   }
@@ -602,7 +634,7 @@ function normalizeClinicalMetricValue(
     if ((source === 'pg/ml' && target === 'ng/l') || (source === 'ng/l' && target === 'pg/ml')) return value;
   }
   if (
-    (standardKey === 'WBC' || standardKey === 'PLT') &&
+    (standardKey === 'WBC' || standardKey === 'PLT' || standardKey === 'NRBC' || standardKey.endsWith('_#')) &&
     (source === '10^9/l' || source === '10^3/ul' || source === 'k/ul' || source === 'g/l') &&
     (target === '10^9/l' || target === '10^3/ul' || target === 'k/ul' || target === 'g/l')
   ) {
@@ -615,7 +647,7 @@ function normalizeClinicalMetricValue(
   ) {
     return value;
   }
-  if (standardKey === 'HGB' || standardKey === 'ALBUMIN' || standardKey === 'PROTEIN_TOTAL') {
+  if (standardKey === 'HGB' || standardKey === 'ALBUMIN' || standardKey === 'PROTEIN_TOTAL' || standardKey === 'MCHC') {
     if (source === 'g/dl' && target === 'g/l') return value * 10;
     if (source === 'g/l' && target === 'g/dl') return value / 10;
   }
@@ -727,15 +759,17 @@ export function getHealthMetricRangeStatus(
   }
 
   const rangeText = info.normalRangeText.trim().toLowerCase();
-  const hasLowerBound = !rangeText.startsWith('dưới') && info.minNormal !== undefined;
-  const hasUpperBound = !rangeText.startsWith('trên') && info.maxNormal !== undefined;
+  const hasLowerBound = !rangeText.startsWith('dưới') && !rangeText.startsWith('nhỏ hơn') && info.minNormal !== undefined;
+  const hasUpperBound = !rangeText.startsWith('trên') && !rangeText.startsWith('lớn hơn') && info.maxNormal !== undefined;
   if (standardKey === 'EGFR') {
     minimum = 90;
     maximum = Number.POSITIVE_INFINITY;
   }
 
-  if (hasLowerBound && value < minimum) return 'warning_low';
-  if (hasUpperBound && value > maximum) return 'warning_high';
+  const strictUpper = rangeText.startsWith('dưới') || rangeText.startsWith('nhỏ hơn');
+  const strictLower = rangeText.startsWith('trên') || rangeText.startsWith('lớn hơn');
+  if (hasLowerBound && (strictLower ? value <= minimum : value < minimum)) return 'warning_low';
+  if (hasUpperBound && (strictUpper ? value >= maximum : value > maximum)) return 'warning_high';
   return 'normal';
 }
 
@@ -1012,6 +1046,86 @@ export const HEALTH_METRIC_INFOS: Record<string, HealthMetricInfo> = {
     maxNormal: 107,
     unit: 'mmol/L',
   },
+  BILIRUBIN_TOTAL: {
+    name: 'Bilirubin toàn phần',
+    description: 'Sắc tố mật phản ánh chức năng lọc bài tiết của gan và tình trạng tan máu.',
+    normalRangeText: '5 - 21 µmol/L',
+    minNormal: 5,
+    maxNormal: 21,
+    unit: 'µmol/L',
+  },
+  BILIRUBIN_DIRECT: {
+    name: 'Bilirubin trực tiếp (Liên hợp)',
+    description: 'Bilirubin đã liên hợp tại gan; tăng cao khi tắc mật hoặc ứ mật.',
+    normalRangeText: 'Dưới 5 µmol/L',
+    minNormal: 0,
+    maxNormal: 5,
+    unit: 'µmol/L',
+  },
+  BILIRUBIN_INDIRECT: {
+    name: 'Bilirubin gián tiếp (Tự do)',
+    description: 'Bilirubin chưa liên hợp; tăng khi tan máu hoặc hội chứng chuyển hóa.',
+    normalRangeText: 'Dưới 16 µmol/L',
+    minNormal: 0,
+    maxNormal: 16,
+    unit: 'µmol/L',
+  },
+  ALBUMIN: {
+    name: 'Albumin huyết thanh',
+    description: 'Protein chủ yếu do gan tổng hợp, duy trì áp lực keo và vận chuyển chất.',
+    normalRangeText: '35 - 52 g/L',
+    minNormal: 35,
+    maxNormal: 52,
+    unit: 'g/L',
+  },
+  PROTEIN_TOTAL: {
+    name: 'Protein toàn phần',
+    description: 'Tổng hàm lượng protein trong huyết tương, đánh giá tình trạng dinh dưỡng và gan thận.',
+    normalRangeText: '60 - 80 g/L',
+    minNormal: 60,
+    maxNormal: 80,
+    unit: 'g/L',
+  },
+  A_G_RATIO: {
+    name: 'Tỷ lệ A/G (Albumin/Globulin)',
+    description: 'Đánh giá cân bằng giữa phân đoạn albumin và globulin trong huyết thanh.',
+    normalRangeText: '1.2 - 2.0',
+    minNormal: 1.2,
+    maxNormal: 2.0,
+    unit: '',
+  },
+  CHOL_HDL_RATIO: {
+    name: 'Tỷ lệ Cholesterol/HDL-C',
+    description: 'Chỉ số phân tầng nguy cơ tim mạch và xơ vữa mạch máu.',
+    normalRangeText: 'Dưới 4.5',
+    minNormal: 0,
+    maxNormal: 4.5,
+    unit: '',
+  },
+  LDL_HDL_RATIO: {
+    name: 'Tỷ lệ LDL-C/HDL-C',
+    description: 'Tỷ lệ giữa mỡ xấu và mỡ bảo vệ tim mạch.',
+    normalRangeText: 'Dưới 3.0',
+    minNormal: 0,
+    maxNormal: 3.0,
+    unit: '',
+  },
+  PSA_TOTAL: {
+    name: 'PSA toàn phần',
+    description: 'Kháng nguyên đặc hiệu tuyến tiền liệt; chỉ điểm tầm soát ở nam giới.',
+    normalRangeText: 'Dưới 4.0 ng/mL',
+    minNormal: 0,
+    maxNormal: 4.0,
+    unit: 'ng/mL',
+  },
+  PSA_FREE_RATIO: {
+    name: 'Tỷ lệ Free/Total PSA',
+    description: 'Tỷ lệ PSA tự do hỗ trợ phân biệt phì đại lành tính và nguy cơ ác tính.',
+    normalRangeText: 'Trên 20%',
+    minNormal: 20,
+    maxNormal: 100,
+    unit: '%',
+  },
 };
 
 export function getHealthMetricInfo(standardKey: string): HealthMetricInfo {
@@ -1033,11 +1147,11 @@ interface ParsedRefRange {
 }
 
 const PROTECTIVE_RANGE_LABEL_RE =
-  /^(?:dat(?:\s+nguong)?\s+bao\s+ve|du\s+khang\s+the|co\s+mien\s+dich|mien\s+dich|protective|immune|protected|co\s+bao\s+ve)\s*[:\-]?\s*(.+)$/i;
+  /^(?:dat(?:\s+nguong)?\s+bao\s+ve|du\s+khang\s+the|co\s+mien\s+dich|mien\s+dich|protective|immune|protected|co\s+bao\s+ve)[^:]*[:\-]\s*(.+)$/i;
 const NORMAL_RANGE_LABEL_RE =
-  /^(?:du|dat|binh thuong|toi uu|ly tuong|mong muon|am tinh|khong phan ung|normal|optimal|sufficient|desirable|negative|non[- ]?reactive)\s*[:\-]?\s*(.+)$/i;
+  /^(?:du|dat|binh thuong|toi uu|ly tuong|mong muon|am tinh|khong phan ung|normal|optimal|desirable|sufficient|negative|non[- ]?reactive)[^:]*[:\-]\s*(.+)$/i;
 const ABNORMAL_RANGE_LABEL_RE =
-  /^(?:thieu hut|thieu|khong du|chua du|bat thuong|cao|thap|ngo doc|nguy co|tien dai thao duong|dai thao duong|duong tinh|co phan ung|deficient|insufficient|inadequate|excess|high|low|toxic|abnormal|positive|reactive)\s*[:\-]/i;
+  /^(?:thieu hut|thieu|khong du|chua du|bat thuong|cao|thap|ngo doc|nguy co|tien dai thao duong|dai thao duong|roi loan|tang|duong tinh|co phan ung|borderline|prediabetes|diabetes|deficient|insufficient|inadequate|excess|high|low|toxic|abnormal|positive|reactive)[^:]*[:\-]/i;
 
 function normalizeRangeTextForLabelMatch(text: string): string {
   return text
@@ -1048,7 +1162,7 @@ function normalizeRangeTextForLabelMatch(text: string): string {
     .trim();
 }
 
-function extractPrimaryReferenceClause(
+export function extractPrimaryReferenceClause(
   refRange: string,
   gender?: 'male' | 'female' | 'other',
 ): string | undefined {
@@ -1058,7 +1172,7 @@ function extractPrimaryReferenceClause(
   // Split multi-band reference strings across newlines, semicolons, pipes, bullet/middots, or inline "Label:"
   const segments = trimmed
     .split(/[\r\n;|·]+/)
-    .flatMap((line) => line.split(/(?<=[\d\]\)])\s+(?=[A-Za-zÀ-ỹĐđ][^:\n]{0,28}:)/))
+    .flatMap((line) => line.split(/(?<=[\d\]\)])\s+(?=[A-Za-zÀ-ỹĐđ][^:\n]{0,36}:)/))
     .map((segment) => segment.trim())
     .filter(Boolean);
 
@@ -1069,6 +1183,9 @@ function extractPrimaryReferenceClause(
     const normalMatch = singleNorm.match(NORMAL_RANGE_LABEL_RE);
     if (normalMatch) return normalMatch[1].trim();
     if (ABNORMAL_RANGE_LABEL_RE.test(singleNorm)) return undefined;
+    // Handle parenthetical single-tier labels such as "Âm tính (< 1.0)"
+    const parenNormMatch = singleNorm.match(/^(?:am tinh|khong phan ung|negative|non[- ]?reactive)\s*\(\s*([^)]+)\s*\)$/i);
+    if (parenNormMatch) return parenNormMatch[1].trim();
     return trimmed;
   }
 
@@ -1372,12 +1489,12 @@ const EXPLICIT_ABNORMAL_STATUS_RE = /^(?:critical(?:_high|_low)?|warning(?:_high
 const EXPLICIT_CRITICAL_STATUS_RE = /^(?:critical(?:_high|_low)?)$/i;
 const EXPLICIT_NORMAL_STATUS_RE = /^(?:normal|ok|optimal|within_range|negative|neg|bình\s*thường|binh\s*thuong|âm\s*tính|am\s*tinh|ổn\s*định|on\s*dinh|đạt(?:\s+ngưỡng)?\s+bảo\s+vệ|dat(?:\s+nguong)?\s+bao\s+ve|n)$/i;
 
-const QUALITATIVE_ABNORMAL_VALUE_RE = /(?:dương\s*tính|duong\s*tinh|có\s*phát\s*hiện|co\s*phat\s*hien|có\s*phản\s*ứng|co\s*phan\s*ung|tìm\s*thấy|tim\s*thay|\bpositive\b|\breactive\b|^\s*\++\s*$)/i;
+const QUALITATIVE_ABNORMAL_VALUE_RE = /(?:dương\s*tính|duong\s*tinh|có\s*phát\s*hiện|co\s*phat\s*hien|có\s*phản\s*ứng|co\s*phan\s*ung|tìm\s*thấy|tim\s*thay|\bpositive\b|\breactive\b|^\s*\(?\s*[1-4]\s*\+\s*\)?\s*$|^\s*\++\s*$|^(?:trace|v[eế]t)\b)/i;
 const QUALITATIVE_NORMAL_VALUE_RE = /^(?:âm\s*tính(?:\s*\(\s*-\s*\))?|am\s*tinh(?:\s*\(\s*-\s*\))?|bình\s*thường|binh\s*thuong|không\s*phản\s*ứng|khong\s*phan\s*ung|không\s*phát\s*hiện|khong\s*phat\s*hien|không\s*thấy|khong\s*thay|không\s*tìm\s*thấy|khong\s*tim\s*thay|không\s*có|khong\s*co|ổn\s*định|on\s*dinh|đạt|dat|ít|it|vài|vai|hiếm|hiem|rải\s*rác|rai\s*rac|\(\s*-\s*\)|-|negative(?:\s*\(\s*-\s*\))?|non[- ]?reactive|normal|none|nil|absent|not\s*seen|not\s*detected|rare|few|occasional)$/i;
 const PHYSIOLOGICAL_MICROSCOPY_NAME_RE = /(?:tế\s*bào\s*thượng\s*bì|te\s*bao\s*thuong\s*bi|epithelial|chất\s*nhầy|chat\s*nhay|mucus|lactobacillus|trực\s*khuẩn\s*gram\s*dương|truc\s*khuan\s*gram\s*duong)/i;
 const SEMI_QUANT_PLUS_RE = /^\s*\(?\s*\++\s*\)?\s*$/;
 
-function parseMetricNumericWithOperator(
+export function parseMetricNumericWithOperator(
   rawValue: HealthMetric['value'],
 ): { num: number; op?: '<' | '<=' | '>' | '>=' } | undefined {
   if (typeof rawValue === 'number') {
@@ -1386,7 +1503,11 @@ function parseMetricNumericWithOperator(
   if (typeof rawValue !== 'string') return undefined;
   const trimmed = rawValue.trim();
   if (!trimmed) return undefined;
-  const match = trimmed.match(/^(<=|>=|<|>|≤|≥)?\s*(-?\d+(?:[.,]\d+)?)/);
+  // Semi-quantitative dipstick strings like "1+", "2+", "(1+)", "+" are qualitative, NOT numeric 1..4
+  if (/^\(?\s*[1-4]?\s*\+\s*\)?$/.test(trimmed) || /^(?:trace|v[eế]t)$/i.test(trimmed)) {
+    return undefined;
+  }
+  const match = trimmed.match(/^(<=|>=|<|>|≤|≥)?\s*(-?\d+(?:[.,]\d+)?)(?:\s+([a-zA-Zµμ/%^0-9]+(?:\/[a-zA-Zµμ0-9^]+)?))?$/);
   if (!match) return undefined;
   const num = Number(match[2].replace(',', '.'));
   if (!Number.isFinite(num)) return undefined;
@@ -1407,6 +1528,65 @@ function extractUnitFromClauseTail(tail: string): string {
   return candidate;
 }
 
+function inferUnitlessRefRangeUnit(
+  stdKey: string,
+  sampleNums: number[],
+  metric: HealthMetric,
+  fallbackTargetUnit: string,
+  gender?: 'male' | 'female' | 'other',
+): string {
+  const measuredUnit = (metric.unit || '').trim();
+  const targetUnit = (fallbackTargetUnit || measuredUnit).trim();
+  if (!measuredUnit || !targetUnit || normalizedUnit(measuredUnit) === normalizedUnit(targetUnit)) {
+    return targetUnit || measuredUnit;
+  }
+
+  const validNums = sampleNums.filter((n) => Number.isFinite(n) && n > 0);
+  if (validNums.length === 0) return targetUnit;
+  const representative = validNums[validNums.length - 1];
+
+  const catalogInfo = getHealthMetricInfo(stdKey);
+  const catalogMax = catalogInfo.maxNormal ?? (catalogInfo.minNormal ? catalogInfo.minNormal * 2 : undefined);
+  if (
+    catalogInfo.unit &&
+    normalizedUnit(catalogInfo.unit) === normalizedUnit(targetUnit) &&
+    catalogMax !== undefined &&
+    catalogMax > 0
+  ) {
+    const converted = normalizeClinicalMetricValue(stdKey, representative, measuredUnit, targetUnit);
+    if (converted !== undefined && converted > 0) {
+      const catalogMid =
+        catalogInfo.minNormal !== undefined && catalogInfo.maxNormal !== undefined
+          ? (catalogInfo.minNormal + catalogInfo.maxNormal) / 2
+          : catalogMax;
+      const rawDist = Math.abs(Math.log10(representative / Math.max(catalogMid, 0.01)));
+      const convDist = Math.abs(Math.log10(converted / Math.max(catalogMid, 0.01)));
+      if (convDist + 0.35 < rawDist) {
+        return measuredUnit;
+      }
+      return targetUnit;
+    }
+  }
+
+  if (
+    metric.secondaryValue !== undefined &&
+    metric.secondaryUnit &&
+    normalizedUnit(metric.secondaryUnit) === normalizedUnit(targetUnit)
+  ) {
+    const secParsed = parseMetricNumericWithOperator(metric.secondaryValue);
+    const priParsed = parseMetricNumericWithOperator(metric.value);
+    if (secParsed && priParsed && secParsed.num > 0 && priParsed.num > 0) {
+      const rawToSec = Math.abs(Math.log10(representative / secParsed.num));
+      const rawToPri = Math.abs(Math.log10(representative / priParsed.num));
+      if (rawToSec < rawToPri) {
+        return targetUnit;
+      }
+    }
+  }
+
+  return measuredUnit;
+}
+
 function evaluateRefRangeStatus(
   metric: HealthMetric,
   gender?: 'male' | 'female' | 'other',
@@ -1422,6 +1602,7 @@ function evaluateRefRangeStatus(
   if (!parsedPrimary) return undefined;
 
   const stdKey = getHealthMetricStandardKey(metric);
+  const canonicalTargetUnit = CANONICAL_DISPLAY_UNIT_BY_KEY[stdKey] || metric.secondaryUnit || '';
 
   const resolveComparableValue = (
     targetUnit: string,
@@ -1461,7 +1642,9 @@ function evaluateRefRangeStatus(
     const min = Number(betweenMatch[1]);
     const max = Number(betweenMatch[2]);
     if (Number.isFinite(min) && Number.isFinite(max) && min <= max) {
-      const clauseUnit = extractUnitFromClauseTail(betweenMatch[3] || '');
+      const clauseUnit =
+        extractUnitFromClauseTail(betweenMatch[3] || '') ||
+        inferUnitlessRefRangeUnit(stdKey, [min, max], metric, canonicalTargetUnit, gender);
       const comparable = resolveComparableValue(clauseUnit);
       if (!comparable) return undefined;
       if (comparable.op === '<' || comparable.op === '<=') {
@@ -1483,16 +1666,22 @@ function evaluateRefRangeStatus(
   if (upperMatch) {
     const max = Number(upperMatch[2]);
     if (Number.isFinite(max)) {
-      const clauseUnit = extractUnitFromClauseTail(upperMatch[3] || '');
+      const clauseUnit =
+        extractUnitFromClauseTail(upperMatch[3] || '') ||
+        inferUnitlessRefRangeUnit(stdKey, [max], metric, canonicalTargetUnit, gender);
       const comparable = resolveComparableValue(clauseUnit);
       if (!comparable) return undefined;
-      if (comparable.op === '<' || comparable.op === '<=') {
+      const isStrictUpper = upperMatch[1].toLowerCase() === '<' || /^(?:dưới|nhỏ hơn)$/i.test(upperMatch[1]);
+      if (comparable.op === '<') {
         return comparable.num <= max ? 'normal' : undefined;
+      }
+      if (comparable.op === '<=') {
+        return (isStrictUpper ? comparable.num < max : comparable.num <= max) ? 'normal' : undefined;
       }
       if (comparable.op === '>' || comparable.op === '>=') {
         return comparable.num >= max ? 'warning_high' : undefined;
       }
-      return comparable.num > max ? 'warning_high' : 'normal';
+      return (isStrictUpper ? comparable.num >= max : comparable.num > max) ? 'warning_high' : 'normal';
     }
   }
 
@@ -1500,16 +1689,22 @@ function evaluateRefRangeStatus(
   if (lowerMatch) {
     const min = Number(lowerMatch[2]);
     if (Number.isFinite(min)) {
-      const clauseUnit = extractUnitFromClauseTail(lowerMatch[3] || '');
+      const clauseUnit =
+        extractUnitFromClauseTail(lowerMatch[3] || '') ||
+        inferUnitlessRefRangeUnit(stdKey, [min], metric, canonicalTargetUnit, gender);
       const comparable = resolveComparableValue(clauseUnit);
       if (!comparable) return undefined;
-      if (comparable.op === '>' || comparable.op === '>=') {
+      const isStrictLower = lowerMatch[1].toLowerCase() === '>' || /^(?:trên|lớn hơn)$/i.test(lowerMatch[1]);
+      if (comparable.op === '>') {
         return comparable.num >= min ? 'normal' : undefined;
+      }
+      if (comparable.op === '>=') {
+        return (isStrictLower ? comparable.num > min : comparable.num >= min) ? 'normal' : undefined;
       }
       if (comparable.op === '<' || comparable.op === '<=') {
         return comparable.num <= min ? 'warning_low' : undefined;
       }
-      return comparable.num < min ? 'warning_low' : 'normal';
+      return (isStrictLower ? comparable.num <= min : comparable.num < min) ? 'warning_low' : 'normal';
     }
   }
 
@@ -1754,7 +1949,223 @@ const METRIC_BASIC_DESCRIPTIONS: Record<string, string> = {
     'Tỷ trọng nước tiểu (SG) phản ánh khả năng cô đặc nước tiểu của thận và tình trạng đủ nước của cơ thể. Tỷ trọng tăng cao thường do uống ít nước; tỷ trọng thấp kéo dài có thể liên quan uống nhiều nước hoặc chức năng cô đặc thận.',
   URINE_PH:
     'Độ pH nước tiểu đo tính axit hay kiềm của nước tiểu. pH thay đổi theo chế độ ăn, tình trạng nhiễm trùng đường tiểu hoặc xu hướng hình thành một số loại sỏi thận.',
+  NRBC:
+    'Hồng cầu nhân (NRBC) là hồng cầu non thường chỉ xuất hiện ở tủy xương. Ở người trưởng thành bình thường gần như bằng 0; tăng lên gợi ý tủy xương đang tăng tạo máu bù trừ hoặc cần bác sĩ huyết học đối chiếu thêm với tổng phân tích tế bào máu.',
 };
+
+const CANONICAL_DISPLAY_UNIT_BY_KEY: Record<string, string> = {
+  GLUCOSE: 'mmol/L',
+  EAG: 'mmol/L',
+  GLUCOSE_POSTPRANDIAL: 'mmol/L',
+  CHOLESTEROL: 'mmol/L',
+  HDL_C: 'mmol/L',
+  LDL_C: 'mmol/L',
+  NON_HDL_C: 'mmol/L',
+  TRIGLYCERID: 'mmol/L',
+  UREA: 'mmol/L',
+  CALCIUM: 'mmol/L',
+  CA_ION: 'mmol/L',
+  NA: 'mmol/L',
+  K: 'mmol/L',
+  CL: 'mmol/L',
+  CREATININ: 'µmol/L',
+  ACID_URIC: 'µmol/L',
+  BILIRUBIN_TOTAL: 'µmol/L',
+  BILIRUBIN_DIRECT: 'µmol/L',
+  BILIRUBIN_INDIRECT: 'µmol/L',
+  HGB: 'g/L',
+  ALBUMIN: 'g/L',
+  PROTEIN_TOTAL: 'g/L',
+  MCHC: 'g/L',
+  MCH: 'pg',
+  MCV: 'fL',
+  MPV: 'fL',
+  FT4: 'pmol/L',
+  FT3: 'pmol/L',
+  TSH: 'mIU/L',
+  HBSAB: 'mIU/mL',
+  VITAMIN_D: 'ng/mL',
+  WBC: '10⁹/L',
+  PLT: '10⁹/L',
+  NRBC: '10⁹/L',
+  'NEU_#': '10⁹/L',
+  'LYM_#': '10⁹/L',
+  'MONO_#': '10⁹/L',
+  'EOS_#': '10⁹/L',
+  'BASO_#': '10⁹/L',
+  'IG_#': '10⁹/L',
+  RBC: '10¹²/L',
+  HBA1C: '%',
+  HCT: '%',
+  PCT: '%',
+  RDW_CV: '%',
+  NRBC_PCT: '%',
+  NEU_PCT: '%',
+  LYM_PCT: '%',
+  MONO_PCT: '%',
+  EOS_PCT: '%',
+  BASO_PCT: '%',
+  IG_PCT: '%',
+};
+
+function formatNumericWithPrecision(value: number, standardKey: string, unit: string): string {
+  const lowerUnit = normalizedUnit(unit);
+  if (lowerUnit === 'umol/l' && (standardKey === 'CREATININ' || standardKey === 'ACID_URIC')) {
+    return Number.isInteger(value) ? String(value) : String(Number(value.toFixed(1)));
+  }
+  if (lowerUnit === 'g/l') {
+    return Number.isInteger(value) ? String(value) : String(Number(value.toFixed(1)));
+  }
+  if (lowerUnit === 'mmol/l' || lowerUnit === 'pmol/l' || lowerUnit === 'ng/ml') {
+    return String(Number(value.toFixed(2)));
+  }
+  return String(Number(value.toFixed(2)));
+}
+
+function prettifySingleDisplayUnit(rawUnit: string, stdKey: string): string {
+  const target = CANONICAL_DISPLAY_UNIT_BY_KEY[stdKey];
+  const cleanRaw = rawUnit.trim();
+  if (!cleanRaw) return target || '';
+  const norm = normalizedUnit(cleanRaw);
+  if (target) {
+    const targetNorm = normalizedUnit(target);
+    if (norm === targetNorm) return target;
+    if (
+      (stdKey === 'WBC' || stdKey === 'PLT' || stdKey === 'NRBC' || stdKey.endsWith('_#')) &&
+      (norm === '10^9/l' || norm === '10^3/ul' || norm === 'k/ul' || norm === 'g/l')
+    ) {
+      return '10⁹/L';
+    }
+    if (stdKey === 'RBC' && (norm === 't/l' || norm === '10^12/l' || norm === '10^6/ul' || norm === 'm/ul')) {
+      return '10¹²/L';
+    }
+    if (stdKey === 'TSH' && (norm === 'uiu/ml' || norm === 'miu/l' || norm === 'mui/l' || norm === 'uui/ml')) {
+      return 'mIU/L';
+    }
+    if (stdKey === 'HBSAB' && (norm === 'iu/l' || norm === 'miu/ml')) {
+      return 'mIU/mL';
+    }
+    if ((stdKey === 'NA' || stdKey === 'K' || stdKey === 'CL') && (norm === 'meq/l' || norm === 'mmol/l')) {
+      return 'mmol/L';
+    }
+  }
+  return cleanRaw
+    .replace(/10\^9\/[lL]/g, '10⁹/L')
+    .replace(/10\^12\/[lL]/g, '10¹²/L')
+    .replace(/10\^3\/[uµ]L/gi, '10⁹/L')
+    .replace(/10\^6\/[uµ]L/gi, '10¹²/L');
+}
+
+export interface UnifiedMetricDisplay {
+  valueText: string;
+  unitText: string;
+  primaryRefRangeText?: string;
+  rawDetailText?: string;
+}
+
+/**
+ * Chuẩn hóa hiển thị 1 đơn vị đo chính + 1 khoảng tham chiếu bình thường chính cho giao diện và AI.
+ * Luôn giữ nguyên dữ liệu gốc trong JSON nguồn và tóm tắt phần gốc ở `rawDetailText` khi cần đối chiếu.
+ */
+export function formatUnifiedMetricForDisplay(
+  metric: HealthMetric,
+  gender?: 'male' | 'female' | 'other',
+): UnifiedMetricDisplay {
+  const sanitized = sanitizeMetricCrossColumnLeak(metric);
+  const stdKey = getHealthMetricStandardKey(sanitized);
+  const canonicalUnit = CANONICAL_DISPLAY_UNIT_BY_KEY[stdKey];
+
+  let valueText = String(sanitized.value ?? '').trim();
+  let unitText = prettifySingleDisplayUnit(sanitized.unit || '', stdKey);
+  const parsedPrimary = parseMetricNumericWithOperator(sanitized.value);
+
+  if (parsedPrimary && canonicalUnit && sanitized.unit) {
+    const sourceNorm = normalizedUnit(sanitized.unit);
+    const targetNorm = normalizedUnit(canonicalUnit);
+    if (sourceNorm !== targetNorm) {
+      const converted = normalizeClinicalMetricValue(stdKey, parsedPrimary.num, sanitized.unit, canonicalUnit);
+      if (converted !== undefined) {
+        const prefix = parsedPrimary.op ? `${parsedPrimary.op} ` : '';
+        valueText = `${prefix}${formatNumericWithPrecision(converted, stdKey, canonicalUnit)}`;
+        unitText = canonicalUnit;
+      }
+    }
+  } else if (!unitText && canonicalUnit && parsedPrimary) {
+    unitText = canonicalUnit;
+  }
+
+  let primaryRefRangeText: string | undefined;
+  if (sanitized.refRange && typeof sanitized.refRange === 'string') {
+    const primaryClause = extractPrimaryReferenceClause(sanitized.refRange, gender);
+    if (primaryClause) {
+      const stripped = stripOuterRefParentheses(primaryClause).replace(/\s+/g, ' ').trim();
+      const normalizedNumbers = stripped.replace(/,/g, '.');
+      const betweenMatch = normalizedNumbers.match(/^(-?\d+(?:\.\d+)?)\s*(?:-|–|~|to|đến)\s*(-?\d+(?:\.\d+)?)(.*)$/i);
+      const upperMatch = normalizedNumbers.match(/^(<=|<|≤|dưới|nhỏ hơn)\s*(-?\d+(?:\.\d+)?)(.*)$/i);
+      const lowerMatch = normalizedNumbers.match(/^(>=|>|≥|trên|lớn hơn)\s*(-?\d+(?:\.\d+)?)(.*)$/i);
+
+      const convertRefNumber = (
+        rawNumStr: string,
+        clauseTail: string,
+        groupNums: number[],
+      ): string => {
+        const clauseUnit = extractUnitFromClauseTail(clauseTail);
+        const targetUnit = unitText || canonicalUnit || '';
+        const sourceUnit =
+          clauseUnit ||
+          inferUnitlessRefRangeUnit(stdKey, groupNums, sanitized, targetUnit, gender);
+        if (sourceUnit && targetUnit && normalizedUnit(sourceUnit) !== normalizedUnit(targetUnit)) {
+          const conv = normalizeClinicalMetricValue(stdKey, Number(rawNumStr), sourceUnit, targetUnit);
+          if (conv !== undefined) {
+            return formatNumericWithPrecision(conv, stdKey, targetUnit);
+          }
+        }
+        return rawNumStr;
+      };
+
+      if (betweenMatch) {
+        const groupNums = [Number(betweenMatch[1]), Number(betweenMatch[2])];
+        const minStr = convertRefNumber(betweenMatch[1], betweenMatch[3] || '', groupNums);
+        const maxStr = convertRefNumber(betweenMatch[2], betweenMatch[3] || '', groupNums);
+        primaryRefRangeText = `${minStr} - ${maxStr}`;
+      } else if (upperMatch) {
+        const op = /^dưới|nhỏ hơn$/i.test(upperMatch[1]) ? '<' : upperMatch[1].replace('≤', '<=');
+        const maxStr = convertRefNumber(upperMatch[2], upperMatch[3] || '', [Number(upperMatch[2])]);
+        primaryRefRangeText = `${op} ${maxStr}`;
+      } else if (lowerMatch) {
+        const op = /^trên|lớn hơn$/i.test(lowerMatch[1]) ? '>' : lowerMatch[1].replace('≥', '>=');
+        const minStr = convertRefNumber(lowerMatch[2], lowerMatch[3] || '', [Number(lowerMatch[2])]);
+        primaryRefRangeText = `${op} ${minStr}`;
+      } else {
+        // Qualitative primary reference e.g. "Âm tính", "Không phản ứng", "1.005 - 1.030"
+        primaryRefRangeText = stripped
+          .replace(/\s*\([^)]*(?:nam|nữ|male|female)[^)]*\)\s*/gi, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+      }
+    }
+  }
+
+  const rawParts: string[] = [];
+  const origPrimary = `${sanitized.value}${sanitized.unit ? ` ${sanitized.unit}` : ''}`.trim();
+  const displayPrimary = `${valueText}${unitText ? ` ${unitText}` : ''}`.trim();
+  if (origPrimary && origPrimary !== displayPrimary) {
+    rawParts.push(`Gốc: ${origPrimary}`);
+  }
+  if (sanitized.secondaryValue !== undefined && sanitized.secondaryValue !== '') {
+    rawParts.push(`Quy đổi trên phiếu: ${sanitized.secondaryValue}${sanitized.secondaryUnit ? ` ${sanitized.secondaryUnit}` : ''}`);
+  }
+  if (sanitized.refRange && sanitized.refRange.trim() !== (primaryRefRangeText || '')) {
+    rawParts.push(`Tham chiếu phiếu: ${sanitized.refRange.trim()}`);
+  }
+
+  return {
+    valueText,
+    unitText,
+    ...(primaryRefRangeText ? { primaryRefRangeText } : {}),
+    ...(rawParts.length > 0 ? { rawDetailText: rawParts.join(' · ') } : {}),
+  };
+}
 
 function clampWords(text: string, maxWords: number = 100): string {
   const words = text.trim().split(/\s+/).filter(Boolean);
@@ -1782,6 +2193,12 @@ const METRIC_OVERVIEW_DESCRIPTIONS: Record<string, string> = {
   URINE_RBC_SED: 'Đếm hồng cầu lắng cặn phát hiện chảy máu đường tiết niệu.',
   URINE_SG: 'Đánh giá khả năng cô đặc nước tiểu và mức độ đủ nước.',
   URINE_PH: 'Đo độ axit kiềm nước tiểu, hỗ trợ theo dõi sỏi thận.',
+  EAG: 'Glucose máu trung bình 2–3 tháng ước lượng quy đổi từ HbA1c.',
+  NRBC_PCT: 'Tỷ lệ hồng cầu nhân (NRBC) trên tổng tế bào có nhân ngoại vi.',
+  IG_PCT: 'Tỷ lệ bạch cầu hạt chưa trưởng thành, gợi ý đáp ứng tủy xương.',
+  'IG_#': 'Số lượng tuyệt đối bạch cầu hạt chưa trưởng thành trong máu.',
+  CHOL_HDL_RATIO: 'Tỷ lệ Cholesterol toàn phần/HDL giúp đánh giá nguy cơ tim mạch.',
+  PROCALCITONIN: 'Chỉ dấu nhạy bén giúp đánh giá tình trạng nhiễm khuẩn nặng.',
 };
 
 export function getHealthMetricOverviewDescription(

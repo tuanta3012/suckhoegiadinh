@@ -23,6 +23,8 @@ export interface PhysicalExam {
   bp_mmHg?: string;
   pulse_bpm?: number;
   classification?: string;
+  needsReview?: boolean;
+  reviewNote?: string;
 }
 
 export interface PatientMetadata {
@@ -62,6 +64,8 @@ export interface HealthMetric {
   status?: 'normal' | 'optimal' | 'warning_high' | 'warning_low' | 'critical_high' | 'critical_low' | string;
   interpretationNote?: string;
   needsAttention?: boolean;
+  needsReview?: boolean;
+  reviewNote?: string;
 }
 
 export interface Medication {
@@ -129,6 +133,9 @@ export interface HealthEvent {
   patientBirthDate?: string;
   patientGender?: 'male' | 'female' | 'other' | string;
   extractedData?: Record<string, JsonValue>;
+  needsReview?: boolean;
+  reviewNote?: string;
+  reviewedAt?: string;
   recordedAt: string;
 }
 
@@ -138,6 +145,7 @@ export interface HealthSource {
   mimeType: string;
   uploadedAt: string;
   status: 'pending' | 'processed';
+  needsSync?: boolean;
   subjectStatus?: 'unresolved';
   digitizedAt?: string;
   restoredAt?: string;
@@ -186,6 +194,7 @@ export interface HealthSummary {
   latestExtractedData?: Record<string, HealthSummaryExtractedEntry>;
   bloodType?: string;
   nextFollowUp?: string;
+  clinicalPendingItems?: string[];
   narrative?: string;
   menstrualCycleSummary?: MenstrualCycleSummary;
 }

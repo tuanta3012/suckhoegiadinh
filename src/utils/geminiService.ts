@@ -20,8 +20,9 @@ import {
   classifyHealthEventType,
   cleanHospitalizationRecord,
 } from './healthEventType';
-import { sleep } from './healthRecordService';
-import { summarizeTimeline } from './healthProfile';
+import { sanitizeMetricCrossColumnLeak, sleep } from './healthRecordService';
+import { auditProfileAnomalies, summarizeTimeline } from './healthProfile';
+import { sanitizeOcrPatientName } from './ocrSubjectRouting';
 import { getFirebaseIdToken } from './googleDriveService';
 import { createApiRequestId } from './apiRequestId';
 import { getSharedGeminiKeysForRequest } from './geminiSharedResources';
@@ -138,15 +139,17 @@ function compactProfileForDeepDive(profile: HealthProfile): HealthProfile {
             : undefined,
         }))
     : [];
+  const auditedTimeline =
+    timeline.length > 0 ? auditProfileAnomalies(timeline, profile?.member) : [];
   const computedSummary =
-    timeline.length > 0
-      ? summarizeTimeline(timeline, profile?.summary?.narrative)
+    auditedTimeline.length > 0
+      ? summarizeTimeline(auditedTimeline, profile?.summary?.narrative, profile?.member)
       : undefined;
   return {
     schemaVersion: profile?.schemaVersion || 2,
     member: profile?.member,
     medicalHistory: profile?.medicalHistory,
-    timeline,
+    timeline: auditedTimeline,
     sources: [],
     summary: {
       latestEventDate: computedSummary?.latestEventDate ?? profile?.summary?.latestEventDate,
@@ -160,6 +163,11 @@ function compactProfileForDeepDive(profile: HealthProfile): HealthProfile {
       ...(computedSummary?.bloodType || profile?.summary?.bloodType
         ? { bloodType: computedSummary?.bloodType ?? profile?.summary?.bloodType }
         : {}),
+      ...(computedSummary?.clinicalPendingItems?.length
+        ? { clinicalPendingItems: computedSummary.clinicalPendingItems }
+        : profile?.summary?.clinicalPendingItems?.length
+          ? { clinicalPendingItems: profile.summary.clinicalPendingItems }
+          : {}),
       nextFollowUp: computedSummary?.nextFollowUp ?? profile?.summary?.nextFollowUp,
     },
     createdAt: profile?.createdAt || '',
@@ -231,7 +239,7 @@ function compactProfileForAssistant(profile: HealthProfile): HealthProfile {
   }));
   const computedSummary =
     sortedTimeline.length > 0
-      ? summarizeTimeline(sortedTimeline, profile?.summary?.narrative)
+      ? summarizeTimeline(sortedTimeline, profile?.summary?.narrative, profile?.member)
       : undefined;
   return {
     schemaVersion: profile?.schemaVersion || 2,
@@ -251,6 +259,11 @@ function compactProfileForAssistant(profile: HealthProfile): HealthProfile {
       ...(computedSummary?.bloodType || profile?.summary?.bloodType
         ? { bloodType: computedSummary?.bloodType ?? profile?.summary?.bloodType }
         : {}),
+      ...(computedSummary?.clinicalPendingItems?.length
+        ? { clinicalPendingItems: computedSummary.clinicalPendingItems }
+        : profile?.summary?.clinicalPendingItems?.length
+          ? { clinicalPendingItems: profile.summary.clinicalPendingItems }
+          : {}),
       ...(profile?.summary?.menstrualCycleSummary ? { menstrualCycleSummary: profile.summary.menstrualCycleSummary } : {}),
       nextFollowUp: computedSummary?.nextFollowUp ?? profile?.summary?.nextFollowUp,
     },
@@ -1636,7 +1649,7 @@ function normalizeExtractedEvent(value: Record<string, unknown>, fileName?: stri
             : undefined;
         const category = optionalString(item.category);
         const interpretationNote = optionalString(item.interpretationNote);
-        const metricOut: HealthMetric = {
+        const metricOut: HealthMetric = sanitizeMetricCrossColumnLeak({
           ...(category ? { category } : {}),
           name: item.name.trim(),
           standardKey: optionalString(item.standardKey),
@@ -1648,7 +1661,7 @@ function normalizeExtractedEvent(value: Record<string, unknown>, fileName?: stri
           status: optionalString(item.status),
           ...(interpretationNote ? { interpretationNote } : {}),
           ...(typeof item.needsAttention === 'boolean' ? { needsAttention: item.needsAttention } : {}),
-        };
+        });
         return [metricOut];
       })
     : [];
@@ -1698,9 +1711,13 @@ function normalizeExtractedEvent(value: Record<string, unknown>, fileName?: stri
       ? rawPhysicalExam
       : undefined;
 
+  const rawPatientInfoName = optionalString(value.patientInfo && isRecord(value.patientInfo) ? value.patientInfo.name : undefined);
+  const cleanedPatientInfoName = rawPatientInfoName
+    ? sanitizeOcrPatientName(rawPatientInfoName) || rawPatientInfoName
+    : undefined;
   const patientInfo: PatientMetadata | undefined = isRecord(value.patientInfo)
     ? {
-        ...(optionalString(value.patientInfo.name) ? { name: optionalString(value.patientInfo.name) } : {}),
+        ...(cleanedPatientInfoName ? { name: cleanedPatientInfoName } : {}),
         ...(optionalString(value.patientInfo.birthDate) ? { birthDate: optionalString(value.patientInfo.birthDate) } : {}),
         ...(optionalString(value.patientInfo.gender) ? { gender: optionalString(value.patientInfo.gender) } : {}),
         ...(optionalString(value.patientInfo.fileId) ? { fileId: optionalString(value.patientInfo.fileId) } : {}),

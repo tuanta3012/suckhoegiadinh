@@ -241,6 +241,8 @@ export function RawFilesManagerModal({
               : 'OCR bị gián đoạn — cần chạy lại';
         } else if (source.status === 'processed' && !hasLinkedEvent && !isDeletedRaw) {
           errorHint = 'Đã đọc OCR nhưng chưa gắn vào dòng thời gian';
+        } else if (source.needsSync && (source.processedPages ?? 0) === 0) {
+          errorHint = 'Cần đồng bộ OCR (chưa xử lý trang nào)';
         } else if (source.status !== 'processed') {
           errorHint = 'Chưa hoàn tất số hóa OCR';
         }
@@ -727,7 +729,9 @@ export function RawFilesManagerModal({
                         : isErrorOrPending
                           ? source.subjectStatus === 'unresolved'
                             ? 'Chưa rõ chủ thể'
-                            : `Chờ ${processedPages}/${totalPages}`
+                            : source.needsSync && processedPages === 0
+                              ? 'Cần đồng bộ'
+                              : `Chờ ${processedPages}/${totalPages}`
                           : `Xong ${processedPages}/${totalPages}`}
                     </span>
                   </div>

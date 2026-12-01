@@ -35,6 +35,9 @@ const UNKNOWN_SUBJECT_LABELS = new Set([
 export function sanitizeOcrPatientName(value?: string): string {
   if (!value || typeof value !== 'string') return '';
   let cleaned = value
+    .normalize('NFD')
+    .replace(/[\u0900-\u097F\u0980-\u0EFF\u200B-\u200F\uFEFF]/g, '')
+    .normalize('NFC')
     .replace(/[\r\n\t]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();

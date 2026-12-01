@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { FamilyMember, HealthEvent, HealthProfile } from '../types';
 import {
   addHealthSource,
+  auditProfileAnomalies,
   canDeleteRawSource,
   createHealthProfile,
   digitizeHealthSource,
@@ -10,8 +11,12 @@ import {
   mergeFamilyMemberTombstones,
   mergeFamilyMembers,
   mergeHealthProfiles,
+  normalizeProfileSources,
   parseHealthProfile,
+  summarizeTimeline,
+  updateTimelineEventInProfile,
 } from './healthProfile';
+import { extractEventReviewAlerts } from '../components/TimelineEventEditModal';
 
 const member: FamilyMember = {
   id: 'member-1',
@@ -797,7 +802,338 @@ describe('health profile', () => {
     expect(reparsed.cycles).toBeUndefined();
     expect(reparsed.summary.menstrualCycleSummary).toBeUndefined();
   });
+
+  it('normalizes sources by removing relocated entries, deduplicating by fileHash, and marking pending items needsSync', () => {
+    const { sources, deletedSources } = normalizeProfileSources(
+      [
+        {
+          driveFileId: 'relocated-1',
+          fileName: 'father-lab.pdf',
+          mimeType: 'application/pdf',
+          uploadedAt: '2026-01-05T00:00:00.000Z',
+          status: 'pending',
+          relocatedToMemberId: 'member-2',
+        },
+        {
+          driveFileId: 'dup-hash-raw',
+          fileName: 'chi-lab-copy.pdf',
+          mimeType: 'application/pdf',
+          uploadedAt: '2026-02-07T08:00:00.000Z',
+          status: 'pending',
+          processedPages: 0,
+          fileHash: 'abc123def456',
+        },
+        {
+          driveFileId: 'dup-hash-processed',
+          fileName: 'chi-lab.pdf',
+          mimeType: 'application/pdf',
+          uploadedAt: '2026-02-07T08:05:00.000Z',
+          status: 'processed',
+          digitizedAt: '2026-02-07T09:00:00.000Z',
+          processedPages: 4,
+          fileHash: 'ABC123DEF456',
+        },
+        {
+          driveFileId: 'pending-owned',
+          fileName: 'pending-scan.jpg',
+          mimeType: 'image/jpeg',
+          uploadedAt: '2026-02-10T08:00:00.000Z',
+          status: 'pending',
+          processedPages: 0,
+        },
+      ],
+      'member-1',
+      undefined,
+      '2026-02-11T00:00:00.000Z',
+    );
+
+    expect(sources.map((s) => s.driveFileId)).toEqual(['dup-hash-processed', 'pending-owned']);
+    expect(sources[0].needsSync).toBeUndefined();
+    expect(sources[0].sourceContributions?.[0]?.fileName).toBe('chi-lab-copy.pdf');
+    expect(sources[1].needsSync).toBe(true);
+    expect(deletedSources.map((d) => d.id)).toEqual(
+      expect.arrayContaining(['relocated-1', 'dup-hash-raw']),
+    );
+  });
+
+  it('audits DOB/gender mismatches, weight outliers, OCR Unicode debris, and transient lab spikes without overwriting raw values', () => {
+    const owner: FamilyMember = {
+      ...member,
+      name: 'Trương Anh Tuấn',
+      gender: 'male',
+      birthDate: '1978-05-12',
+    };
+    const audited = auditProfileAnomalies(
+      [
+        {
+          ...event,
+          id: 'evt-1',
+          date: '2024-05-01',
+          patientName: 'Trương Anh Tuấnॣ',
+          patientBirthDate: '1978-05-12',
+          patientGender: 'Nam',
+          physicalExam: { weight_kg: 61, height_cm: 170 },
+          metrics: [{ name: 'Acid Uric', value: 380, unit: 'µmol/L', refRange: '202 - 416' }],
+        },
+        {
+          ...event,
+          id: 'evt-2',
+          date: '2025-06-08',
+          patientBirthDate: '1979-05-12',
+          physicalExam: { weight_kg: 51, height_cm: 170 },
+          metrics: [{ name: 'Acid Uric', value: 933.88, unit: 'µmol/L', refRange: '202 - 416' }],
+        },
+        {
+          ...event,
+          id: 'evt-3',
+          date: '2025-06-20',
+          physicalExam: { weight_kg: 62, height_cm: 170 },
+          metrics: [{ name: 'Acid Uric', value: 390, unit: 'µmol/L', refRange: '202 - 416' }],
+        },
+      ],
+      owner,
+    );
+
+    expect(audited[0].patientName).toBe('Trương Anh Tuấn');
+    expect(audited[1].needsReview).toBe(true);
+    expect(audited[1].reviewNote).toContain('Năm sinh');
+    expect(audited[1].reviewNote).toContain('Cân nặng (51 kg)');
+    expect(audited[1].physicalExam?.weight_kg).toBe(51);
+    expect(audited[1].physicalExam?.needsReview).toBe(true);
+    expect(audited[1].metrics[0].value).toBe(933.88);
+    expect(audited[1].metrics[0].needsReview).toBe(true);
+  });
+
+  it('drops superseded nextFollowUp dates and extracts pending biopsy, empty prescription, and overdue repeat recommendations', () => {
+    const summary = summarizeTimeline(
+      [
+        {
+          ...event,
+          id: 'evt-old-followup',
+          date: '2024-06-01',
+          title: 'Nội soi dạ dày đại tràng',
+          diagnoses: ['Polyp đại tràng sigma'],
+          medications: [],
+          metrics: [],
+          advice: 'Chờ kết quả giải phẫu bệnh sau 7 ngày.',
+          nextFollowUp: '2024-06-15',
+        },
+        {
+          ...event,
+          id: 'evt-empty-rx',
+          type: 'prescription',
+          date: '2025-05-15',
+          title: 'Đơn thuốc ngoại trú',
+          diagnoses: ['Viêm dạ dày'],
+          medications: [],
+          metrics: [],
+        },
+        {
+          ...event,
+          id: 'evt-latest',
+          date: '2026-02-07',
+          title: 'Khám tổng quát',
+          diagnoses: ['Thiếu hụt kháng thể Viêm gan B'],
+          medications: [],
+          metrics: [{ name: 'HbA1c', value: 5.7, unit: '%', refRange: '< 5.7' }],
+          advice: 'Đề nghị kiểm tra lại HbA1c sau 3 tháng và tiêm nhắc lại Viêm gan B.',
+        },
+      ],
+      undefined,
+      member,
+    );
+
+    expect(summary.nextFollowUp).toBeUndefined();
+    expect(summary.clinicalPendingItems).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining('giải phẫu bệnh'),
+        expect.stringContaining('chưa ghi nhận chi tiết thuốc'),
+        expect.stringContaining('HbA1c'),
+      ]),
+    );
+  });
+
+  it('extracts per-field review alerts cleanly and permanently dismisses needsReview after saving once via updateTimelineEventInProfile', () => {
+    const owner: FamilyMember = {
+      ...member,
+      name: 'Trương Anh Tuấn',
+      gender: 'male',
+      birthDate: '1978-05-12',
+    };
+
+    const baseProfile = createHealthProfile(owner, '2026-07-01T00:00:00.000Z');
+    const auditedTimeline = auditProfileAnomalies(
+      [
+        {
+          ...event,
+          id: 'evt-1',
+          date: '2024-05-01',
+          patientBirthDate: '1978-05-12',
+          patientGender: 'Nam',
+          physicalExam: { weight_kg: 61, height_cm: 170 },
+          metrics: [{ name: 'Acid Uric', value: 380, unit: 'µmol/L', refRange: '202 - 416' }],
+        },
+        {
+          ...event,
+          id: 'evt-2',
+          date: '2025-06-08',
+          patientBirthDate: '1979-05-12',
+          patientGender: 'Nữ',
+          physicalExam: { weight_kg: 51, height_cm: 180, bmi: 26 },
+          metrics: [{ name: 'Acid Uric', value: 933.88, unit: 'µmol/L', refRange: '202 - 416' }],
+        },
+        {
+          ...event,
+          id: 'evt-3',
+          date: '2025-06-20',
+          physicalExam: { weight_kg: 62, height_cm: 170 },
+          metrics: [{ name: 'Acid Uric', value: 390, unit: 'µmol/L', refRange: '202 - 416' }],
+        },
+      ],
+      owner,
+    );
+
+    const flaggedEvent = auditedTimeline.find((item) => item.id === 'evt-2')!;
+    const alerts = extractEventReviewAlerts(flaggedEvent);
+    expect(alerts.hasAnyAlert).toBe(true);
+    expect(alerts.hasAdminOrPhysicalAlert).toBe(true);
+    expect(alerts.birthDateReason).toContain('Năm sinh trên phiếu');
+    expect(alerts.genderReason).toContain('Giới tính trên phiếu');
+    expect(alerts.weightReason).toContain('Cân nặng (51 kg)');
+    expect(alerts.heightReason).toContain('Chiều cao (180 cm)');
+    expect(alerts.bmiReason).toContain('BMI ghi nhận');
+    expect(alerts.flaggedMetricCount).toBe(1);
+    expect(alerts.generalReasons).toEqual([]);
+
+    const profileWithAlerts: HealthProfile = {
+      ...baseProfile,
+      timeline: auditedTimeline,
+    };
+
+    // Lưu 1 lần (kể cả giữ nguyên số liệu gốc trên phiếu sau khi kiểm tra) sẽ đánh dấu đã đối chiếu và tắt cảnh báo vĩnh viễn
+    const savedProfile = updateTimelineEventInProfile(
+      profileWithAlerts,
+      flaggedEvent,
+      '2026-07-02T10:00:00.000Z',
+    );
+    const savedEvent = savedProfile.timeline.find((item) => item.id === 'evt-2')!;
+    expect(savedEvent.reviewedAt).toBe('2026-07-02T10:00:00.000Z');
+    expect(savedEvent.needsReview).toBeUndefined();
+    expect(savedEvent.reviewNote).toBeUndefined();
+    expect(savedEvent.physicalExam?.needsReview).toBeUndefined();
+    expect(savedEvent.physicalExam?.reviewNote).toBeUndefined();
+    expect(savedEvent.metrics[0].needsReview).toBeUndefined();
+    expect(savedEvent.metrics[0].reviewNote).toBeUndefined();
+
+    // Tải lại qua parseHealthProfile & mergeHealthProfiles vẫn giữ cảnh báo tắt
+    const reparsed = parseHealthProfile(JSON.parse(JSON.stringify(savedProfile)), owner);
+    const reparsedEvent = reparsed.timeline.find((item) => item.id === 'evt-2')!;
+    expect(reparsedEvent.reviewedAt).toBe('2026-07-02T10:00:00.000Z');
+    expect(reparsedEvent.needsReview).toBeUndefined();
+    expect(reparsedEvent.physicalExam?.needsReview).toBeUndefined();
+    expect(reparsedEvent.metrics[0].needsReview).toBeUndefined();
+
+    const merged = mergeHealthProfiles(profileWithAlerts, reparsed, '2026-07-03T00:00:00.000Z');
+    const mergedEvent = merged.timeline.find((item) => item.id === 'evt-2')!;
+    expect(mergedEvent.reviewedAt).toBe('2026-07-02T10:00:00.000Z');
+    expect(mergedEvent.needsReview).toBeUndefined();
+    expect(mergedEvent.physicalExam?.needsReview).toBeUndefined();
+    expect(mergedEvent.metrics[0].needsReview).toBeUndefined();
+  });
+
+  it('repairs split-recoverable legacy collisions and flags overwritten eAG-as-Glucose and missing-RBC-with-NRBC until reviewed', () => {
+    const owner: FamilyMember = {
+      ...member,
+      name: 'Trương Quang Minh',
+      gender: 'male',
+      birthDate: '2007-11-04',
+    };
+
+    const parsed = parseHealthProfile(
+      {
+        member: owner,
+        timeline: [
+          {
+            ...event,
+            id: 'minh-2025',
+            date: '2025-01-07',
+            title: 'Xét nghiệm máu 2025',
+            metrics: [
+              { category: 'Huyết học', name: 'Hồng Cầu (RBC)', standardKey: 'RBC', value: 5.11, unit: '10^6/µL', secondaryValue: 0, secondaryUnit: '10^3/µL', interpretationNote: 'Với máu cuống rốn, khoảng tham chiếu là: 0.03 - 4.8 (10^3/µL)' },
+              { category: 'Huyết học', name: 'Huyết Sắc Tố (Hb)', standardKey: 'HGB', value: 14.7, unit: 'g/dL', secondaryValue: 28.8, secondaryUnit: 'pg', refRange: '13-17' },
+              { category: 'Huyết học', name: 'Độ Phân Bố Kích Thước Tiểu Cầu (PDW)', standardKey: 'PLT', value: 254, unit: '10^3/µL', secondaryValue: 13.7, secondaryUnit: '10 GSD', refRange: '150-419' },
+              { category: 'Nước tiểu', name: 'Bạch Cầu Hạt Ưa Axit (EOS)', standardKey: 'URINE_LEU', value: 0.22, unit: '10^3/µL', refRange: '0.02-0.5' },
+              { category: 'Sinh hóa', name: 'HbA1c (NGSP)', standardKey: 'HBA1C', value: 5.3, unit: '%', refRange: '< 5.7' },
+              { category: 'Sinh hóa', name: 'Ước Lượng Glucose Máu Trung Bình (eAG)', standardKey: 'GLUCOSE', value: 4.86, unit: 'mmol/L', secondaryValue: 105, secondaryUnit: 'mg/dL', refRange: '3.9-5.5' },
+            ],
+          },
+          {
+            ...event,
+            id: 'minh-2026-11',
+            date: '2026-11-29',
+            title: 'Hồ sơ xét nghiệm máu 2026',
+            metrics: [
+              { category: 'Huyết học', name: 'Bạch Cầu (WBC)', standardKey: 'WBC', value: 4.7, unit: '10³/µL', secondaryValue: 51.9, secondaryUnit: '%' },
+              { category: 'Huyết học', name: 'Hồng Cầu Nhân (NRBC)', standardKey: 'RBC', value: 0, unit: '10³/µL', secondaryValue: 0, secondaryUnit: '%', refRange: '0' },
+              { category: 'Huyết học', name: 'Huyết Sắc Tố (Hb)', standardKey: 'HGB', value: 14.3, unit: 'g/dL', secondaryValue: 28.8, secondaryUnit: 'pg', refRange: '13 - 17' },
+              { category: 'Huyết học', name: 'Thể Tích Khối HC (HCT)', standardKey: 'HCT', value: 44.2, unit: '%', refRange: '40 - 50' },
+              { category: 'Huyết học', name: 'Thể Tích Trung Bình HC (MCV)', standardKey: 'MCV', value: 89.1, unit: 'fL', refRange: '83 - 101' },
+              { category: 'Huyết học', name: 'Độ Phân Bố Kích Thước Tiểu Cầu (PDW)', standardKey: 'PLT', value: 271, unit: '10³/µL', secondaryValue: 13.8, secondaryUnit: '10 GSD', refRange: '150 - 419' },
+              { category: 'Sinh hóa', name: 'HbA1c (NGSP)', standardKey: 'HBA1C', value: 5.4, unit: '%', refRange: 'Bình thường: <5.7' },
+              { category: 'Sinh hóa', name: 'Định lượng Glucose lúc đói [Huyết Tương]', standardKey: 'GLUCOSE', value: 6.01, unit: 'mmol/L', secondaryValue: 108, secondaryUnit: 'mg/dL', refRange: 'Bình thường: 3.9-5.5; Tiền tiểu đường: 5.6-6.9; Tiểu đường: ≥7' },
+            ],
+          },
+        ],
+      },
+      owner,
+    );
+
+    const evt2025 = parsed.timeline.find((e) => e.id === 'minh-2025')!;
+    const keys2025 = new Map(evt2025.metrics.map((m) => [m.standardKey, m]));
+    expect(keys2025.get('RBC')?.value).toBe(5.11);
+    expect(keys2025.get('NRBC')?.value).toBe(0);
+    expect(keys2025.get('HGB')?.value).toBe(14.7);
+    expect(keys2025.get('MCH')?.value).toBe(28.8);
+    expect(keys2025.get('PLT')?.value).toBe(254);
+    expect(keys2025.get('PDW')?.value).toBe(13.7);
+    expect(keys2025.get('EOS_#')).toMatchObject({ value: 0.22, category: 'Huyết học' });
+    expect(keys2025.get('GLUCOSE')?.value).toBe(4.86);
+    expect(keys2025.get('EAG')?.value).toBe(105);
+    expect(evt2025.needsReview).toBeUndefined();
+
+    const evt2026Nov = parsed.timeline.find((e) => e.id === 'minh-2026-11')!;
+    const glucose2026 = evt2026Nov.metrics.find((m) => m.standardKey === 'GLUCOSE');
+    const nrbc2026 = evt2026Nov.metrics.find((m) => m.standardKey === 'NRBC');
+    const nrbcPct2026 = evt2026Nov.metrics.find((m) => m.standardKey === 'NRBC_PCT');
+
+    expect(nrbc2026?.value).toBe(0);
+    expect(nrbcPct2026?.value).toBe(0);
+    expect(evt2026Nov.needsReview).toBe(true);
+    expect(evt2026Nov.reviewNote).toContain('eAG ước lượng từ HbA1c');
+    expect(evt2026Nov.reviewNote).toContain('Thiếu chỉ số Hồng cầu (RBC)');
+    expect(glucose2026?.needsReview).toBe(true);
+    expect(nrbc2026?.needsReview).toBe(true);
+
+    // Khi người dùng chỉnh sửa Glucose thành 4.21 (76 mg/dL) và bổ sung RBC = 4.96 rồi lưu, mọi cảnh báo được tắt sạch
+    const corrected = updateTimelineEventInProfile(
+      parsed,
+      {
+        ...evt2026Nov,
+        metrics: [
+          ...evt2026Nov.metrics.map((m) =>
+            m.standardKey === 'GLUCOSE'
+              ? { ...m, value: 4.21, secondaryValue: 76, secondaryUnit: 'mg/dL', status: 'normal', needsAttention: false }
+              : m,
+          ),
+          { category: 'Huyết học', name: 'Hồng Cầu (RBC)', standardKey: 'RBC', value: 4.96, unit: '10^6/µL', refRange: '4.5 - 5.5' },
+        ],
+      },
+      '2026-12-01T10:00:00.000Z',
+    );
+    const savedNov = corrected.timeline.find((e) => e.id === 'minh-2026-11')!;
+    expect(savedNov.needsReview).toBeUndefined();
+    expect(savedNov.reviewNote).toBeUndefined();
+    expect(savedNov.metrics.find((m) => m.standardKey === 'GLUCOSE')?.value).toBe(4.21);
+    expect(corrected.summary.latestMetrics.GLUCOSE?.value).toBe(4.21);
+  });
 });
-
-
-

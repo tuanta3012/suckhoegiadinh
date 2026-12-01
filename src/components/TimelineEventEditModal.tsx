@@ -1,7 +1,16 @@
-import React, { useState } from 'react';
-import { Plus, X } from 'lucide-react';
-import type { HealthEvent, HealthMetric, Medication } from '../types';
+import React, { useMemo, useState } from 'react';
+import { AlertTriangle, ChevronDown, ChevronUp, Plus, X } from 'lucide-react';
+import type {
+  FamilyMember,
+  HealthEvent,
+  HealthMetric,
+  Medication,
+  PatientMetadata,
+  PhysicalExam,
+  VitalsSnapshot,
+} from '../types';
 import { BackPriority, useBackHandler } from '../utils/backNavigation';
+import { formatDateVN } from '../utils/formatters';
 import { sanitizeMetricName, standardizeMetricKey } from '../utils/healthRecordService';
 
 interface EventTypeOption {
@@ -11,6 +20,7 @@ interface EventTypeOption {
 
 interface TimelineEventEditModalProps {
   event: HealthEvent;
+  member?: Pick<FamilyMember, 'name' | 'birthDate' | 'gender'>;
   eventTypeOptions: readonly EventTypeOption[];
   isSaving: boolean;
   onClose: () => void;
@@ -22,6 +32,8 @@ interface EditableMetricRow {
   value: string;
   unit: string;
   refRange: string;
+  needsReview?: boolean;
+  reviewNote?: string;
 }
 
 interface EditableMedicationRow {
@@ -34,22 +46,191 @@ interface EditableMedicationRow {
   instructions: string;
 }
 
+export interface EventReviewAlerts {
+  hasAnyAlert: boolean;
+  birthDateReason?: string;
+  genderReason?: string;
+  weightReason?: string;
+  heightReason?: string;
+  bmiReason?: string;
+  generalReasons: string[];
+  hasAdminAlert: boolean;
+  hasPhysicalAlert: boolean;
+  hasAdminOrPhysicalAlert: boolean;
+  flaggedMetricCount: number;
+}
+
 function toIsoDateValue(value?: string): string {
   return value && /^\d{4}-\d{2}-\d{2}$/.test(value) ? value : '';
 }
 
+function normalizeEditableGender(raw?: string): string {
+  if (!raw || typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const norm = trimmed
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[đĐ]/g, 'd');
+  if (norm === 'male' || norm === 'nam' || norm === 'm') return 'male';
+  if (norm === 'female' || norm === 'nu' || norm === 'f') return 'female';
+  if (norm === 'other' || norm === 'khac') return 'other';
+  return trimmed;
+}
+
+function formatGenderLabel(raw?: string): string {
+  const norm = normalizeEditableGender(raw);
+  if (norm === 'male') return 'Nam';
+  if (norm === 'female') return 'Nữ';
+  if (norm === 'other') return 'Khác';
+  return raw?.trim() || '';
+}
+
+function parseOptionalPositiveNumber(raw: string): number | undefined {
+  const normalized = raw.trim().replace(',', '.');
+  if (!normalized) return undefined;
+  const parsed = Number(normalized);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+function findMetricInlineNote(event: HealthEvent, metric: HealthMetric): string | undefined {
+  if (metric.reviewNote?.trim()) return metric.reviewNote.trim();
+  if (!event.reviewNote || !metric.name) return undefined;
+  const segments = event.reviewNote
+    .split(/(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const prefix = `${metric.name.trim().toLowerCase()}:`;
+  const matched = segments.find((seg) => seg.toLowerCase().startsWith(prefix));
+  return matched ? matched.slice(prefix.length).trim() : undefined;
+}
+
+export function extractEventReviewAlerts(event: HealthEvent): EventReviewAlerts {
+  const combinedSegments = Array.from(
+    new Set(
+      [event.reviewNote, event.physicalExam?.reviewNote]
+        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        .flatMap((text) => text.split(/(?<=[.!?])\s+/))
+        .map((seg) => seg.trim())
+        .filter(Boolean),
+    ),
+  );
+
+  let birthDateReason: string | undefined;
+  let genderReason: string | undefined;
+  let weightReason: string | undefined;
+  let heightReason: string | undefined;
+  let bmiReason: string | undefined;
+  const generalReasons: string[] = [];
+
+  const metricPrefixes = (event.metrics || [])
+    .map((m) => m.name?.trim().toLowerCase())
+    .filter((name): name is string => Boolean(name))
+    .map((name) => `${name}:`);
+
+  for (const seg of combinedSegments) {
+    if (/^(?:năm sinh|ngày sinh) trên phiếu/i.test(seg)) {
+      birthDateReason = birthDateReason ? `${birthDateReason} ${seg}` : seg;
+    } else if (/^giới tính trên phiếu/i.test(seg)) {
+      genderReason = genderReason ? `${genderReason} ${seg}` : seg;
+    } else if (/^bmi\b/i.test(seg) || /bmi ghi nhận/i.test(seg)) {
+      bmiReason = bmiReason ? `${bmiReason} ${seg}` : seg;
+    } else if (/^cân nặng\b/i.test(seg)) {
+      weightReason = weightReason ? `${weightReason} ${seg}` : seg;
+    } else if (/^chiều cao\b/i.test(seg)) {
+      heightReason = heightReason ? `${heightReason} ${seg}` : seg;
+    } else if (
+      metricPrefixes.some((prefix) => seg.toLowerCase().startsWith(prefix)) &&
+      (event.metrics || []).some((m) => m.needsReview || m.reviewNote)
+    ) {
+      // Đã hiển thị trực tiếp ngay trên dòng chỉ số tương ứng
+      continue;
+    } else {
+      generalReasons.push(seg);
+    }
+  }
+
+  const flaggedMetricCount = (event.metrics || []).filter(
+    (m) => Boolean(m.needsReview || findMetricInlineNote(event, m)),
+  ).length;
+
+  const hasAdminAlert = Boolean(birthDateReason || genderReason);
+  const hasPhysicalAlert = Boolean(
+    weightReason || heightReason || bmiReason || event.physicalExam?.needsReview,
+  );
+  const hasAdminOrPhysicalAlert = hasAdminAlert || hasPhysicalAlert;
+  const hasAnyAlert = Boolean(
+    event.needsReview ||
+      hasAdminOrPhysicalAlert ||
+      flaggedMetricCount > 0 ||
+      generalReasons.length > 0,
+  );
+
+  return {
+    hasAnyAlert,
+    birthDateReason,
+    genderReason,
+    weightReason,
+    heightReason,
+    bmiReason,
+    generalReasons,
+    hasAdminAlert,
+    hasPhysicalAlert,
+    hasAdminOrPhysicalAlert,
+    flaggedMetricCount,
+  };
+}
+
 export function TimelineEventEditModal({
   event,
+  member,
   eventTypeOptions,
   isSaving,
   onClose,
   onSave,
 }: TimelineEventEditModalProps) {
+  const reviewAlerts = useMemo(() => extractEventReviewAlerts(event), [event]);
+
   const [title, setTitle] = useState(event.title || '');
   const [date, setDate] = useState(toIsoDateValue(event.date));
   const [type, setType] = useState<HealthEvent['type']>(event.type);
   const [facility, setFacility] = useState(event.facility || '');
   const [doctorName, setDoctorName] = useState(event.doctorName || '');
+
+  // Thông tin hành chính & Thể lực (cho phép sửa trực tiếp các trường có cảnh báo)
+  const [showAdminAndVitals, setShowAdminAndVitals] = useState<boolean>(
+    reviewAlerts.hasAdminOrPhysicalAlert,
+  );
+  const [patientName, setPatientName] = useState(
+    event.patientName || event.patientInfo?.name || '',
+  );
+  const [patientBirthDate, setPatientBirthDate] = useState(
+    event.patientBirthDate || event.patientInfo?.birthDate || '',
+  );
+  const [patientGender, setPatientGender] = useState(
+    normalizeEditableGender(event.patientGender || event.patientInfo?.gender),
+  );
+  const [heightCm, setHeightCm] = useState(() => {
+    const val = event.physicalExam?.height_cm ?? event.vitals?.heightCm;
+    return typeof val === 'number' && Number.isFinite(val) ? String(val) : '';
+  });
+  const [weightKg, setWeightKg] = useState(() => {
+    const val = event.physicalExam?.weight_kg ?? event.vitals?.weightKg;
+    return typeof val === 'number' && Number.isFinite(val) ? String(val) : '';
+  });
+  const [bmi, setBmi] = useState(() => {
+    const val = event.physicalExam?.bmi;
+    return typeof val === 'number' && Number.isFinite(val) ? String(val) : '';
+  });
+  const [bpMmHg, setBpMmHg] = useState(
+    event.physicalExam?.bp_mmHg || event.vitals?.bloodPressure || '',
+  );
+  const [pulseBpm, setPulseBpm] = useState(() => {
+    const val = event.physicalExam?.pulse_bpm;
+    return typeof val === 'number' && Number.isFinite(val) ? String(val) : '';
+  });
+
   const [diagnoses, setDiagnoses] = useState<string[]>(
     event.diagnoses && event.diagnoses.length > 0 ? [...event.diagnoses] : [],
   );
@@ -65,12 +246,17 @@ export function TimelineEventEditModal({
     })),
   );
   const [metrics, setMetrics] = useState<EditableMetricRow[]>(
-    (event.metrics || []).map((met) => ({
-      name: met.name || '',
-      value: met.value !== undefined && met.value !== null ? String(met.value) : '',
-      unit: met.unit || '',
-      refRange: met.refRange || '',
-    })),
+    (event.metrics || []).map((met) => {
+      const inlineNote = findMetricInlineNote(event, met);
+      return {
+        name: met.name || '',
+        value: met.value !== undefined && met.value !== null ? String(met.value) : '',
+        unit: met.unit || '',
+        refRange: met.refRange || '',
+        needsReview: Boolean(met.needsReview || inlineNote),
+        reviewNote: inlineNote,
+      };
+    }),
   );
   const [advice, setAdvice] = useState(event.advice || '');
   const [nextFollowUp, setNextFollowUp] = useState(toIsoDateValue(event.nextFollowUp));
@@ -83,6 +269,20 @@ export function TimelineEventEditModal({
       return true;
     },
     BackPriority.TOP_MODAL,
+  );
+
+  const computedBmiSuggestion = useMemo(() => {
+    const h = parseOptionalPositiveNumber(heightCm);
+    const w = parseOptionalPositiveNumber(weightKg);
+    if (!h || !w || h <= 50) return undefined;
+    return Number((w / Math.pow(h / 100, 2)).toFixed(1));
+  }, [heightCm, weightKg]);
+
+  const currentBmiNum = parseOptionalPositiveNumber(bmi);
+  const shouldShowBmiHelper = Boolean(
+    computedBmiSuggestion !== undefined &&
+      (reviewAlerts.bmiReason ||
+        (currentBmiNum !== undefined && Math.abs(computedBmiSuggestion - currentBmiNum) >= 0.5)),
   );
 
   const handleSubmit = (e: React.FormEvent<HTMLFormElement>) => {
@@ -127,6 +327,7 @@ export function TimelineEventEditModal({
         const resolvedUnit = trimmedUnit || matchedSource?.unit || '';
         const resolvedRef = row.refRange.trim() || matchedSource?.refRange;
         return {
+          ...(matchedSource?.category ? { category: matchedSource.category } : {}),
           name: cleanedName,
           ...(matchedSource?.standardKey ? { standardKey: matchedSource.standardKey } : {}),
           value: metricValue,
@@ -138,20 +339,173 @@ export function TimelineEventEditModal({
         };
       });
 
+    const trimmedPatientName = patientName.trim() || undefined;
+    const trimmedPatientBirthDate = patientBirthDate.trim() || undefined;
+    const trimmedPatientGender = patientGender.trim() || undefined;
+
+    const basePatientInfo = event.patientInfo ? { ...event.patientInfo } : {};
+    delete basePatientInfo.name;
+    delete basePatientInfo.birthDate;
+    delete basePatientInfo.gender;
+    const nextPatientInfoCandidate: PatientMetadata = {
+      ...basePatientInfo,
+      ...(trimmedPatientName ? { name: trimmedPatientName } : {}),
+      ...(trimmedPatientBirthDate ? { birthDate: trimmedPatientBirthDate } : {}),
+      ...(trimmedPatientGender ? { gender: trimmedPatientGender } : {}),
+    };
+    const nextPatientInfo =
+      Object.keys(nextPatientInfoCandidate).length > 0 ? nextPatientInfoCandidate : undefined;
+
+    const nextHeightCm = parseOptionalPositiveNumber(heightCm);
+    const nextWeightKg = parseOptionalPositiveNumber(weightKg);
+    const nextBmi = parseOptionalPositiveNumber(bmi);
+    const nextBp = bpMmHg.trim() || undefined;
+    const nextPulseBpm = parseOptionalPositiveNumber(pulseBpm);
+
+    const nextPhysicalExamCandidate: PhysicalExam = {
+      ...(nextHeightCm !== undefined ? { height_cm: nextHeightCm } : {}),
+      ...(nextWeightKg !== undefined ? { weight_kg: nextWeightKg } : {}),
+      ...(nextBmi !== undefined ? { bmi: nextBmi } : {}),
+      ...(nextBp ? { bp_mmHg: nextBp } : {}),
+      ...(nextPulseBpm !== undefined ? { pulse_bpm: nextPulseBpm } : {}),
+      ...(event.physicalExam?.classification
+        ? { classification: event.physicalExam.classification }
+        : {}),
+    };
+    const nextPhysicalExam =
+      Object.keys(nextPhysicalExamCandidate).length > 0 ? nextPhysicalExamCandidate : undefined;
+
+    const hasAnyVital = Boolean(nextBp || nextHeightCm !== undefined || nextWeightKg !== undefined);
+    const nextVitals: VitalsSnapshot | undefined = hasAnyVital
+      ? {
+          bloodPressure: nextBp ?? null,
+          heightCm: nextHeightCm ?? null,
+          weightKg: nextWeightKg ?? null,
+        }
+      : undefined;
+
+    const { needsReview: _nr, reviewNote: _rn, ...baseEvent } = event;
     onSave({
-      ...event,
+      ...baseEvent,
       title: trimmedTitle,
       date: date.trim(),
       type,
       facility: facility.trim() || undefined,
       doctorName: doctorName.trim() || undefined,
+      patientName: trimmedPatientName,
+      patientBirthDate: trimmedPatientBirthDate,
+      patientGender: trimmedPatientGender,
+      patientInfo: nextPatientInfo,
+      physicalExam: nextPhysicalExam,
+      vitals: nextVitals,
       diagnoses: nextDiagnoses,
       medications: nextMedications,
       metrics: nextMetrics,
       advice: advice.trim() || undefined,
       nextFollowUp: nextFollowUp.trim() || undefined,
       notes: notes.trim() || undefined,
+      reviewedAt: new Date().toISOString(),
     });
+  };
+
+  const indexedMetrics = useMemo(() => {
+    const wrapped = metrics.map((met, idx) => ({ met, idx }));
+    const flagged = wrapped.filter((item) => item.met.needsReview);
+    const regular = wrapped.filter((item) => !item.met.needsReview);
+    return { flagged, regular };
+  }, [metrics]);
+
+  const genderHasCustomValue = Boolean(
+    patientGender && !['male', 'female', 'other'].includes(patientGender),
+  );
+
+  const renderMetricRowCard = (met: EditableMetricRow, idx: number) => {
+    const isFlagged = Boolean(met.needsReview);
+    return (
+      <div
+        key={idx}
+        className={`rounded-xl border p-2 space-y-1.5 min-w-0 transition-colors ${
+          isFlagged
+            ? 'border-amber-400 bg-amber-50/80 ring-1 ring-amber-200'
+            : 'border-slate-200 bg-slate-50/70'
+        }`}
+      >
+        {isFlagged && (
+          <div className="flex items-start gap-1.5 rounded-lg bg-amber-100/90 border border-amber-300 px-2 py-1 text-[11px] font-medium text-amber-950">
+            <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0 mt-0.5" />
+            <div className="min-w-0 flex-1">
+              <span className="font-bold mr-1">Cần đối chiếu:</span>
+              <span>
+                {met.reviewNote ||
+                  'Giá trị tăng/giảm đột biến đơn lẻ; kiểm tra lại với phiếu gốc.'}
+              </span>
+            </div>
+          </div>
+        )}
+        <div className="flex items-center gap-1.5 min-w-0">
+          <input
+            aria-label="Tên chỉ số"
+            placeholder="Tên chỉ số"
+            value={met.name}
+            onChange={(e) =>
+              setMetrics((prev) =>
+                prev.map((item, i) => (i === idx ? { ...item, name: e.target.value } : item)),
+              )
+            }
+            className="flex-1 min-w-0 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-semibold text-slate-900 text-xs focus:border-emerald-500 focus:outline-none"
+          />
+          <button
+            type="button"
+            onClick={() => setMetrics((prev) => prev.filter((_, i) => i !== idx))}
+            aria-label="Xóa chỉ số"
+            className="h-8 w-8 shrink-0 rounded-lg border border-slate-200 bg-white text-slate-400 hover:bg-rose-50 hover:text-rose-600 inline-flex items-center justify-center"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+        <div className="grid grid-cols-3 gap-1.5 min-w-0">
+          <input
+            aria-label="Giá trị"
+            placeholder="Giá trị"
+            value={met.value}
+            onChange={(e) =>
+              setMetrics((prev) =>
+                prev.map((item, i) => (i === idx ? { ...item, value: e.target.value } : item)),
+              )
+            }
+            className={`min-w-0 rounded-lg border bg-white px-2 py-1.5 text-[11px] tabular-nums focus:outline-none ${
+              isFlagged
+                ? 'border-amber-500 text-amber-950 font-bold ring-1 ring-amber-300 focus:border-emerald-500'
+                : 'border-slate-200 text-slate-800 focus:border-emerald-500'
+            }`}
+          />
+          <input
+            aria-label="Đơn vị"
+            placeholder="Đơn vị"
+            value={met.unit}
+            onChange={(e) =>
+              setMetrics((prev) =>
+                prev.map((item, i) => (i === idx ? { ...item, unit: e.target.value } : item)),
+              )
+            }
+            className="min-w-0 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-slate-800 text-[11px] focus:border-emerald-500 focus:outline-none"
+          />
+          <input
+            aria-label="Tham chiếu"
+            placeholder="Tham chiếu"
+            value={met.refRange}
+            onChange={(e) =>
+              setMetrics((prev) =>
+                prev.map((item, i) =>
+                  i === idx ? { ...item, refRange: e.target.value } : item,
+                ),
+              )
+            }
+            className="min-w-0 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-slate-800 text-[11px] focus:border-emerald-500 focus:outline-none"
+          />
+        </div>
+      </div>
+    );
   };
 
   return (
@@ -169,6 +523,43 @@ export function TimelineEventEditModal({
         aria-label="Chỉnh sửa sự kiện y tế"
         className="my-auto w-full max-w-lg max-h-[90vh] overflow-y-auto overflow-x-hidden rounded-3xl bg-white p-4 sm:p-5 shadow-2xl space-y-3 text-xs"
       >
+        <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100">
+          <h3 className="text-sm font-extrabold text-slate-900">Chỉnh sửa sự kiện y tế</h3>
+          <button
+            type="button"
+            disabled={isSaving}
+            onClick={onClose}
+            aria-label="Đóng cửa sổ chỉnh sửa"
+            className="h-8 w-8 rounded-xl border border-slate-200 text-slate-500 hover:bg-slate-100 hover:text-slate-700 inline-flex items-center justify-center shrink-0 disabled:opacity-50"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {reviewAlerts.hasAnyAlert && (
+          <div className="rounded-2xl border border-amber-300 bg-amber-50/90 p-3 space-y-1.5 text-amber-950">
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+              <div className="min-w-0 flex-1 space-y-1">
+                <p className="font-extrabold text-xs text-amber-950">
+                  Sự kiện đang có cảnh báo cần đối chiếu
+                </p>
+                <p className="text-[11px] leading-relaxed text-amber-900">
+                  Các mục nghi ngờ sai lệch đã được đánh dấu trực tiếp bên dưới. Kiểm tra hoặc sửa
+                  thủ công rồi nhấn <strong>Lưu</strong> để chấp nhận và tắt cảnh báo.
+                </p>
+                {reviewAlerts.generalReasons.length > 0 && (
+                  <ul className="list-disc list-inside text-[11px] text-amber-900 space-y-0.5 pt-0.5">
+                    {reviewAlerts.generalReasons.map((reason, i) => (
+                      <li key={i}>{reason}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
         <div className="space-y-3 min-w-0">
           <label className="block font-bold text-slate-700">
             Tiêu đề
@@ -223,6 +614,239 @@ export function TimelineEventEditModal({
                 className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 font-normal text-slate-900 text-xs focus:border-emerald-500 focus:outline-none"
               />
             </label>
+          </div>
+
+          {/* Thông tin hành chính trên phiếu & Sinh hiệu / Thể lực */}
+          <div
+            className={`rounded-2xl border p-2.5 space-y-2.5 min-w-0 ${
+              reviewAlerts.hasAdminOrPhysicalAlert
+                ? 'border-amber-300 bg-amber-50/40'
+                : 'border-slate-200 bg-slate-50/60'
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => setShowAdminAndVitals((prev) => !prev)}
+              aria-expanded={showAdminAndVitals}
+              className="w-full flex items-center justify-between gap-2 text-left min-h-[32px]"
+            >
+              <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                <span className="font-bold text-slate-800">
+                  Thông tin trên phiếu & Thể lực
+                </span>
+                {reviewAlerts.hasAdminOrPhysicalAlert && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900">
+                    <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
+                    Cần đối chiếu
+                  </span>
+                )}
+              </div>
+              {showAdminAndVitals ? (
+                <ChevronUp className="w-4 h-4 text-slate-500 shrink-0" />
+              ) : (
+                <ChevronDown className="w-4 h-4 text-slate-500 shrink-0" />
+              )}
+            </button>
+
+            {showAdminAndVitals && (
+              <div className="space-y-2.5 pt-1 border-t border-slate-200/70 min-w-0">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 min-w-0">
+                  <label className="block font-bold text-slate-700 min-w-0 sm:col-span-1">
+                    Họ tên trên phiếu
+                    <input
+                      value={patientName}
+                      onChange={(e) => setPatientName(e.target.value)}
+                      placeholder={member?.name || 'Họ tên bệnh nhân'}
+                      className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-2.5 py-2 font-normal text-slate-900 text-xs focus:border-emerald-500 focus:outline-none"
+                    />
+                  </label>
+
+                  <div className="min-w-0">
+                    <label className="block font-bold text-slate-700 min-w-0">
+                      <span className="inline-flex items-center gap-1 flex-wrap">
+                        <span>Ngày sinh trên phiếu</span>
+                        {reviewAlerts.birthDateReason && (
+                          <span className="inline-flex items-center gap-0.5 text-[10px] font-bold text-amber-800 bg-amber-100 border border-amber-300 rounded-md px-1 py-0.2">
+                            <AlertTriangle className="w-2.5 h-2.5" />
+                            Sai lệch
+                          </span>
+                        )}
+                      </span>
+                      <input
+                        value={patientBirthDate}
+                        onChange={(e) => setPatientBirthDate(e.target.value)}
+                        placeholder="YYYY-MM-DD hoặc DD/MM/YYYY"
+                        className={`mt-1 w-full rounded-xl border bg-white px-2.5 py-2 text-xs focus:outline-none ${
+                          reviewAlerts.birthDateReason
+                            ? 'border-amber-500 ring-1 ring-amber-300 font-bold text-amber-950 focus:border-emerald-500'
+                            : 'border-slate-200 font-normal text-slate-900 focus:border-emerald-500'
+                        }`}
+                      />
+                    </label>
+                    {reviewAlerts.birthDateReason && (
+                      <p className="mt-1 text-[10px] leading-snug text-amber-900 font-medium">
+                        {reviewAlerts.birthDateReason}
+                        {member?.birthDate
+                          ? ` (Hồ sơ: ${formatDateVN(member.birthDate) || member.birthDate})`
+                          : ''}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="min-w-0">
+                    <label className="block font-bold text-slate-700 min-w-0">
+                      <span className="inline-flex items-center gap-1 flex-wrap">
+                        <span>Giới tính trên phiếu</span>
+                        {reviewAlerts.genderReason && (
+                          <span className="inline-flex items-center gap-0.5 text-[10px] font-bold text-amber-800 bg-amber-100 border border-amber-300 rounded-md px-1 py-0.2">
+                            <AlertTriangle className="w-2.5 h-2.5" />
+                            Sai lệch
+                          </span>
+                        )}
+                      </span>
+                      <select
+                        value={patientGender}
+                        onChange={(e) => setPatientGender(e.target.value)}
+                        className={`mt-1 w-full rounded-xl border bg-white px-2 py-2 text-xs focus:outline-none ${
+                          reviewAlerts.genderReason
+                            ? 'border-amber-500 ring-1 ring-amber-300 font-bold text-amber-950 focus:border-emerald-500'
+                            : 'border-slate-200 font-normal text-slate-900 focus:border-emerald-500'
+                        }`}
+                      >
+                        <option value="">Chưa ghi nhận</option>
+                        <option value="male">Nam</option>
+                        <option value="female">Nữ</option>
+                        <option value="other">Khác</option>
+                        {genderHasCustomValue && (
+                          <option value={patientGender}>{patientGender}</option>
+                        )}
+                      </select>
+                    </label>
+                    {reviewAlerts.genderReason && (
+                      <p className="mt-1 text-[10px] leading-snug text-amber-900 font-medium">
+                        {reviewAlerts.genderReason}
+                        {member?.gender ? ` (Hồ sơ: ${formatGenderLabel(member.gender)})` : ''}
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 min-w-0">
+                  <div className="min-w-0">
+                    <label className="block font-bold text-slate-700 min-w-0">
+                      <span className="inline-flex items-center gap-1 flex-wrap">
+                        <span>Chiều cao (cm)</span>
+                        {reviewAlerts.heightReason && (
+                          <AlertTriangle className="w-3 h-3 text-amber-700 shrink-0" />
+                        )}
+                      </span>
+                      <input
+                        inputMode="decimal"
+                        value={heightCm}
+                        onChange={(e) => setHeightCm(e.target.value)}
+                        placeholder="VD: 165"
+                        className={`mt-1 w-full rounded-xl border bg-white px-2.5 py-1.5 text-xs tabular-nums focus:outline-none ${
+                          reviewAlerts.heightReason
+                            ? 'border-amber-500 ring-1 ring-amber-300 font-bold text-amber-950 focus:border-emerald-500'
+                            : 'border-slate-200 font-normal text-slate-900 focus:border-emerald-500'
+                        }`}
+                      />
+                    </label>
+                    {reviewAlerts.heightReason && (
+                      <p className="mt-1 text-[10px] leading-snug text-amber-900 font-medium">
+                        {reviewAlerts.heightReason}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="min-w-0">
+                    <label className="block font-bold text-slate-700 min-w-0">
+                      <span className="inline-flex items-center gap-1 flex-wrap">
+                        <span>Cân nặng (kg)</span>
+                        {reviewAlerts.weightReason && (
+                          <AlertTriangle className="w-3 h-3 text-amber-700 shrink-0" />
+                        )}
+                      </span>
+                      <input
+                        inputMode="decimal"
+                        value={weightKg}
+                        onChange={(e) => setWeightKg(e.target.value)}
+                        placeholder="VD: 58"
+                        className={`mt-1 w-full rounded-xl border bg-white px-2.5 py-1.5 text-xs tabular-nums focus:outline-none ${
+                          reviewAlerts.weightReason
+                            ? 'border-amber-500 ring-1 ring-amber-300 font-bold text-amber-950 focus:border-emerald-500'
+                            : 'border-slate-200 font-normal text-slate-900 focus:border-emerald-500'
+                        }`}
+                      />
+                    </label>
+                    {reviewAlerts.weightReason && (
+                      <p className="mt-1 text-[10px] leading-snug text-amber-900 font-medium">
+                        {reviewAlerts.weightReason}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="min-w-0 col-span-2 sm:col-span-1">
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="font-bold text-slate-700 inline-flex items-center gap-1">
+                        <span>BMI</span>
+                        {reviewAlerts.bmiReason && (
+                          <AlertTriangle className="w-3 h-3 text-amber-700 shrink-0" />
+                        )}
+                      </span>
+                      {shouldShowBmiHelper && computedBmiSuggestion !== undefined && (
+                        <button
+                          type="button"
+                          onClick={() => setBmi(String(computedBmiSuggestion))}
+                          className="text-[10px] font-bold text-emerald-700 hover:text-emerald-800 underline"
+                        >
+                          Dùng ~{computedBmiSuggestion}
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      aria-label="BMI"
+                      inputMode="decimal"
+                      value={bmi}
+                      onChange={(e) => setBmi(e.target.value)}
+                      placeholder="VD: 21.3"
+                      className={`mt-1 w-full rounded-xl border bg-white px-2.5 py-1.5 text-xs tabular-nums focus:outline-none ${
+                        reviewAlerts.bmiReason
+                          ? 'border-amber-500 ring-1 ring-amber-300 font-bold text-amber-950 focus:border-emerald-500'
+                          : 'border-slate-200 font-normal text-slate-900 focus:border-emerald-500'
+                      }`}
+                    />
+                    {reviewAlerts.bmiReason && (
+                      <p className="mt-1 text-[10px] leading-snug text-amber-900 font-medium">
+                        {reviewAlerts.bmiReason}
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2 min-w-0">
+                  <label className="block font-bold text-slate-700 min-w-0">
+                    Huyết áp (mmHg)
+                    <input
+                      value={bpMmHg}
+                      onChange={(e) => setBpMmHg(e.target.value)}
+                      placeholder="VD: 120/80"
+                      className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 font-normal text-slate-900 text-xs tabular-nums focus:border-emerald-500 focus:outline-none"
+                    />
+                  </label>
+                  <label className="block font-bold text-slate-700 min-w-0">
+                    Mạch (lần/phút)
+                    <input
+                      inputMode="numeric"
+                      value={pulseBpm}
+                      onChange={(e) => setPulseBpm(e.target.value)}
+                      placeholder="VD: 75"
+                      className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 font-normal text-slate-900 text-xs tabular-nums focus:border-emerald-500 focus:outline-none"
+                    />
+                  </label>
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="space-y-1.5 min-w-0">
@@ -376,7 +1000,15 @@ export function TimelineEventEditModal({
 
           <div className="space-y-1.5 min-w-0">
             <div className="flex items-center justify-between gap-2">
-              <span className="font-bold text-slate-700">Chỉ số</span>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="font-bold text-slate-700">Chỉ số</span>
+                {indexedMetrics.flagged.length > 0 && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900">
+                    <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
+                    {indexedMetrics.flagged.length} cần đối chiếu
+                  </span>
+                )}
+              </div>
               <button
                 type="button"
                 onClick={() =>
@@ -388,71 +1020,8 @@ export function TimelineEventEditModal({
                 <span>Thêm</span>
               </button>
             </div>
-            {metrics.map((met, idx) => (
-              <div
-                key={idx}
-                className="rounded-xl border border-slate-200 bg-slate-50/70 p-2 space-y-1.5 min-w-0"
-              >
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <input
-                    aria-label="Tên chỉ số"
-                    placeholder="Tên chỉ số"
-                    value={met.name}
-                    onChange={(e) =>
-                      setMetrics((prev) =>
-                        prev.map((item, i) => (i === idx ? { ...item, name: e.target.value } : item)),
-                      )
-                    }
-                    className="flex-1 min-w-0 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-semibold text-slate-900 text-xs focus:border-emerald-500 focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setMetrics((prev) => prev.filter((_, i) => i !== idx))}
-                    aria-label="Xóa chỉ số"
-                    className="h-8 w-8 shrink-0 rounded-lg border border-slate-200 bg-white text-slate-400 hover:bg-rose-50 hover:text-rose-600 inline-flex items-center justify-center"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-                <div className="grid grid-cols-3 gap-1.5 min-w-0">
-                  <input
-                    aria-label="Giá trị"
-                    placeholder="Giá trị"
-                    value={met.value}
-                    onChange={(e) =>
-                      setMetrics((prev) =>
-                        prev.map((item, i) => (i === idx ? { ...item, value: e.target.value } : item)),
-                      )
-                    }
-                    className="min-w-0 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-slate-800 text-[11px] tabular-nums focus:border-emerald-500 focus:outline-none"
-                  />
-                  <input
-                    aria-label="Đơn vị"
-                    placeholder="Đơn vị"
-                    value={met.unit}
-                    onChange={(e) =>
-                      setMetrics((prev) =>
-                        prev.map((item, i) => (i === idx ? { ...item, unit: e.target.value } : item)),
-                      )
-                    }
-                    className="min-w-0 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-slate-800 text-[11px] focus:border-emerald-500 focus:outline-none"
-                  />
-                  <input
-                    aria-label="Tham chiếu"
-                    placeholder="Tham chiếu"
-                    value={met.refRange}
-                    onChange={(e) =>
-                      setMetrics((prev) =>
-                        prev.map((item, i) =>
-                          i === idx ? { ...item, refRange: e.target.value } : item,
-                        ),
-                      )
-                    }
-                    className="min-w-0 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-slate-800 text-[11px] focus:border-emerald-500 focus:outline-none"
-                  />
-                </div>
-              </div>
-            ))}
+            {indexedMetrics.flagged.map(({ met, idx }) => renderMetricRowCard(met, idx))}
+            {indexedMetrics.regular.map(({ met, idx }) => renderMetricRowCard(met, idx))}
           </div>
 
           <label className="block font-bold text-slate-700">
@@ -500,7 +1069,7 @@ export function TimelineEventEditModal({
             disabled={isSaving || !title.trim()}
             className="min-h-[40px] px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-extrabold shadow-xs transition-all disabled:opacity-50"
           >
-            {isSaving ? 'Đang lưu...' : 'Lưu'}
+            {isSaving ? 'Đang lưu...' : reviewAlerts.hasAnyAlert ? 'Lưu & tắt cảnh báo' : 'Lưu'}
           </button>
         </div>
       </form>
