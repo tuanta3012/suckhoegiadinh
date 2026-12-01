@@ -97,6 +97,14 @@ export function isRecognizablePatientName(value?: string): value is string {
   return /[a-z]{2,}/.test(normalized);
 }
 
+export function shouldReuseEmptyOcrPlaceholder(
+  isWorkspaceAdmin: boolean,
+  placeholderAvailable: boolean,
+  hasNameConflict = false,
+): boolean {
+  return isWorkspaceAdmin && placeholderAvailable && !hasNameConflict;
+}
+
 function normalizePatientName(value: string): string {
   const sanitized = sanitizeOcrPatientName(value);
   let normalized = normalizeVietnamese(sanitized)

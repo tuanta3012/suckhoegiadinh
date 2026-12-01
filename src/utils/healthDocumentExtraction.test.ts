@@ -21,6 +21,28 @@ describe('mergeExtractedBatches', () => {
     ]);
   });
 
+  it('keeps the explicit fasting glucose result when OCR duplicates a conflicting GLUCOSE row', () => {
+    const merged = mergeExtractedBatches([{
+      firstPage: 1,
+      lastPage: 1,
+      extracted: {
+        metrics: [
+          { name: 'Glucose', standardKey: 'GLUCOSE', value: 6.01, unit: 'mmol/L' },
+          { name: 'Định lượng Glucose lúc đói', standardKey: 'GLUCOSE', value: 4.21, unit: 'mmol/L' },
+        ],
+      },
+    }]);
+    const metrics = merged.metrics as Array<Record<string, unknown>>;
+
+    expect(metrics).toHaveLength(1);
+    expect(metrics[0]).toMatchObject({
+      standardKey: 'GLUCOSE',
+      value: 4.21,
+      needsReview: true,
+    });
+    expect(metrics[0].reviewNote).toContain('6.01 mmol/L');
+  });
+
   it('merges page data, removes duplicates, and retains page provenance', () => {
     const merged = mergeExtractedBatches([
       {

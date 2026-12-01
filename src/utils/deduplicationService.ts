@@ -428,6 +428,16 @@ export function cleanAndDeduplicateDiagnoses(diagnoses: string[]): string[] {
   }
 
   const rawIcdItems = Array.from(icdMap.values());
+  const semanticDiagnosisKey = (text: string): string | undefined => {
+    const normalized = removeVietnameseAccents(normalizeMedicalText(text));
+    if (
+      /\b(ast|got|aspartate aminotransferase|aspartate transaminase)\b/.test(normalized) &&
+      /\b(tang|cao|elevat|increased)\b/.test(normalized)
+    ) {
+      return 'AST_ELEVATION';
+    }
+    return undefined;
+  };
   const stripIcdTokens = (text: string, icdCode: string | null) => {
     let clean = text;
     if (icdCode) {
@@ -454,6 +464,13 @@ export function cleanAndDeduplicateDiagnoses(diagnoses: string[]): string[] {
 
   for (const nonIcd of nonIcdItems) {
     const isSubsumed = resultItems.some((accepted) => {
+      const diagnosisKey = semanticDiagnosisKey(nonIcd.cleaned);
+      if (diagnosisKey && diagnosisKey === semanticDiagnosisKey(accepted.cleaned)) {
+        if (nonIcd.cleaned.length > accepted.cleaned.length) {
+          resultItems[resultItems.indexOf(accepted)] = nonIcd;
+        }
+        return true;
+      }
       if (accepted.canonicalText === nonIcd.canonicalText) return true;
       if (
         nonIcd.canonicalText.length >= 4 &&
@@ -679,30 +696,54 @@ function parseScalarAndUnitForDedup(
   return { value: rawVal, unit };
 }
 
+function isExplicitFastingGlucose(metric: Partial<HealthMetric>): boolean {
+  const normalized = removeVietnameseAccents(normalizeMedicalText(metric.name || ''));
+  return (
+    /\b(glucose|duong)\b/.test(normalized) &&
+    /\b(luc doi|fasting|0h)\b/.test(normalized)
+  );
+}
+
 function mergeMetricRecord(existing: HealthMetric, incoming: HealthMetric): HealthMetric {
+  const resolvedKey = resolveCanonicalMetricKey(existing);
+  const existingIsFasting = resolvedKey === 'GLUCOSE' && isExplicitFastingGlucose(existing);
+  const incomingIsFasting = resolvedKey === 'GLUCOSE' && isExplicitFastingGlucose(incoming);
+  const preferIncomingFasting = incomingIsFasting && !existingIsFasting;
+  const preferred = preferIncomingFasting ? incoming : existing;
+  const other = preferIncomingFasting ? existing : incoming;
+  const conflictingGlucoseRows =
+    resolvedKey === 'GLUCOSE' &&
+    (existing.value !== incoming.value || existing.unit !== incoming.unit) &&
+    (existingIsFasting || incomingIsFasting);
   const keepExistingNumeric =
     typeof existing.value === 'number' && Number.isFinite(existing.value);
   const preferIncomingNumeric =
     !keepExistingNumeric && typeof incoming.value === 'number' && Number.isFinite(incoming.value);
 
-  const resolvedKey = resolveCanonicalMetricKey(existing);
   const existingUnitLower = normalizeMetricUnitToken(existing.unit || '');
   const incomingUnitLower = normalizeMetricUnitToken(incoming.unit || '');
-  const primaryValue = preferIncomingNumeric ? incoming.value : existing.value;
-  const primaryUnit = existing.unit || incoming.unit || '';
+  const preferredSecondary = preferIncomingFasting ? incoming : existing;
+  const primaryValue = preferIncomingFasting
+    ? incoming.value
+    : preferIncomingNumeric
+      ? incoming.value
+      : existing.value;
+  const primaryUnit = preferIncomingFasting
+    ? incoming.unit
+    : existing.unit || incoming.unit || '';
 
   let secondaryValue =
-    existing.secondaryValue !== undefined &&
+    preferredSecondary.secondaryValue !== undefined &&
     isAllowedSecondaryMetricUnit(
       resolvedKey,
       primaryUnit,
-      existing.secondaryUnit || '',
+      preferredSecondary.secondaryUnit || '',
       primaryValue,
-      existing.secondaryValue,
+      preferredSecondary.secondaryValue,
     )
-      ? existing.secondaryValue
+      ? preferredSecondary.secondaryValue
       : undefined;
-  let secondaryUnit = secondaryValue !== undefined ? existing.secondaryUnit : undefined;
+  let secondaryUnit = secondaryValue !== undefined ? preferredSecondary.secondaryUnit : undefined;
 
   if (
     secondaryValue === undefined &&
@@ -737,21 +778,26 @@ function mergeMetricRecord(existing: HealthMetric, incoming: HealthMetric): Heal
   }
 
   return sanitizeMetricCrossColumnLeak({
-    ...incoming,
-    ...existing,
-    name: existing.name.length >= incoming.name.length ? existing.name : incoming.name,
-    category: existing.category || incoming.category,
+    ...other,
+    ...preferred,
+    name: preferred.name.length >= other.name.length ? preferred.name : other.name,
+    category: preferred.category || other.category,
     value: primaryValue,
     unit: primaryUnit,
     ...(secondaryValue !== undefined ? { secondaryValue } : { secondaryValue: undefined }),
     ...(secondaryUnit ? { secondaryUnit } : { secondaryUnit: undefined }),
     standardKey: existing.standardKey || incoming.standardKey,
     refRange: existing.refRange || incoming.refRange,
-    status: existing.status || incoming.status,
-    interpretationNote: existing.interpretationNote || incoming.interpretationNote,
+    status: preferred.status || other.status,
+    interpretationNote: preferred.interpretationNote || other.interpretationNote,
     needsAttention:
-      existing.needsAttention !== undefined ? existing.needsAttention : incoming.needsAttention,
-    ...(existing.needsReview || incoming.needsReview
+      preferred.needsAttention !== undefined ? preferred.needsAttention : other.needsAttention,
+    ...(conflictingGlucoseRows
+      ? {
+          needsReview: true,
+          reviewNote: `Có nhiều giá trị GLUCOSE trong cùng sự kiện; ưu tiên dòng Glucose lúc đói (${primaryValue} ${primaryUnit}), giá trị còn lại (${other.value} ${other.unit}) cần đối chiếu phiếu gốc để loại trừ nhầm eAG/OCR.`,
+        }
+      : existing.needsReview || incoming.needsReview
       ? {
           needsReview: Boolean(existing.needsReview || incoming.needsReview),
           reviewNote: existing.reviewNote || incoming.reviewNote,
@@ -827,7 +873,10 @@ function insertMetricIntoDedupMap(metricMap: Map<string, HealthMetric>, metric: 
       metricMap.set(baseKey, item);
       continue;
     }
-    if (areDistinctClinicalTests(current, item)) {
+    const fastingGlucoseCollision =
+      baseKey === 'GLUCOSE' &&
+      (isExplicitFastingGlucose(current) || isExplicitFastingGlucose(item));
+    if (areDistinctClinicalTests(current, item) && !fastingGlucoseCollision) {
       const itemKey = resolveCanonicalMetricKey(item);
       const currentKey = resolveCanonicalMetricKey(current);
       if (itemKey !== currentKey && !metricMap.has(itemKey)) {
@@ -835,10 +884,24 @@ function insertMetricIntoDedupMap(metricMap: Map<string, HealthMetric>, metric: 
         continue;
       }
       const subToken = normalizeMetricUnitToken(item.unit || '') || 'alt';
-      const safeSuffix = removeVietnameseAccents(item.name).toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 10);
-      const distinctKey = `${baseKey}::${subToken}_${safeSuffix || 'sub'}`;
+      const safeSuffix = removeVietnameseAccents(item.name)
+        .toUpperCase()
+        .replace(/[^A-Z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 24);
+      const safeUnit = subToken
+        .toUpperCase()
+        .replace(/%/g, 'PCT')
+        .replace(/[^A-Z0-9#]+/g, '_')
+        .replace(/^_+|_+$/g, '');
+      const distinctKey = `${baseKey}_${safeUnit}_${safeSuffix || 'SUB'}`;
       const existingSub = metricMap.get(distinctKey);
-      metricMap.set(distinctKey, existingSub ? mergeMetricRecord(existingSub, item) : item);
+      metricMap.set(
+        distinctKey,
+        existingSub
+          ? mergeMetricRecord(existingSub, item)
+          : { ...item, standardKey: distinctKey },
+      );
       continue;
     }
     if (areCompatibleMetricUnits(baseKey, current.unit || '', item.unit || '')) {
@@ -846,9 +909,19 @@ function insertMetricIntoDedupMap(metricMap: Map<string, HealthMetric>, metric: 
       continue;
     }
     const unitToken = normalizeMetricUnitToken(item.unit || '') || 'alt';
-    const altKey = `${baseKey}::${unitToken}`;
+    const safeUnit = unitToken
+      .toUpperCase()
+      .replace(/%/g, 'PCT')
+      .replace(/[^A-Z0-9#]+/g, '_')
+      .replace(/^_+|_+$/g, '');
+    const altKey = `${baseKey}_${safeUnit || 'ALT'}`;
     const altCurrent = metricMap.get(altKey);
-    metricMap.set(altKey, altCurrent ? mergeMetricRecord(altCurrent, item) : item);
+    metricMap.set(
+      altKey,
+      altCurrent
+        ? mergeMetricRecord(altCurrent, item)
+        : { ...item, standardKey: altKey },
+    );
   }
 }
 

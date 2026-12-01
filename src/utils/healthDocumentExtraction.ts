@@ -542,9 +542,22 @@ export function cleanExtractedJson(value: unknown): JsonRecord {
           .replace(/\s+/g, '_');
         let targetKey = baseIdentity;
         let existing = metrics.get(targetKey);
+        const isFastingGlucose = (metric: JsonRecord) => {
+          const name = normalizeVietnamese(String(metric.name || ''));
+          return (
+            baseIdentity === 'GLUCOSE' &&
+            /\b(glucose|duong)\b/.test(name) &&
+            /\b(luc doi|fasting|0h)\b/.test(name)
+          );
+        };
+        const fastingGlucoseCollision =
+          existing &&
+          baseIdentity === 'GLUCOSE' &&
+          (isFastingGlucose(existing) || isFastingGlucose(cleanedMetric));
 
         if (
           existing &&
+          !fastingGlucoseCollision &&
           (areDistinctClinicalTests(
             existing as unknown as HealthMetric,
             cleanedMetric as unknown as HealthMetric,
@@ -556,17 +569,41 @@ export function cleanExtractedJson(value: unknown): JsonRecord {
             ))
         ) {
           const unitToken = normalizeMetricUnitToken(String(cleanedMetric.unit || '')) || 'alt';
-          const nameSuffix = String(cleanedMetric.name || '')
-            .toLowerCase()
-            .replace(/[^a-z0-9]/g, '')
-            .slice(0, 10);
-          targetKey = `${baseIdentity}::${unitToken}_${nameSuffix || 'sub'}`;
+          const safeUnit = unitToken
+            .toUpperCase()
+            .replace(/%/g, 'PCT')
+            .replace(/[^A-Z0-9#]+/g, '_')
+            .replace(/^_+|_+$/g, '');
+          const nameSuffix = normalizeVietnamese(String(cleanedMetric.name || ''))
+            .toUpperCase()
+            .replace(/[^A-Z0-9]+/g, '_')
+            .replace(/^_+|_+$/g, '')
+            .slice(0, 24);
+          targetKey = `${baseIdentity}_${safeUnit || 'ALT'}_${nameSuffix || 'SUB'}`;
           existing = metrics.get(targetKey);
         }
 
         if (!existing) {
-          metrics.set(targetKey, cleanedMetric);
+          metrics.set(targetKey, {
+            ...cleanedMetric,
+            standardKey: targetKey,
+          });
         } else {
+          const existingIsFasting = isFastingGlucose(existing);
+          const incomingIsFasting = isFastingGlucose(cleanedMetric);
+          const hasConflictingFastingValue =
+            baseIdentity === 'GLUCOSE' &&
+            (existing.value !== cleanedMetric.value || existing.unit !== cleanedMetric.unit) &&
+            (existingIsFasting || incomingIsFasting);
+          if (hasConflictingFastingValue) {
+            const preferred = incomingIsFasting ? cleanedMetric : existing;
+            const otherValue = incomingIsFasting ? existing : cleanedMetric;
+            Object.assign(existing, preferred, {
+              needsReview: true,
+              reviewNote: `Có nhiều giá trị GLUCOSE trong cùng sự kiện; ưu tiên dòng Glucose lúc đói (${preferred.value} ${preferred.unit || ''}), giá trị còn lại (${otherValue.value} ${otherValue.unit || ''}) cần đối chiếu phiếu gốc để loại trừ nhầm eAG/OCR.`,
+            });
+            continue;
+          }
           const existingUnit = normalizeMetricUnitToken(String(existing.unit || ''));
           const newUnit = normalizeMetricUnitToken(String(cleanedMetric.unit || ''));
           if (

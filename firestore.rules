@@ -32,11 +32,16 @@ service cloud.firestore {
     }
 
     function isAdmin(familyId) {
-      return signedIn() && 
-        (
-          (exists(/databases/$(database)/documents/families/$(familyId)) && get(/databases/$(database)/documents/families/$(familyId)).data.adminUid == request.auth.uid)
-          || (request.resource != null && request.resource.data.adminUid == request.auth.uid)
-        );
+      return signedIn() &&
+        exists(/databases/$(database)/documents/families/$(familyId)) &&
+        get(/databases/$(database)/documents/families/$(familyId)).data.adminUid == request.auth.uid;
+    }
+
+    function legacyFamilyAdmin(familyId) {
+      return signedIn() &&
+        exists(/databases/$(database)/documents/families/$(familyId)) &&
+        get(/databases/$(database)/documents/families/$(familyId)).data.adminUid == request.auth.uid &&
+        get(/databases/$(database)/documents/families/$(familyId)).data.adminEmail.lower() == authenticatedEmail();
     }
 
     match /workspaceAccess/{email} {
@@ -79,7 +84,7 @@ service cloud.firestore {
       match /members/{memberUid} {
         allow get: if signedIn() && (request.auth.uid == memberUid || activeMember(familyId) || isAdmin(familyId));
         allow list: if activeMember(familyId) || isAdmin(familyId);
-        allow create, update: if isAdmin(familyId) || request.auth.uid == memberUid;
+        allow create, update: if isAdmin(familyId);
         allow delete: if isAdmin(familyId);
       }
     }
@@ -95,11 +100,29 @@ service cloud.firestore {
         (resource != null && resource.data.adminEmail == authenticatedEmail())
       );
       allow list: if signedIn() && resource.data.adminEmail == authenticatedEmail();
-      allow create, update, delete: if signedIn() && (
-        authenticatedEmail() == email ||
-        (request.resource != null && request.resource.data.adminEmail == authenticatedEmail()) ||
-        (resource != null && resource.data.adminEmail == authenticatedEmail())
-      );
+      allow create: if signedIn() &&
+        request.resource.data.adminEmail == authenticatedEmail() &&
+        (
+          workspaceAdmin(authenticatedEmail()) ||
+          legacyFamilyAdmin(request.resource.data.familyId)
+        );
+      allow update: if signedIn() &&
+        resource.data.adminEmail == authenticatedEmail() &&
+        request.resource.data.adminEmail == authenticatedEmail() &&
+        (
+          workspaceAdmin(authenticatedEmail()) ||
+          legacyFamilyAdmin(resource.data.familyId)
+        ) &&
+        (
+          workspaceAdmin(authenticatedEmail()) ||
+          legacyFamilyAdmin(request.resource.data.familyId)
+        );
+      allow delete: if signedIn() &&
+        resource.data.adminEmail == authenticatedEmail() &&
+        (
+          workspaceAdmin(authenticatedEmail()) ||
+          legacyFamilyAdmin(resource.data.familyId)
+        );
     }
 
     // Legacy support (optional, but good for transition)

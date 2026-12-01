@@ -40,6 +40,8 @@ The client saves the original document to the connected workspace (or to app-pri
 
 After queued OCR saves, each changed member profile is automatically normalized, deduplicated, and summarized. A previously saved comprehensive analysis is cleared when its timeline changes; the automatic step does not rerun it, so the four-layer analysis remains a user-initiated action.
 
+Metric normalization reads rows in page order, keeps primary and converted values distinct, canonicalizes metric keys, and deduplicates each event by key. Conflicting glucose rows prefer an explicitly labeled fasting result and are flagged with a review note; eAG remains separate from fasting glucose. Equivalent diagnoses are deduplicated, while pending clinical follow-ups are carried into both `clinicalPendingItems` and the summary narrative. Source ownership, processing status, and page progress remain explicit during profile normalization.
+
 If OCR identifies a subject, the client performs the configured member-matching flow before saving. If the subject name is missing or does not match, the user can manually select an existing member or create a new member. The original remains unresolved until saving succeeds. A batch failure is surfaced explicitly and the original remains available for retry/manual entry.
 
 Native builds retain local workspace/profile metadata and original document bytes in app-private storage. Local-only data is not uploaded or merged automatically; after connecting Drive, the user can explicitly confirm a one-way copy. Browser-selected files still waiting in the upload queue are not persisted.

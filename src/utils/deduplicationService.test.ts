@@ -45,6 +45,14 @@ describe('Deduplication Service', () => {
       expect(cleaned.diagnoses).toEqual(['Viêm phế quản cấp', 'Tăng huyết áp']);
     });
 
+    it('deduplicates equivalent AST diagnoses and keeps the fuller wording', () => {
+      const event: Partial<HealthEvent> = {
+        diagnoses: ['Tăng AST (GOT) đơn độc nhẹ', 'Tăng hoạt độ AST (GOT)'],
+      };
+
+      expect(cleanAndDeduplicateEventData(event).diagnoses).toEqual(['Tăng AST (GOT) đơn độc nhẹ']);
+    });
+
     it('deduplicates diagnoses by ICD-10 code and normalizes medical spelling variants', () => {
       const event: Partial<HealthEvent> = {
         diagnoses: [
@@ -59,6 +67,23 @@ describe('Deduplication Service', () => {
       expect(cleaned.diagnoses).toContain('Bệnh tăng huyết áp vô căn (nguyên phát) (I10)');
       expect(cleaned.diagnoses).toContain('Bệnh đái tháo đường không phụ thuộc insulin (E11)');
       expect(cleaned.diagnoses).toContain('Tăng lipid máu hỗn hợp (E78.2)');
+    });
+
+    it('prefers the explicit fasting glucose row and flags conflicting glucose values for review', () => {
+      const cleaned = cleanAndDeduplicateEventData({
+        metrics: [
+          { name: 'Glucose', standardKey: 'GLUCOSE', value: 6.01, unit: 'mmol/L' },
+          { name: 'Định lượng Glucose lúc đói', standardKey: 'GLUCOSE', value: 4.21, unit: 'mmol/L' },
+        ],
+      });
+
+      expect(cleaned.metrics).toHaveLength(1);
+      expect(cleaned.metrics?.[0]).toMatchObject({
+        standardKey: 'GLUCOSE',
+        value: 4.21,
+        needsReview: true,
+        reviewNote: expect.stringContaining('6.01 mmol/L'),
+      });
     });
 
     it('removes duplicate medications, keeping richer details', () => {
@@ -1006,25 +1031,27 @@ describe('Deduplication Service', () => {
         ],
       });
 
-      const byKey = new Map((cleaned.metrics || []).map((m) => [`${m.standardKey}::${m.unit}`, m]));
-      expect(byKey.get('PLT::10³/µL')?.value).toBe(271);
-      expect(byKey.get('PLT::10³/µL')?.secondaryValue).toBeUndefined();
-      expect(byKey.get('PDW::10 GSD')?.value).toBe(13.8);
+      const byKey = new Map((cleaned.metrics || []).map((m) => [m.standardKey, m]));
+      expect(byKey.get('PLT')?.value).toBe(271);
+      expect(byKey.get('PLT')?.secondaryValue).toBeUndefined();
+      expect(byKey.get('PDW')?.value).toBe(13.8);
 
-      expect(byKey.get('HGB::g/dL')?.value).toBe(14.3);
-      expect(byKey.get('HGB::g/dL')?.secondaryValue).toBeUndefined();
-      expect(byKey.get('MCH::pg')?.value).toBe(28.8);
+      expect(byKey.get('HGB')?.value).toBe(14.3);
+      expect(byKey.get('HGB')?.secondaryValue).toBeUndefined();
+      expect(byKey.get('MCH')?.value).toBe(28.8);
 
-      expect(byKey.get('WBC::10³/µL')?.value).toBe(4.7);
-      expect(byKey.get('WBC::10³/µL')?.secondaryValue).toBeUndefined();
+      expect(byKey.get('WBC')?.value).toBe(4.7);
+      expect(byKey.get('WBC')?.secondaryValue).toBeUndefined();
 
-      expect(byKey.get('GLUCOSE::mmol/L')?.value).toBe(4.86);
-      expect(byKey.get('GLUCOSE::mmol/L')?.secondaryValue).toBeUndefined();
-      expect(byKey.get('EAG::mg/dL')?.value).toBe(105);
+      expect(byKey.get('GLUCOSE')?.value).toBe(4.86);
+      expect(byKey.get('GLUCOSE')?.secondaryValue).toBeUndefined();
+      expect(byKey.get('EAG')?.value).toBe(105);
 
       // Incompatible units on unknown keys stay distinct instead of folding into secondaryValue
-      expect(byKey.get('CUSTOM_X::%')?.value).toBe(12);
-      expect(byKey.get('CUSTOM_X::g/L')?.value).toBe(4.5);
+      expect(byKey.get('CUSTOM_X')?.value).toBe(12);
+      expect(byKey.get('CUSTOM_X_G_L')?.value).toBe(4.5);
+      expect(new Set((cleaned.metrics || []).map((m) => m.standardKey)).size).toBe(cleaned.metrics?.length);
+      expect((cleaned.metrics || []).every((m) => /^[A-Z0-9_#]+$/.test(m.standardKey || ''))).toBe(true);
     });
   });
 });

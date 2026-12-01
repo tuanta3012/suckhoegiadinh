@@ -951,6 +951,41 @@ describe('health profile', () => {
         expect.stringContaining('HbA1c'),
       ]),
     );
+    expect(summary.narrative).toContain('Mục cần theo dõi:');
+    expect(summary.narrative).toContain('giải phẫu bệnh');
+    const refreshed = summarizeTimeline(
+      [{
+        ...event,
+        id: 'evt-biopsy-refresh',
+        date: '2026-03-10',
+        title: 'Nội soi',
+        advice: 'Chờ kết quả giải phẫu bệnh.',
+      }],
+      summary.narrative,
+      member,
+    );
+    expect(refreshed.narrative?.match(/Mục cần theo dõi:/g)).toHaveLength(1);
+  });
+
+  it('surfaces conflicting GLUCOSE values as a profile-level review item after preferring the fasting row', () => {
+    const parsed = parseHealthProfile({
+      timeline: [{
+        ...event,
+        metrics: [
+          { name: 'HbA1c', standardKey: 'HBA1C', value: 5.4, unit: '%' },
+          { name: 'Glucose', standardKey: 'GLUCOSE', value: 6.01, unit: 'mmol/L' },
+          { name: 'Định lượng Glucose lúc đói', standardKey: 'GLUCOSE', value: 4.21, unit: 'mmol/L' },
+        ],
+      }],
+    }, member);
+
+    expect(parsed.timeline[0].metrics.filter((metric) => metric.standardKey === 'GLUCOSE')).toHaveLength(1);
+    expect(parsed.timeline[0].metrics.find((metric) => metric.standardKey === 'GLUCOSE')).toMatchObject({
+      value: 4.21,
+      needsReview: true,
+    });
+    expect(parsed.timeline[0].needsReview).toBe(true);
+    expect(parsed.timeline[0].reviewNote).toContain('6.01 mmol/L');
   });
 
   it('extracts per-field review alerts cleanly and permanently dismisses needsReview after saving once via updateTimelineEventInProfile', () => {

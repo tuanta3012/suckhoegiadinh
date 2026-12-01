@@ -230,6 +230,7 @@ import {
   isOcrSubjectMatchedToMember,
   isRecognizablePatientName,
   sanitizeOcrPatientName,
+  shouldReuseEmptyOcrPlaceholder,
   type DuplicateMemberPair,
 } from '../utils/ocrSubjectRouting';
 import {
@@ -5941,10 +5942,15 @@ export function HealthDashboard({
 
     try {
       const emptyPlaceholder = findEmptyPlaceholder();
+      const reusePlaceholder = shouldReuseEmptyOcrPlaceholder(
+        isWorkspaceAdmin,
+        Boolean(emptyPlaceholder),
+        hasSameNameConflict,
+      );
       let targetMember: FamilyMember;
       let updatedWorkspace: HealthDriveWorkspace;
-      if (emptyPlaceholder && !hasSameNameConflict) {
-        // Ưu tiên CẬP NHẬT/ĐỔI TÊN thành viên rỗng 'Thành viên mới' sẵn có
+      if (emptyPlaceholder && reusePlaceholder) {
+        // Chỉ Admin được đổi tên placeholder dùng chung; thành viên khác tạo hồ sơ riêng.
         if (currentWorkspace.rootFolderId !== 'local_offline_workspace' && driveAuthorized) {
           try {
             updatedWorkspace = await updateDriveFamilyMember(currentWorkspace, emptyPlaceholder.id, {
@@ -6641,8 +6647,14 @@ export function HealthDashboard({
             candidate.name.toLowerCase().includes('thanh vien');
           return isPlaceholder && Boolean(profile && profile.timeline.length === 0);
         });
-        const memberId = placeholderMember?.id || `member_${crypto.randomUUID().slice(0, 12)}`;
-        const updatedWorkspace = placeholderMember && isWorkspaceAdmin
+        const reusePlaceholder = shouldReuseEmptyOcrPlaceholder(
+          isWorkspaceAdmin,
+          Boolean(placeholderMember),
+        );
+        const memberId = reusePlaceholder && placeholderMember
+          ? placeholderMember.id
+          : `member_${crypto.randomUUID().slice(0, 12)}`;
+        const updatedWorkspace = reusePlaceholder && placeholderMember
           ? await updateDriveFamilyMember(currentWorkspace, memberId, {
               name: cleanName,
               birthDate: draft.extracted.patientBirthDate || undefined,

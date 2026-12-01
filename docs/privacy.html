@@ -115,12 +115,12 @@
         <h2>2. Google Sign-In và Google Drive</h2>
         <p>Khi đăng nhập và cấp quyền Drive, Ứng dụng sử dụng thông tin tài khoản Google để xác thực và gọi Google Drive API nhằm đọc, tạo, cập nhật hồ sơ và tải tài liệu lên thư mục gia đình đã chọn.</p>
         <ul>
-            <li>Ứng dụng yêu cầu scope <code>https://www.googleapis.com/auth/drive.file</code>; người dùng cần cấp quyền truy cập thư mục dùng chung cho tài khoản Google của họ.</li>
+            <li>Ứng dụng hiện yêu cầu scope <code>https://www.googleapis.com/auth/drive</code> để tìm và quản lý các tệp trong Workspace dùng chung, cùng scope <code>https://www.googleapis.com/auth/calendar.events</code> cho đồng bộ lịch. Đây là quyền rộng hơn <code>drive.file</code>; chỉ cấp quyền cho tài khoản đáng tin cậy.</li>
             <li>Ứng dụng không nhận mật khẩu Google. Có thể thu hồi quyền đã cấp trong phần bảo mật của Tài khoản Google.</li>
         </ul>
 
         <h2>3. Xử lý tài liệu bằng Gemini AI</h2>
-        <p>Khi người dùng yêu cầu trích xuất, tổng hợp, phân tích hoặc hỏi đáp, tài liệu và phần hồ sơ liên quan được gửi trực tiếp từ ứng dụng đến Google Gemini API để xử lý. Các tác vụ AI sử dụng API key được cấu hình trong mục “Tài nguyên AI”; key trong tệp dùng chung Google Drive là văn bản thuần và người có quyền đọc thư mục có thể xem, sử dụng key. Không gửi dữ liệu y tế nếu chưa đồng ý với việc xử lý đó.</p>
+        <p>Khi người dùng yêu cầu trích xuất, tổng hợp, phân tích hoặc hỏi đáp, ứng dụng gửi tài liệu và phần hồ sơ liên quan qua API backend bằng HTTPS; backend chuyển nội dung cần xử lý đến Google Gemini API. API key của Workspace được gửi cùng yêu cầu đến backend để gọi Gemini. Key lưu trong tệp dùng chung Google Drive là văn bản thuần nên người có quyền đọc thư mục có thể xem và sử dụng key. Không gửi dữ liệu y tế nếu chưa đồng ý với việc xử lý đó.</p>
 
         <h2>4. Bảo vệ và giới hạn</h2>
         <p>Ứng dụng chỉ lưu dữ liệu sức khỏe trên Drive gia đình đã chọn; dữ liệu không được mã hóa đầu-cuối bởi ứng dụng. Không dùng chung thiết bị đã mở khóa, bảo vệ tài khoản Google bằng xác thực mạnh và rà soát quyền thành viên. Nội dung trích xuất tự động có thể sai và không thay thế tư vấn y tế.</p>

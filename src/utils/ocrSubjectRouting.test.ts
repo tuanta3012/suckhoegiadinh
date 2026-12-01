@@ -8,6 +8,7 @@ import {
   isOcrSubjectMatchedToMember,
   isRecognizablePatientName,
   sanitizeOcrPatientName,
+  shouldReuseEmptyOcrPlaceholder,
 } from './ocrSubjectRouting';
 
 const member: FamilyMember = {
@@ -87,6 +88,12 @@ describe('OCR subject routing', () => {
 
   it('does not assign a document when OCR did not identify a usable name', () => {
     expect(findMemberByOcrPatientName('Không rõ', [member]).matched).toBeUndefined();
+  });
+
+  it('only reuses an empty placeholder for admins, creating a separate profile for members', () => {
+    expect(shouldReuseEmptyOcrPlaceholder(true, true)).toBe(true);
+    expect(shouldReuseEmptyOcrPlaceholder(false, true)).toBe(false);
+    expect(shouldReuseEmptyOcrPlaceholder(true, true, true)).toBe(false);
   });
 
   it('only confirms a target member when OCR has a matching subject', () => {

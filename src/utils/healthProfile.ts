@@ -1156,7 +1156,11 @@ export function auditProfileAnomalies(
   }
 
   const auditedByChronoIdx = chronological.map(({ evt }, chronoIdx) => {
-    const eventReasons: string[] = [];
+    const eventReasons: string[] = Array.isArray(evt.metrics)
+      ? evt.metrics
+          .filter((metric) => metric.needsReview && metric.reviewNote)
+          .map((metric) => `${metric.name}: ${metric.reviewNote}`)
+      : [];
 
     // Làm sạch tên bệnh nhân dính ký tự rác OCR
     const rawPatientName = evt.patientName || evt.patientInfo?.name;
@@ -1724,6 +1728,13 @@ export function summarizeTimeline(
     })?.nextFollowUp;
 
   const clinicalPendingItems = collectClinicalPendingItems(chronologicalTimeline);
+  const pendingNarrativeMarker = '\n\nMục cần theo dõi:';
+  const baseNarrative = typeof narrative === 'string'
+    ? narrative.split(/(?:^|\n\n)Mục cần theo dõi:/)[0].trim()
+    : '';
+  const syncedNarrative = clinicalPendingItems.length > 0
+    ? `${baseNarrative ? `${baseNarrative}${pendingNarrativeMarker}` : 'Mục cần theo dõi:'} ${clinicalPendingItems.join(' ')}`
+    : baseNarrative || undefined;
 
   return {
     latestEventDate: latest?.date,
@@ -1733,7 +1744,7 @@ export function summarizeTimeline(
     ...(bloodType ? { bloodType } : {}),
     nextFollowUp: followUp,
     ...(clinicalPendingItems.length > 0 ? { clinicalPendingItems } : {}),
-    narrative,
+    narrative: syncedNarrative,
   };
 }
 
