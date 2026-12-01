@@ -8433,7 +8433,7 @@ export function HealthDashboard({
         ref={mainContentRef}
         className={activeTab === 'assistant'
           ? 'flex-1 min-h-0 max-w-6xl w-full mx-auto px-3 sm:px-4 pt-2 sm:pt-3 assistant-viewport-content overflow-hidden flex flex-col'
-          : 'flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-y-contain max-w-6xl w-full mx-auto px-4 py-4 sm:py-6 pb-[calc(6.5rem+env(safe-area-inset-bottom,0px))]'}>
+          : 'flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-y-contain max-w-6xl w-full mx-auto px-4 py-4 sm:py-6 pb-[calc(10rem+env(safe-area-inset-bottom,0px))]'}>
         {errorMessage && (() => {
           const isDriveApiDisabled =
             errorMessage.includes('drive.googleapis.com') ||

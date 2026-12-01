@@ -980,6 +980,32 @@ function deduplicateRecommendationsList(recommendations?: string[]): string[] | 
   return cleaned.length > 0 ? cleaned : undefined;
 }
 
+function normalizeVaccineDedupKey(
+  vaccineName: string,
+  doseNumber?: string | number,
+  administeredDate?: string,
+  lotNumber?: string,
+): string {
+  const cleaned = removeVietnameseAccents(vaccineName || '')
+    .toLowerCase()
+    .replace(/\b\d+(\.\d+)?\s*(mcg|mg|ml|µg|ug|iu|UI)(\/\d+\s*(ml|mg))?\b/g, '')
+    .replace(/\b(viem gan b|hep b|hpv|vac xin|vaccine)\b/g, '')
+    .replace(/[^a-z0-9]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  let core = cleaned;
+  if (/engerix/i.test(cleaned)) core = 'engerix-b';
+  else if (/hbvax|gene|bivax/i.test(cleaned)) core = 'gene-hbvax';
+  else if (/pentaxim/i.test(cleaned)) core = 'pentaxim';
+  else if (/hexaxim/i.test(cleaned)) core = 'hexaxim';
+  else if (/gardasil/i.test(cleaned)) core = 'gardasil';
+  else if (/verorab|rabipur/i.test(cleaned)) core = 'verorab';
+
+  const dose = doseNumber !== undefined && doseNumber !== null ? String(doseNumber).replace(/[^0-9]/g, '') : '';
+  return `${core}_dose${dose}`;
+}
+
 /**
  * Khử trùng lặp nội dung BÊN TRONG của một sự kiện y tế (diagnoses, medications, metrics, imaging, advice, notes)
  */
@@ -1079,17 +1105,19 @@ export function cleanAndDeduplicateEventData<T extends Partial<HealthEvent>>(eve
     const vaxMap = new Map<string, VaccinationRecord>();
     for (const vax of event.vaccinations) {
       if (!vax || typeof vax.vaccineName !== 'string' || !vax.vaccineName.trim()) continue;
-      const vaxKey = [
-        removeVietnameseAccents(vax.vaccineName.toLowerCase().trim()),
-        (vax.administeredDate || '').trim(),
-        (vax.lotNumber || '').trim().toLowerCase(),
-      ].join('|');
+      const vaxKey = normalizeVaccineDedupKey(
+        vax.vaccineName,
+        vax.doseNumber,
+        vax.administeredDate,
+        vax.lotNumber,
+      );
       const existing = vaxMap.get(vaxKey);
       if (!existing) {
         vaxMap.set(vaxKey, { ...vax, vaccineName: vax.vaccineName.trim() });
       } else {
         vaxMap.set(vaxKey, {
           ...existing,
+          vaccineName: existing.vaccineName.length >= vax.vaccineName.length ? existing.vaccineName : vax.vaccineName.trim(),
           targetDisease: existing.targetDisease || vax.targetDisease,
           doseNumber: existing.doseNumber ?? vax.doseNumber,
           lotNumber: existing.lotNumber || vax.lotNumber,

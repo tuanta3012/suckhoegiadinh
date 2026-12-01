@@ -4,9 +4,11 @@ import type {
   FamilyMember,
   HealthEvent,
   HealthMetric,
+  ImagingResult,
   Medication,
   PatientMetadata,
   PhysicalExam,
+  VaccinationRecord,
   VitalsSnapshot,
 } from '../types';
 import { BackPriority, useBackHandler } from '../utils/backNavigation';
@@ -258,6 +260,12 @@ export function TimelineEventEditModal({
       };
     }),
   );
+  const [vaccinations, setVaccinations] = useState<VaccinationRecord[]>(
+    event.vaccinations && event.vaccinations.length > 0 ? [...event.vaccinations] : [],
+  );
+  const [imagingResults, setImagingResults] = useState<ImagingResult[]>(
+    event.imagingResults && event.imagingResults.length > 0 ? [...event.imagingResults] : [],
+  );
   const [advice, setAdvice] = useState(event.advice || '');
   const [nextFollowUp, setNextFollowUp] = useState(toIsoDateValue(event.nextFollowUp));
   const [notes, setNotes] = useState(event.notes || '');
@@ -384,6 +392,22 @@ export function TimelineEventEditModal({
         }
       : undefined;
 
+    const nextVaccinations = vaccinations
+      .map((v) => ({
+        ...v,
+        vaccineName: v.vaccineName?.trim() || '',
+        administeredDate: v.administeredDate?.trim() || date.trim(),
+      }))
+      .filter((v) => v.vaccineName);
+
+    const nextImagingResults = imagingResults
+      .map((img) => ({
+        modality: img.modality?.trim() || '',
+        findings: img.findings?.trim() || '',
+        conclusion: img.conclusion?.trim() || '',
+      }))
+      .filter((img) => img.modality || img.findings || img.conclusion);
+
     const { needsReview: _nr, reviewNote: _rn, ...baseEvent } = event;
     onSave({
       ...baseEvent,
@@ -401,6 +425,8 @@ export function TimelineEventEditModal({
       diagnoses: nextDiagnoses,
       medications: nextMedications,
       metrics: nextMetrics,
+      vaccinations: nextVaccinations.length > 0 ? nextVaccinations : undefined,
+      imagingResults: nextImagingResults.length > 0 ? nextImagingResults : undefined,
       advice: advice.trim() || undefined,
       nextFollowUp: nextFollowUp.trim() || undefined,
       notes: notes.trim() || undefined,
@@ -1022,6 +1048,157 @@ export function TimelineEventEditModal({
             </div>
             {indexedMetrics.flagged.map(({ met, idx }) => renderMetricRowCard(met, idx))}
             {indexedMetrics.regular.map(({ met, idx }) => renderMetricRowCard(met, idx))}
+          </div>
+
+          {/* Tiêm chủng */}
+          <div className="space-y-1.5 min-w-0">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-bold text-slate-700">Tiêm chủng</span>
+              <button
+                type="button"
+                onClick={() =>
+                  setVaccinations((prev) => [
+                    ...prev,
+                    {
+                      vaccineName: '',
+                      targetDisease: '',
+                      doseNumber: '',
+                      lotNumber: '',
+                      administeredDate: date || new Date().toISOString().slice(0, 10),
+                    },
+                  ])
+                }
+                className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2 py-1 text-[11px] font-bold text-emerald-700 hover:bg-emerald-100"
+              >
+                <Plus className="w-3 h-3" />
+                <span>Thêm vắc-xin</span>
+              </button>
+            </div>
+            {vaccinations.map((vax, idx) => (
+              <div key={idx} className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5 space-y-1.5 min-w-0">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <input
+                    aria-label="Tên vắc-xin"
+                    placeholder="Tên vắc-xin (VD: Engerix-B)"
+                    value={vax.vaccineName}
+                    onChange={(e) =>
+                      setVaccinations((prev) =>
+                        prev.map((item, i) => (i === idx ? { ...item, vaccineName: e.target.value } : item)),
+                      )
+                    }
+                    className="flex-1 min-w-0 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-semibold text-slate-900 text-xs focus:border-emerald-500 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setVaccinations((prev) => prev.filter((_, i) => i !== idx))}
+                    aria-label="Xóa vắc-xin"
+                    className="h-8 w-8 shrink-0 rounded-lg border border-slate-200 bg-white text-slate-400 hover:bg-rose-50 hover:text-rose-600 inline-flex items-center justify-center"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <div className="grid grid-cols-3 gap-1.5 min-w-0">
+                  <input
+                    aria-label="Phòng bệnh"
+                    placeholder="Phòng bệnh"
+                    value={vax.targetDisease || ''}
+                    onChange={(e) =>
+                      setVaccinations((prev) =>
+                        prev.map((item, i) => (i === idx ? { ...item, targetDisease: e.target.value } : item)),
+                      )
+                    }
+                    className="min-w-0 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-slate-800 text-[11px] focus:border-emerald-500 focus:outline-none"
+                  />
+                  <input
+                    aria-label="Mũi số"
+                    placeholder="Mũi số (VD: 1)"
+                    value={vax.doseNumber !== undefined ? String(vax.doseNumber) : ''}
+                    onChange={(e) =>
+                      setVaccinations((prev) =>
+                        prev.map((item, i) => (i === idx ? { ...item, doseNumber: e.target.value } : item)),
+                      )
+                    }
+                    className="min-w-0 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-slate-800 text-[11px] focus:border-emerald-500 focus:outline-none"
+                  />
+                  <input
+                    aria-label="Số lô"
+                    placeholder="Số lô"
+                    value={vax.lotNumber || ''}
+                    onChange={(e) =>
+                      setVaccinations((prev) =>
+                        prev.map((item, i) => (i === idx ? { ...item, lotNumber: e.target.value } : item)),
+                      )
+                    }
+                    className="min-w-0 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-slate-800 text-[11px] focus:border-emerald-500 focus:outline-none"
+                  />
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {/* Kết quả hình ảnh */}
+          <div className="space-y-1.5 min-w-0">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-bold text-slate-700">Kết quả hình ảnh</span>
+              <button
+                type="button"
+                onClick={() =>
+                  setImagingResults((prev) => [...prev, { modality: '', findings: '', conclusion: '' }])
+                }
+                className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2 py-1 text-[11px] font-bold text-emerald-700 hover:bg-emerald-100"
+              >
+                <Plus className="w-3 h-3" />
+                <span>Thêm hình ảnh</span>
+              </button>
+            </div>
+            {imagingResults.map((img, idx) => (
+              <div key={idx} className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5 space-y-1.5 min-w-0">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <input
+                    aria-label="Loại kỹ thuật"
+                    placeholder="Loại kỹ thuật (VD: Siêu âm, X-Quang)"
+                    value={img.modality}
+                    onChange={(e) =>
+                      setImagingResults((prev) =>
+                        prev.map((item, i) => (i === idx ? { ...item, modality: e.target.value } : item)),
+                      )
+                    }
+                    className="flex-1 min-w-0 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-semibold text-slate-900 text-xs focus:border-emerald-500 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setImagingResults((prev) => prev.filter((_, i) => i !== idx))}
+                    aria-label="Xóa kết quả hình ảnh"
+                    className="h-8 w-8 shrink-0 rounded-lg border border-slate-200 bg-white text-slate-400 hover:bg-rose-50 hover:text-rose-600 inline-flex items-center justify-center"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <textarea
+                  rows={2}
+                  aria-label="Mô tả / Hình ảnh tổn thương"
+                  placeholder="Mô tả / Hình ảnh tổn thương"
+                  value={img.findings}
+                  onChange={(e) =>
+                    setImagingResults((prev) =>
+                      prev.map((item, i) => (i === idx ? { ...item, findings: e.target.value } : item)),
+                    )
+                  }
+                  className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-slate-800 text-xs focus:border-emerald-500 focus:outline-none"
+                />
+                <input
+                  aria-label="Kết luận"
+                  placeholder="Kết luận"
+                  value={img.conclusion}
+                  onChange={(e) =>
+                    setImagingResults((prev) =>
+                      prev.map((item, i) => (i === idx ? { ...item, conclusion: e.target.value } : item)),
+                    )
+                  }
+                  className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-slate-800 text-xs focus:border-emerald-500 focus:outline-none"
+                />
+              </div>
+            ))}
           </div>
 
           <label className="block font-bold text-slate-700">

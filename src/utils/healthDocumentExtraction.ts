@@ -5,6 +5,7 @@ import {
   cleanAndDeduplicateMedications,
   deduplicateAdviceText,
   normalizeModalityKey,
+  removeVietnameseAccents,
 } from './deduplicationService';
 import { classifyHealthMetricForDisplay } from './healthMetricService';
 import {
@@ -719,28 +720,55 @@ export function cleanExtractedJson(value: unknown): JsonRecord {
   }
 
   if (Array.isArray(result.vaccinations)) {
-    const vaxList: JsonRecord[] = [];
-    const seen = new Set<string>();
+    const vaxMap = new Map<string, JsonRecord>();
     for (const item of result.vaccinations) {
       if (!isRecord(item) || typeof item.vaccineName !== 'string' || !item.vaccineName.trim()) continue;
       const vaccineName = item.vaccineName.trim();
       const administeredDate = typeof item.administeredDate === 'string' ? item.administeredDate.trim() : '';
-      const key = `${vaccineName.toLowerCase()}_${administeredDate}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      vaxList.push({
-        vaccineName,
-        targetDisease: typeof item.targetDisease === 'string' ? item.targetDisease.trim() : undefined,
-        doseNumber: item.doseNumber !== undefined && item.doseNumber !== null ? String(item.doseNumber) : undefined,
-        lotNumber: typeof item.lotNumber === 'string' ? item.lotNumber.trim() : undefined,
-        manufacturer: typeof item.manufacturer === 'string' ? item.manufacturer.trim() : undefined,
-        injectionSite: typeof item.injectionSite === 'string' ? item.injectionSite.trim() : undefined,
-        administeredDate: administeredDate || new Date().toISOString().slice(0, 10),
-        nextDoseDate: typeof item.nextDoseDate === 'string' && item.nextDoseDate.trim() ? item.nextDoseDate.trim() : null,
-        reactionNotes: typeof item.reactionNotes === 'string' ? item.reactionNotes.trim() : undefined,
-      });
+      const doseNumber = item.doseNumber !== undefined && item.doseNumber !== null ? String(item.doseNumber) : undefined;
+      const lotNumber = typeof item.lotNumber === 'string' ? item.lotNumber.trim() : undefined;
+      const cleanedKey = removeVietnameseAccents(vaccineName)
+        .toLowerCase()
+        .replace(/\b\d+(\.\d+)?\s*(mcg|mg|ml|µg|ug|iu|UI)(\/\d+\s*(ml|mg))?\b/g, '')
+        .replace(/\b(viem gan b|hep b|hpv|vac xin|vaccine)\b/g, '')
+        .replace(/[^a-z0-9]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      let core = cleanedKey;
+      if (/engerix/i.test(cleanedKey)) core = 'engerix-b';
+      else if (/hbvax|gene|bivax/i.test(cleanedKey)) core = 'gene-hbvax';
+      else if (/pentaxim/i.test(cleanedKey)) core = 'pentaxim';
+      else if (/hexaxim/i.test(cleanedKey)) core = 'hexaxim';
+      else if (/gardasil/i.test(cleanedKey)) core = 'gardasil';
+      else if (/verorab|rabipur/i.test(cleanedKey)) core = 'verorab';
+
+      const dose = doseNumber ? doseNumber.replace(/[^0-9]/g, '') : '';
+      const vaxKey = `${core}_dose${dose}`;
+
+      const existing = vaxMap.get(vaxKey);
+      if (!existing) {
+        vaxMap.set(vaxKey, {
+          vaccineName,
+          targetDisease: typeof item.targetDisease === 'string' ? item.targetDisease.trim() : undefined,
+          doseNumber,
+          lotNumber,
+          manufacturer: typeof item.manufacturer === 'string' ? item.manufacturer.trim() : undefined,
+          injectionSite: typeof item.injectionSite === 'string' ? item.injectionSite.trim() : undefined,
+          administeredDate: administeredDate || new Date().toISOString().slice(0, 10),
+          nextDoseDate: typeof item.nextDoseDate === 'string' && item.nextDoseDate.trim() ? item.nextDoseDate.trim() : null,
+          reactionNotes: typeof item.reactionNotes === 'string' ? item.reactionNotes.trim() : undefined,
+        });
+      } else {
+        vaxMap.set(vaxKey, {
+          ...existing,
+          vaccineName: String(existing.vaccineName).length >= vaccineName.length ? existing.vaccineName : vaccineName,
+          targetDisease: (existing.targetDisease as string) || (typeof item.targetDisease === 'string' ? item.targetDisease.trim() : undefined),
+          doseNumber: existing.doseNumber || doseNumber,
+          lotNumber: (existing.lotNumber as string) || lotNumber,
+        });
+      }
     }
-    result.vaccinations = vaxList;
+    result.vaccinations = Array.from(vaxMap.values());
   }
 
   const cleanedHospitalization = cleanHospitalizationRecord(result.hospitalization);
