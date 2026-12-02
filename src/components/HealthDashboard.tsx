@@ -209,7 +209,13 @@ import {
 import { useConfirmDialog } from '../context/ConfirmDialogContext';
 import { digitizationLogger, type DigitizationLogEntry } from '../utils/digitizationLogger';
 import { buildApiUrl } from '../utils/apiConfig';
-import { getSharedGeminiKeys, setSharedGeminiKeys, trackSharedGeminiKeysLoad } from '../utils/geminiSharedResources';
+import {
+  getPreferredAnalysisModel,
+  getSharedGeminiKeys,
+  setPreferredAnalysisModel,
+  setSharedGeminiKeys,
+  trackSharedGeminiKeysLoad,
+} from '../utils/geminiSharedResources';
 import { clearLegacyHealthDemoData } from '../utils/legacyHealthDemo';
 import { compressImageIfNeeded } from '../utils/imageCompressor';
 import { compressPdfIfNeeded } from '../utils/pdfCompressor';
@@ -1438,7 +1444,7 @@ export function HealthDashboard({
 
           if (autoDeepAnalysis) {
             try {
-              const deepRes = await analyzeComprehensiveHealth(targetMember, refinedProfile, 'gemini-4-hydrogen');
+              const deepRes = await analyzeComprehensiveHealth(targetMember, refinedProfile, getPreferredAnalysisModel());
               aiDeepAnalysis = deepRes.result;
               aiAnalysis = {
                 ...deepRes.aiAnalysis,
@@ -2999,8 +3005,10 @@ export function HealthDashboard({
       driveAuthorized && workspace && workspace.rootFolderId !== 'local_offline_workspace'
         ? workspace.rootFolderId
         : 'local_offline_workspace';
-    const loading = loadSharedAiResources(folderId).then(({ keys }) => {
-      if (active) setSharedGeminiKeys(keys);
+    const loading = loadSharedAiResources(folderId).then(({ keys, analysisModel }) => {
+      if (!active) return;
+      setSharedGeminiKeys(keys);
+      if (analysisModel) setPreferredAnalysisModel(analysisModel);
     });
     trackSharedGeminiKeysLoad(loading);
     void loading.catch((error: unknown) => {
@@ -7820,7 +7828,7 @@ export function HealthDashboard({
       if (isCurrentRequest()) setIsChatting(false);
     }
   }
-  async function handleAiSummary(model: string = 'gemini-4-hydrogen') {
+  async function handleAiSummary(model: string = getPreferredAnalysisModel()) {
     if (!selectedMember || !selectedProfile) return;
     setIsSummarizing(true);
     setAnalysisError('');
@@ -8776,7 +8784,7 @@ export function HealthDashboard({
                       medicalHistory={selectedProfile.medicalHistory}
                       narrativeSummary={selectedProfile.summary.narrative}
                       isAnalyzing={isSummarizing}
-                      onRetry={() => void handleAiSummary('gemini-4-hydrogen')}
+                      onRetry={() => void handleAiSummary(getPreferredAnalysisModel())}
                       onRefine={() => void handleRefineAndOrganize()}
                       isRefining={isRefining}
                       isInvalidated={Boolean(selectedProfile.aiAnalysisInvalidatedAt)}

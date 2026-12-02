@@ -27,9 +27,11 @@ vi.mock('./googleDriveService', () => ({
 }));
 
 import {
+  getPreferredAnalysisModel,
   getSharedGeminiKeys,
   getSharedGeminiKeysForRequest,
   parseGeminiKeyInput,
+  setPreferredAnalysisModel,
   setSharedGeminiKeys,
   testGeminiApiKey,
   trackSharedGeminiKeysLoad,
@@ -120,5 +122,35 @@ describe('shared Gemini resources', () => {
 
     await expect(testGeminiApiKey('bad-apk-key')).rejects.toThrow('API Key không hợp lệ');
     expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
+
+  it('persists supported analysis model choices and falls back to default for invalid values', () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        store.set(key, String(value));
+      },
+      removeItem: (key: string) => {
+        store.delete(key);
+      },
+      clear: () => {
+        store.clear();
+      },
+    });
+    expect(getPreferredAnalysisModel()).toBe('gemini-4-hydrogen');
+
+    setPreferredAnalysisModel('gemini-8-flash');
+    expect(getPreferredAnalysisModel()).toBe('gemini-8-flash');
+
+    setPreferredAnalysisModel('gemini-6-flash');
+    expect(getPreferredAnalysisModel()).toBe('gemini-6-flash');
+
+    setPreferredAnalysisModel('gemini-3.5-flash-lite');
+    expect(getPreferredAnalysisModel()).toBe('gemini-3.5-flash-lite');
+
+    setPreferredAnalysisModel('unknown-model');
+    expect(getPreferredAnalysisModel()).toBe('gemini-4-hydrogen');
+    vi.unstubAllGlobals();
   });
 });

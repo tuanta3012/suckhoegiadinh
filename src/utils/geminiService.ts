@@ -25,11 +25,11 @@ import { auditProfileAnomalies, summarizeTimeline } from './healthProfile';
 import { sanitizeOcrPatientName } from './ocrSubjectRouting';
 import { getFirebaseIdToken } from './googleDriveService';
 import { createApiRequestId } from './apiRequestId';
-import { getSharedGeminiKeysForRequest } from './geminiSharedResources';
+import { getPreferredAnalysisModel, getSharedGeminiKeysForRequest } from './geminiSharedResources';
 import { buildApiUrl, hasConfiguredBackendUrl } from './apiConfig';
 import { readApiJson } from './apiResponse';
 import { cleanErrorMessage, isRequestCancelledError } from './geminiErrorMessages';
-import { TASK_MODELS } from './geminiModels';
+import { isSupportedAnalysisModel, TASK_MODELS } from './geminiModels';
 import {
   buildComprehensiveAnalysisPrompt,
   buildRefinePrompt,
@@ -350,8 +350,9 @@ async function runDirectGeminiFallback<T>(
   } else if (endpoint === 'analyze-comprehensive') {
     const member = body.member as FamilyMember;
     const profile = body.profile as HealthProfile;
-    const model = TASK_MODELS.analysis.find((candidate) => candidate === body.model)
-      || TASK_MODELS.analysis[0];
+    const model = isSupportedAnalysisModel(body.model)
+      ? body.model
+      : TASK_MODELS.analysis[0];
     const { text, modelUsed } = await executeGeminiWithPool({
       task: 'analysis',
       contents: [{ text: buildComprehensiveAnalysisPrompt(member.name, member, profile) }],
@@ -1463,7 +1464,7 @@ export async function streamHealthAssistant(
 export async function analyzeComprehensiveHealth(
   member: FamilyMember,
   profile: HealthProfile,
-  model: string = 'gemini-4-hydrogen',
+  model: string = getPreferredAnalysisModel?.() || 'gemini-4-hydrogen',
 ): Promise<{ result: AiDeepAnalysisResult; aiAnalysis: AiAnalysisBlock; modelUsed?: string }> {
   const getDuration = digitizationLogger.startTimer();
   digitizationLogger.log(

@@ -41,6 +41,7 @@ vi.mock('./googleDriveService', () => ({
 
 vi.mock('./geminiSharedResources', () => ({
   getSharedGeminiKeysForRequest: vi.fn().mockResolvedValue([]),
+  getPreferredAnalysisModel: vi.fn().mockReturnValue('gemini-4-hydrogen'),
 }));
 
 import {
@@ -917,6 +918,39 @@ describe('Gemini service backend routing', () => {
 
     expect(directPromptJson.preferredResponseStyle.detailLevel).toBe('detailed');
     expect(directPromptJson.preferredResponseStyle.instruction).toContain('CHI TIẾT');
+  });
+
+  it('uses selectable analysis models such as gemini-8-flash and gemini-6-flash in direct execution', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    vi.stubEnv('VITE_APP_MODE', 'apk');
+    vi.stubEnv('VITE_BACKEND_URL', '');
+    vi.mocked(getSharedGeminiKeysForRequest).mockResolvedValue(['AIzaSy-model-key-123456789012345678901234567']);
+    generateContentMock.mockResolvedValue({
+      text: JSON.stringify({
+        healthScore: 86,
+        overallAssessment: 'Tổng hợp ổn định.',
+        crossCorrelations: [],
+        velocityTrends: [],
+        chronicSurveillance: [],
+        roadmap: {
+          criticalAlerts: [],
+          specialistReferrals: [],
+          timeBoundPlan: { next3Months: [], next6Months: [], next12Months: [] },
+        },
+      }),
+    });
+
+    const res8 = await analyzeComprehensiveHealth(member, profile, 'gemini-8-flash');
+    expect(res8.modelUsed).toBe('gemini-8-flash');
+    expect(generateContentMock.mock.calls[0][1].model).toBe('gemini-8-flash');
+
+    const res6 = await analyzeComprehensiveHealth(member, profile, 'gemini-6-flash');
+    expect(res6.modelUsed).toBe('gemini-6-flash');
+    expect(generateContentMock.mock.calls[1][1].model).toBe('gemini-6-flash');
+
+    const resLite = await analyzeComprehensiveHealth(member, profile, 'gemini-3.5-flash-lite');
+    expect(resLite.modelUsed).toBe('gemini-3.5-flash-lite');
+    expect(generateContentMock.mock.calls[2][1].model).toBe('gemini-3.5-flash-lite');
   });
 });
 

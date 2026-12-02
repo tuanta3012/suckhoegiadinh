@@ -5,12 +5,19 @@ import {
   saveSharedAiResources,
 } from '../utils/healthDriveService';
 import {
+  getPreferredAnalysisModel,
   parseGeminiKeyInput,
+  setPreferredAnalysisModel,
   setSharedGeminiKeys,
   testGeminiApiKey,
 } from '../utils/geminiSharedResources';
 import { BackPriority, useBackHandler } from '../utils/backNavigation';
 import { digitizationLogger } from '../utils/digitizationLogger';
+import {
+  ANALYSIS_MODEL_OPTIONS,
+  isSupportedAnalysisModel,
+  type AnalysisModelId,
+} from '../utils/geminiModels';
 
 interface AiResourcesModalProps {
   isOpen: boolean;
@@ -22,6 +29,7 @@ interface AiResourcesModalProps {
 export function AiResourcesModal({ isOpen, folderId, isAdmin, onClose }: AiResourcesModalProps) {
   const [keys, setKeys] = useState<string[]>([]);
   const [input, setInput] = useState('');
+  const [analysisModel, setAnalysisModel] = useState<AnalysisModelId>(getPreferredAnalysisModel);
   const [isLoading, setIsLoading] = useState(false);
   const [isTesting, setIsTesting] = useState(false);
   const [message, setMessage] = useState('');
@@ -37,10 +45,16 @@ export function AiResourcesModal({ isOpen, folderId, isAdmin, onClose }: AiResou
     setMessage('');
     setError('');
     void loadSharedAiResources(folderId)
-      .then(({ keys: loadedKeys }) => {
+      .then(({ keys: loadedKeys, analysisModel: loadedModel }) => {
         if (!active) return;
         setKeys(loadedKeys);
         setSharedGeminiKeys(loadedKeys);
+        if (loadedModel && isSupportedAnalysisModel(loadedModel)) {
+          setAnalysisModel(loadedModel);
+          setPreferredAnalysisModel(loadedModel);
+        } else {
+          setAnalysisModel(getPreferredAnalysisModel());
+        }
         if (canEdit) setInput(loadedKeys.join('\n'));
       })
       .catch((loadError: unknown) => {
@@ -98,7 +112,7 @@ export function AiResourcesModal({ isOpen, folderId, isAdmin, onClose }: AiResou
         setError(`Kiểm tra thất bại (${failures.length}/${parsedKeys.length}). ${failures.join(' ')}`);
         return;
       }
-      await saveSharedAiResources(folderId, parsedKeys);
+      await saveSharedAiResources(folderId, parsedKeys, analysisModel);
       setSharedGeminiKeys(parsedKeys);
       setKeys(parsedKeys);
       setInput(parsedKeys.join('\n'));
@@ -167,6 +181,29 @@ export function AiResourcesModal({ isOpen, folderId, isAdmin, onClose }: AiResou
                 placeholder="Dán API key..."
                 className="w-full resize-y rounded-xl border border-slate-200 px-3 py-2.5 font-mono text-xs text-slate-800 outline-none focus:border-teal-500 focus:ring-2 focus:ring-teal-100"
               />
+              <div className="space-y-1.5 pt-1">
+                <label htmlFor="analysis-model-select" className="block text-xs font-semibold text-slate-600">
+                  Model phân tích chuyên sâu
+                </label>
+                <select
+                  id="analysis-model-select"
+                  value={analysisModel}
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    if (isSupportedAnalysisModel(value)) {
+                      setAnalysisModel(value);
+                      setPreferredAnalysisModel(value);
+                    }
+                  }}
+                  className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-800 outline-none focus:border-teal-500 focus:ring-2 focus:ring-teal-100"
+                >
+                  {ANALYSIS_MODEL_OPTIONS.map((option) => (
+                    <option key={option.value} value={option.value}>
+                      {option.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
               <button
                 type="button"
                 disabled={isTesting}

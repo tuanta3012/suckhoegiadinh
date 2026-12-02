@@ -28,7 +28,13 @@ import {
   type WorkspaceAccessRole,
 } from './workspaceShareRelay';
 import { localSyncOutbox, supportsDurableOfflineQueue } from './localSyncOutbox';
-import { getLocalSavedGeminiKeys, saveLocalGeminiKeys } from './geminiSharedResources';
+import {
+  getLocalSavedGeminiKeys,
+  getPreferredAnalysisModel,
+  saveLocalGeminiKeys,
+  setPreferredAnalysisModel,
+} from './geminiSharedResources';
+import { isSupportedAnalysisModel, type AnalysisModelId } from './geminiModels';
 
 const DRIVE_API = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3';
@@ -42,6 +48,7 @@ const workspaceAssignmentSyncQueues = new Map<string, Promise<void>>();
 
 export interface SharedAiResources {
   keys: string[];
+  analysisModel?: AnalysisModelId;
 }
 
 async function deleteDriveFilesBatch(fileIds: string[], concurrency = 5): Promise<void> {
@@ -1742,22 +1749,26 @@ export async function downloadDriveFile(fileId: string): Promise<Blob> {
 
 export async function loadSharedAiResources(folderId?: string | null): Promise<SharedAiResources> {
   if (!folderId || folderId === 'local_offline_workspace') {
-    return { keys: getLocalSavedGeminiKeys() };
+    return {
+      keys: getLocalSavedGeminiKeys(),
+      analysisModel: getPreferredAnalysisModel(),
+    };
   }
   try {
     const files = await listFiles(folderId, AI_RESOURCES_FILE_NAME, JSON_MIME);
     if (files.length === 0) {
       // Nếu chưa có file trên Drive nhưng local đã có key lưu tạm, tự động tải lên Drive
       const localKeys = getLocalSavedGeminiKeys();
+      const localModel = getPreferredAnalysisModel();
       if (localKeys.length > 0) {
         try {
-          await saveSharedAiResources(folderId, localKeys);
+          await saveSharedAiResources(folderId, localKeys, localModel);
         } catch (syncErr) {
           console.warn('[AI Resources] Không thể tự động đồng bộ key tạm lên Drive:', syncErr);
         }
-        return { keys: localKeys };
+        return { keys: localKeys, analysisModel: localModel };
       }
-      return { keys: [] };
+      return { keys: [], analysisModel: localModel };
     }
     if (files.length > 1) {
       throw new Error('Có nhiều file ai-resources.json trong folder. Hãy nhờ quản trị viên giữ lại một file.');
@@ -1779,23 +1790,41 @@ export async function loadSharedAiResources(folderId?: string | null): Promise<S
       throw new Error('File Tài nguyên AI trên Drive không có danh sách key hợp lệ.');
     }
     const driveKeys = Array.from(new Set(parsed.keys.map((key) => key.trim()).filter(Boolean)));
+    const driveAnalysisModel =
+      'analysisModel' in parsed && isSupportedAnalysisModel(parsed.analysisModel)
+        ? parsed.analysisModel
+        : undefined;
     // Lưu vào local cache để dùng khi offline
     saveLocalGeminiKeys(driveKeys);
-    return { keys: driveKeys };
+    if (driveAnalysisModel) {
+      setPreferredAnalysisModel(driveAnalysisModel);
+    }
+    return {
+      keys: driveKeys,
+      analysisModel: driveAnalysisModel || getPreferredAnalysisModel(),
+    };
   } catch (error) {
     // Nếu có lỗi mạng hoặc chưa truy cập được Drive, fallback sang key lưu tạm ở local
     const localKeys = getLocalSavedGeminiKeys();
     if (localKeys.length > 0) {
-      return { keys: localKeys };
+      return { keys: localKeys, analysisModel: getPreferredAnalysisModel() };
     }
     throw error;
   }
 }
 
-export async function saveSharedAiResources(folderId: string | null | undefined, keys: string[]): Promise<void> {
+export async function saveSharedAiResources(
+  folderId: string | null | undefined,
+  keys: string[],
+  analysisModel?: AnalysisModelId,
+): Promise<void> {
   const cleanKeys = Array.from(new Set(keys.map((k) => k.trim()).filter(Boolean)));
+  const resolvedModel = isSupportedAnalysisModel(analysisModel)
+    ? analysisModel
+    : getPreferredAnalysisModel();
   // Luôn luôn lưu vào local cache trước
   saveLocalGeminiKeys(cleanKeys);
+  setPreferredAnalysisModel(resolvedModel);
 
   if (!folderId || folderId === 'local_offline_workspace') {
     return;
@@ -1803,7 +1832,18 @@ export async function saveSharedAiResources(folderId: string | null | undefined,
 
   const files = await listFiles(folderId, AI_RESOURCES_FILE_NAME);
   const content = new Blob(
-    [JSON.stringify({ schemaVersion: 1, keys: cleanKeys, updatedAt: new Date().toISOString() }, null, 2)],
+    [
+      JSON.stringify(
+        {
+          schemaVersion: 1,
+          keys: cleanKeys,
+          analysisModel: resolvedModel,
+          updatedAt: new Date().toISOString(),
+        },
+        null,
+        2,
+      ),
+    ],
     { type: JSON_MIME },
   );
   if (files.length > 0) {

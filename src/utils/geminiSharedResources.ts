@@ -5,6 +5,11 @@ import { testGeminiApiKeyDirect } from './geminiUnifiedExecutor';
 import { getFirebaseIdToken } from './googleDriveService';
 import { createApiRequestId } from './apiRequestId';
 import { digitizationLogger } from './digitizationLogger';
+import {
+  DEFAULT_ANALYSIS_MODEL,
+  isSupportedAnalysisModel,
+  type AnalysisModelId,
+} from './geminiModels';
 
 const LOCAL_AI_KEYS_STORAGE_KEY = 'health_local_ai_resources_keys_v1';
 
@@ -173,4 +178,20 @@ export async function testGeminiApiKey(key: string): Promise<{ valid: boolean; w
     }, Date.now() - startedAt);
     throw error;
   }
+}
+
+const LOCAL_ANALYSIS_MODEL_STORAGE_KEY = 'health_preferred_analysis_model_v1';
+
+export function getPreferredAnalysisModel(): AnalysisModelId {
+  if (typeof localStorage === 'undefined') return DEFAULT_ANALYSIS_MODEL;
+  const saved = localStorage.getItem(LOCAL_ANALYSIS_MODEL_STORAGE_KEY);
+  return isSupportedAnalysisModel(saved) ? saved : DEFAULT_ANALYSIS_MODEL;
+}
+
+export function setPreferredAnalysisModel(model: string): void {
+  if (typeof localStorage === 'undefined') return;
+  localStorage.setItem(
+    LOCAL_ANALYSIS_MODEL_STORAGE_KEY,
+    isSupportedAnalysisModel(model) ? model : DEFAULT_ANALYSIS_MODEL,
+  );
 }

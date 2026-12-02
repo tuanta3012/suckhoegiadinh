@@ -23,6 +23,7 @@ import {
   TASK_MODELS,
   testGeminiApiKeyDirect,
 } from './src/utils/geminiUnifiedExecutor.ts';
+import { isSupportedAnalysisModel } from './src/utils/geminiModels.ts';
 import {
   buildComprehensiveAnalysisPrompt,
   buildRefinePrompt,
@@ -209,6 +210,8 @@ async function startServer() {
       modelQuotas: {
         'gemini-3.5-flash-lite': getModelQuota('gemini-3.5-flash-lite'),
         'gemini-4-hydrogen': getModelQuota('gemini-4-hydrogen'),
+        'gemini-8-flash': getModelQuota('gemini-8-flash'),
+        'gemini-6-flash': getModelQuota('gemini-6-flash'),
       },
       ocr: {
         strategy: 'whole-pdf-first-with-context-chunk-fallback',
@@ -622,7 +625,7 @@ async function startServer() {
         eventCount: profile?.timeline?.length,
       }, undefined, 'server');
 
-      const requestedModel = typeof req.body.model === 'string' && TASK_MODELS.analysis.includes(req.body.model as any)
+      const requestedModel = isSupportedAnalysisModel(req.body.model)
         ? req.body.model
         : TASK_MODELS.analysis[0];
 
