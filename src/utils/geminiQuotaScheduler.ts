@@ -112,11 +112,22 @@ function savePersistedRpdBlock(apiKey: string, model: string, unblockTimestamp: 
   }
 }
 
+export function clearPersistedRpdBlocks(): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.removeItem(RPD_BLOCK_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 export class GeminiQuotaScheduler {
   private readonly usage = new Map<string, UsageWindow>();
   private readonly cursors = new Map<string, number>();
   private readonly disabledProjectsUntil = new Map<string, number>();
+  private readonly projectDisableReasons = new Map<string, string>();
   private readonly disabledProjectModelsUntil = new Map<string, number>();
+  private readonly modelDisableReasons = new Map<string, { reason: 'rpd' | 'unavailable'; detail?: string }>();
   private readonly projectCooldownUntil = new Map<string, number>();
   private readonly activeRequests = new Map<string, number>();
 
@@ -139,7 +150,9 @@ export class GeminiQuotaScheduler {
             const sig = keyModel.slice(0, colonIdx);
             const model = keyModel.slice(colonIdx + 1);
             if (keySig === sig) {
-              this.disabledProjectModelsUntil.set(`${project.id}:${model}`, unblockUntil);
+              const mapKey = `${project.id}:${model}`;
+              this.disabledProjectModelsUntil.set(mapKey, unblockUntil);
+              this.modelDisableReasons.set(mapKey, { reason: 'rpd' });
             }
           }
         }
@@ -179,6 +192,37 @@ export class GeminiQuotaScheduler {
             (this.activeRequests.get(left.id) || 0) - (this.activeRequests.get(right.id) || 0),
         );
       if (candidates.length === 0) {
+        if (this.projects.length === 0) {
+          throw new Error('Chưa có Gemini API key trong Tài nguyên AI. Hãy tải hoặc nhập key trong mục Tài nguyên AI.');
+        }
+        const nonExcluded = this.projects.filter(
+          (project) => (!preferredProjectId || project.id === preferredProjectId) && !excludedProjectIds.has(project.id),
+        );
+        if (nonExcluded.length > 0) {
+          const allModelDisabled = nonExcluded.every((project) => this.isModelDisabled(project.id, model, now));
+          if (allModelDisabled) {
+            const reasons = nonExcluded
+              .map((project) => this.modelDisableReasons.get(`${project.id}:${model}`))
+              .filter((r): r is { reason: 'rpd' | 'unavailable'; detail?: string } => Boolean(r));
+            if (reasons.length > 0 && reasons.every((r) => r.reason === 'rpd')) {
+              throw new Error(`All configured Gemini API keys have exhausted daily quota for ${model}.`);
+            }
+            const unavailableDetail = reasons.find((r) => r.reason === 'unavailable' && r.detail)?.detail;
+            if (unavailableDetail) {
+              throw new Error(unavailableDetail);
+            }
+            throw new Error(`Mô hình ${model} hiện không khả dụng trên các API key đã cấu hình. Hãy thử chọn model khác trong Tài nguyên AI.`);
+          }
+          const allProjectDisabled = nonExcluded.every((project) => this.isProjectDisabled(project.id, now));
+          if (allProjectDisabled) {
+            const projectDetail = nonExcluded
+              .map((project) => this.projectDisableReasons.get(project.id))
+              .find(Boolean);
+            if (projectDetail) {
+              throw new Error(projectDetail);
+            }
+          }
+        }
         throw new Error(`No available projects remain for ${model}.`);
       }
       let nextWaitMs = timeoutMs - (Date.now() - startedAt);
@@ -298,13 +342,24 @@ export class GeminiQuotaScheduler {
     );
   }
 
-  markProjectUnavailable(projectId: string, durationMs = DEFAULT_UNAVAILABLE_TTL_MS): void {
+  markProjectUnavailable(projectId: string, durationMs = DEFAULT_UNAVAILABLE_TTL_MS, detail?: string): void {
     this.disabledProjectsUntil.set(projectId, Date.now() + durationMs);
+    if (detail) {
+      this.projectDisableReasons.set(projectId, detail);
+    }
   }
 
-  markModelUnavailable(projectId: string, model: string, durationMs = DEFAULT_UNAVAILABLE_TTL_MS): void {
+  markModelUnavailable(
+    projectId: string,
+    model: string,
+    durationMs = DEFAULT_UNAVAILABLE_TTL_MS,
+    reason: 'rpd' | 'unavailable' = durationMs > 10 * 60_000 ? 'rpd' : 'unavailable',
+    detail?: string,
+  ): void {
     const unblockTimestamp = Date.now() + durationMs;
-    this.disabledProjectModelsUntil.set(`${projectId}:${model}`, unblockTimestamp);
+    const mapKey = `${projectId}:${model}`;
+    this.disabledProjectModelsUntil.set(mapKey, unblockTimestamp);
+    this.modelDisableReasons.set(mapKey, { reason, detail });
     if (durationMs > 10 * 60_000) {
       const project = this.projects.find((p) => p.id === projectId);
       if (project) {
@@ -318,6 +373,7 @@ export class GeminiQuotaScheduler {
     if (!until) return false;
     if (now >= until) {
       this.disabledProjectsUntil.delete(projectId);
+      this.projectDisableReasons.delete(projectId);
       return false;
     }
     return true;
@@ -329,6 +385,7 @@ export class GeminiQuotaScheduler {
     if (!until) return false;
     if (now >= until) {
       this.disabledProjectModelsUntil.delete(key);
+      this.modelDisableReasons.delete(key);
       return false;
     }
     return true;

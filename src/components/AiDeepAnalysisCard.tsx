@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import type { AiAnalysisBlock, AiDeepAnalysisResult, MedicalHistory } from '../types';
 import { formatDateVN } from '../utils/formatters';
+import { formatAnalysisModelShortLabel } from '../utils/geminiModels';
 
 interface AiDeepAnalysisCardProps {
   memberName: string;
@@ -165,6 +166,7 @@ export function AiDeepAnalysisCard({
   const formattedDate = analysis?.analyzedAt
     ? formatDateVN(analysis.analyzedAt)
     : 'Chưa có';
+  const modelLabel = formatAnalysisModelShortLabel(analysis?.modelUsed || aiAnalysis?.modelUsed);
 
   return (
     <div className="rounded-2xl border border-emerald-200/80 bg-white p-3 sm:p-5 shadow-2xs space-y-3.5">
@@ -186,7 +188,7 @@ export function AiDeepAnalysisCard({
               </span>
             </div>
             <p className="text-[10.5px] text-slate-500 truncate mt-0.5">
-              Cập nhật: {formattedDate}
+              Cập nhật: {formattedDate}{modelLabel ? ` (${modelLabel})` : ''}
             </p>
           </div>
         </div>

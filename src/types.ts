@@ -285,6 +285,7 @@ export interface ActionableHealthRoadmap {
 
 export interface AiDeepAnalysisResult {
   analyzedAt: string;
+  modelUsed?: string;
   healthScore: number;
   overallAssessment: string;
   crossCorrelations: CrossParameterCorrelation[];
@@ -296,6 +297,7 @@ export interface AiDeepAnalysisResult {
 export interface AiAnalysisBlock {
   lastAnalyzedDate?: string;
   analyzedAt?: string;
+  modelUsed?: string;
   overviewSummary?: string;
   criticalAlerts?: string[];
   chronicConditionsTracking?: string[];

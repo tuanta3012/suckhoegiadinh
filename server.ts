@@ -8,6 +8,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const firebaseConfig = JSON.parse(fs.readFileSync(path.join(__dirname, './firebase-applet-config.json'), 'utf8'));
 import {
+  clearSharedGeminiRequestContext,
   getOrCreateSharedGeminiRequestContext,
   normalizeGeminiKeysInput,
 } from './src/utils/geminiRequestContext.ts';
@@ -109,8 +110,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
 }
 
+function getServerEnvGeminiKeys(): string[] {
+  const raw = [process.env.GEMINI_API_KEY, process.env.GEMINI_API_KEYS]
+    .filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
+    .join(',');
+  return raw ? normalizeGeminiKeysInput([raw]) : [];
+}
+
 function resolveServerGeminiKeys(clientGeminiKeys: unknown): string[] {
-  return normalizeGeminiKeysInput(clientGeminiKeys);
+  const clientKeys = normalizeGeminiKeysInput(clientGeminiKeys);
+  const serverEnvKeys = getServerEnvGeminiKeys();
+  return Array.from(new Set([...clientKeys, ...serverEnvKeys]));
 }
 
 function normalizeServerFamilyContexts(raw: unknown): AssistantFamilyMemberPromptContext[] {
@@ -194,11 +204,12 @@ async function startServer() {
   });
 
   app.get('/api/gemini/status', (_req: Request, res: Response) => {
+    const hasServerEnvKeys = getServerEnvGeminiKeys().length > 0;
     res.json({
       status: 'ok',
-      keySource: 'workspace-ai-resources',
-      hasServerEnvKeys: false,
-      requiresWorkspaceKeys: true,
+      keySource: hasServerEnvKeys ? 'server-env-and-workspace' : 'workspace-ai-resources',
+      hasServerEnvKeys,
+      requiresWorkspaceKeys: !hasServerEnvKeys,
       supportedTasks: Object.keys(TASK_MODELS),
       taskModels: TASK_MODELS,
       quotasPerProject: {
@@ -361,6 +372,7 @@ async function startServer() {
     }
     const result = await testGeminiApiKeyDirect(cleanKey);
     if (result.valid) {
+      clearSharedGeminiRequestContext();
       res.json({
         valid: true,
         modelUsed: result.workingModel,
@@ -371,6 +383,11 @@ async function startServer() {
     }
     logServerRouteError('/api/gemini/test-key', res, new Error(result.error || 'Key không hợp lệ.'), 400);
     res.status(400).json({ error: result.error || 'Key không hợp lệ.' });
+  });
+
+  app.post('/api/gemini/reset-scheduler', (_req: Request, res: Response) => {
+    clearSharedGeminiRequestContext();
+    res.json({ success: true });
   });
 
   // 1.5. Proxy Endpoint cho generateContent

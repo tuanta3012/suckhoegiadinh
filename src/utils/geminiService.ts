@@ -20,7 +20,7 @@ import {
   classifyHealthEventType,
   cleanHospitalizationRecord,
 } from './healthEventType';
-import { sanitizeMetricCrossColumnLeak, sleep } from './healthRecordService';
+import { parseRobustJson, sanitizeMetricCrossColumnLeak, sleep } from './healthRecordService';
 import { auditProfileAnomalies, summarizeTimeline } from './healthProfile';
 import { sanitizeOcrPatientName } from './ocrSubjectRouting';
 import { getFirebaseIdToken } from './googleDriveService';
@@ -42,22 +42,21 @@ import {
   type AssistantDetailLevel,
   type AssistantFamilyMemberPromptContext,
 } from './healthAiPrompts';
-
-export type { AssistantDetailLevel };
 import {
   executeGeminiStreamWithPool,
   executeGeminiWithPool,
   researchHealthQuestionWithPool,
 } from './geminiUnifiedExecutor';
 import { getOrCreateSharedGeminiRequestContext } from './geminiRequestContext';
-import { normalizeHealthAssistantHistory } from './healthAssistantContext';
-import { parseRobustJson } from './healthRecordService';
 import { runUnifiedHealthDocumentOcr } from './healthDocumentOcrRunner';
 import {
   isApprovedMedicalCitationUrl,
+  normalizeHealthAssistantHistory,
   type HealthAssistantCitation,
   type HealthAssistantHistoryMessage,
 } from './healthAssistantContext';
+
+export type { AssistantDetailLevel };
 
 export { cleanErrorMessage, isRequestCancelledError as isOcrCancelledError };
 
@@ -293,8 +292,8 @@ function shouldFallbackToDirectGemini(error: unknown): boolean {
   if (isNativeApkRuntime()) return isBackendUnavailableError(error);
   return (
     !hasConfiguredBackendUrl() &&
-    error instanceof BackendGatewayError &&
-    (error.status === 404 || error.isMissingGatewayRoute)
+    ((error instanceof BackendGatewayError && (error.status === 404 || error.isMissingGatewayRoute)) ||
+      isUnreachableBackendError(error))
   );
 }
 
@@ -305,10 +304,10 @@ async function runDirectGeminiFallback<T>(
   requestId: string,
 ): Promise<T> {
   if (clientGeminiKeys.length === 0) {
-    throw new Error('Chưa có API key trong Tài nguyên AI để chạy trực tiếp trên thiết bị.');
+    throw new Error('Không kết nối được máy chủ AI và chưa có API key trong Tài nguyên AI để chạy trực tiếp trên thiết bị.');
   }
   const requestContext = getOrCreateSharedGeminiRequestContext(clientGeminiKeys);
-  digitizationLogger.log('warn', 'api_direct_fallback', 'Không có route Gemini backend; chuyển sang Gemini SDK trên client.', {
+  digitizationLogger.log('warn', 'api_direct_fallback', 'Không có route Gemini backend; chuyển sang Gemini SDK trực tiếp trên thiết bị.', {
     requestId,
     endpoint,
     keyCount: clientGeminiKeys.length,
@@ -407,7 +406,7 @@ async function runDirectGeminiFallback<T>(
       modelUsed,
     };
   } else {
-    throw new Error(`Chưa hỗ trợ fallback Gemini trực tiếp cho tác vụ ${endpoint}.`);
+    throw new Error(`Chưa hỗ trợ chạy Gemini trực tiếp cho tác vụ ${endpoint}.`);
   }
   return result as T;
 }
@@ -444,7 +443,7 @@ async function callGemini<T>(endpoint: string, body: Record<string, unknown>): P
         digitizationLogger.log(
           'error',
           'api_direct_fallback_error',
-          `Fallback Gemini trực tiếp trên APK thất bại (${endpoint}): ${rawInfo.errorMessage}`,
+          `Chạy Gemini trực tiếp trên APK thất bại (${endpoint}): ${rawInfo.errorMessage}`,
           {
             requestId,
             endpoint,
@@ -708,7 +707,7 @@ async function extractServerHealthEvent(
     if (options?.signal?.aborted || isRequestCancelledError(error, options?.signal)) {
       throw error;
     }
-    if (isNativeApkRuntime() && isUnreachableBackendError(error)) {
+    if ((isNativeApkRuntime() || !hasConfiguredBackendUrl()) && isUnreachableBackendError(error)) {
       return runDirectHealthDocumentOcr(
         file, member, mimeType, base64Data, clientGeminiKeys, requestId, onProgress, options,
       );
@@ -880,7 +879,10 @@ async function runDirectHealthDocumentOcr(
   contentIndexPages: string[];
   contentIndexComplete: boolean;
 }> {
-  digitizationLogger.log('warn', 'api_direct_fallback', 'Chạy OCR bằng Gemini SDK trực tiếp trên client.', {
+  if (clientGeminiKeys.length === 0) {
+    throw new Error('Không kết nối được máy chủ AI và chưa có API key trong Tài nguyên AI để chạy OCR trực tiếp.');
+  }
+  digitizationLogger.log('warn', 'api_direct_fallback', 'Chạy OCR bằng Gemini SDK trực tiếp trên thiết bị.', {
     requestId,
     endpoint: 'extract-health-event',
     keyCount: clientGeminiKeys.length,
@@ -931,7 +933,7 @@ async function runDirectHealthDocumentOcr(
     totalPages: result.totalPages,
     processedPages: result.processedPages,
   });
-  digitizationLogger.log('info', 'ocr_complete', 'OCR trực tiếp trên APK hoàn tất.', {
+  digitizationLogger.log('info', 'ocr_complete', 'OCR trực tiếp trên thiết bị hoàn tất.', {
     requestId,
     endpoint: 'extract-health-event',
     modelUsed: result.modelUsed,
@@ -1388,8 +1390,11 @@ export async function streamHealthAssistant(
 
     try {
       const clientGeminiKeys = await getSharedGeminiKeysForRequest();
+      if (clientGeminiKeys.length === 0) {
+        throw new Error('Không kết nối được máy chủ AI và chưa có API key trong Tài nguyên AI để chạy trực tiếp.');
+      }
       const requestContext = getOrCreateSharedGeminiRequestContext(clientGeminiKeys);
-      digitizationLogger.log('warn', 'api_direct_fallback', 'Preview không có route backend; chuyển chat stream sang Gemini SDK trên client.', {
+      digitizationLogger.log('warn', 'api_direct_fallback', 'Không có route backend; chuyển chat stream sang Gemini SDK trên thiết bị.', {
         requestId,
         endpoint: 'ask-assistant',
         keyCount: clientGeminiKeys.length,
@@ -1431,7 +1436,7 @@ export async function streamHealthAssistant(
       } catch (directStreamError) {
         if (directEmittedChunks) throw directStreamError;
         const streamErrInfo = getRawErrorDetails(directStreamError);
-        digitizationLogger.log('warn', 'api_direct_non_stream_fallback', `Stream trực tiếp trên APK lỗi (${streamErrInfo.errorMessage}); thử gọi non-stream.`, {
+        digitizationLogger.log('warn', 'api_direct_non_stream_fallback', `Stream trực tiếp trên thiết bị lỗi (${streamErrInfo.errorMessage}); thử gọi non-stream.`, {
           requestId,
           errorName: streamErrInfo.errorName,
           errorMessage: streamErrInfo.errorMessage,
@@ -1449,7 +1454,7 @@ export async function streamHealthAssistant(
       }
     } catch (fallbackError) {
       const errInfo = getRawErrorDetails(fallbackError);
-      digitizationLogger.log('error', 'assistant_direct_fallback_error', `Fallback Trợ lý AI trên APK thất bại: ${errInfo.errorMessage}`, {
+      digitizationLogger.log('error', 'assistant_direct_fallback_error', `Chạy Trợ lý AI trực tiếp thất bại: ${errInfo.errorMessage}`, {
         requestId,
         errorName: errInfo.errorName,
         errorMessage: errInfo.errorMessage,
@@ -1491,8 +1496,11 @@ export async function analyzeComprehensiveHealth(
     const rawRoadmap = isRecord(rawResult.roadmap) ? (rawResult.roadmap as Record<string, any>) : {};
     const rawTimePlan = isRecord(rawRoadmap.timeBoundPlan) ? (rawRoadmap.timeBoundPlan as Record<string, any>) : {};
 
+    const finalModel = data.modelUsed || model;
+
     const result: AiDeepAnalysisResult = {
       analyzedAt: typeof rawResult.analyzedAt === 'string' ? rawResult.analyzedAt : new Date().toISOString(),
+      modelUsed: finalModel,
       healthScore: typeof rawResult.healthScore === 'number' && Number.isFinite(rawResult.healthScore) ? rawResult.healthScore : 80,
       overallAssessment: typeof rawResult.overallAssessment === 'string' && rawResult.overallAssessment.trim()
         ? rawResult.overallAssessment
@@ -1513,6 +1521,7 @@ export async function analyzeComprehensiveHealth(
 
     const aiAnalysisFallback: AiAnalysisBlock = {
       lastAnalyzedDate: new Date().toISOString().slice(0, 10),
+      modelUsed: finalModel,
       overviewSummary: result.overallAssessment,
       criticalAlerts: result.roadmap.criticalAlerts,
       chronicConditionsTracking: result.chronicSurveillance.map(
@@ -1530,7 +1539,6 @@ export async function analyzeComprehensiveHealth(
     };
 
     const durationMs = getDuration();
-    const finalModel = data.modelUsed || model;
     digitizationLogger.log(
       'info',
       'deep_analysis_complete',
@@ -1545,9 +1553,16 @@ export async function analyzeComprehensiveHealth(
       durationMs,
     );
 
+    const resolvedAiAnalysis: AiAnalysisBlock = data.aiAnalysis
+      ? {
+          ...data.aiAnalysis,
+          modelUsed: data.aiAnalysis.modelUsed || finalModel,
+        }
+      : aiAnalysisFallback;
+
     return {
       result,
-      aiAnalysis: data.aiAnalysis || aiAnalysisFallback,
+      aiAnalysis: resolvedAiAnalysis,
       modelUsed: finalModel,
     };
   } catch (error) {

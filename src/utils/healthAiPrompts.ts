@@ -1,4 +1,9 @@
-import { Type } from '@google/genai';
+const Type = {
+  OBJECT: 'OBJECT',
+  STRING: 'STRING',
+  NUMBER: 'NUMBER',
+  ARRAY: 'ARRAY',
+} as const;
 import { prepareDataForDeepDive } from './deepDiveDataPrep';
 import {
   filterMedicalAssistantCitations,

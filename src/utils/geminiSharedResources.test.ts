@@ -31,11 +31,13 @@ import {
   getSharedGeminiKeys,
   getSharedGeminiKeysForRequest,
   parseGeminiKeyInput,
+  resetServerGeminiScheduler,
   setPreferredAnalysisModel,
   setSharedGeminiKeys,
   testGeminiApiKey,
   trackSharedGeminiKeysLoad,
 } from './geminiSharedResources';
+import { formatAnalysisModelShortLabel } from './geminiModels';
 
 describe('shared Gemini resources', () => {
   const originalFetch = globalThis.fetch;
@@ -84,43 +86,95 @@ describe('shared Gemini resources', () => {
     }), { status: 200 }));
 
     const result = await testGeminiApiKey('test-key-123');
-    
+
     expect(result).toEqual({ valid: true, workingModel: 'gemini-3.5-flash-lite' });
     expect(globalThis.fetch).toHaveBeenCalledTimes(1);
     const [url, init] = vi.mocked(globalThis.fetch).mock.calls[0];
     expect(String(url)).toContain('/api/gemini/test-key');
     const payload = JSON.parse(String(init?.body));
     expect(payload.key).toBe('test-key-123');
+    expect(generateContentMock).not.toHaveBeenCalled();
   });
 
-  it('throws error if server returns non-ok status during key validation', async () => {
+  it('validates API keys through the configured server proxy on native APK first', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    vi.stubEnv('VITE_BACKEND_URL', 'https://api.example.com');
+    globalThis.fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      valid: true,
+      workingModel: 'gemini-3.5-flash-lite',
+    }), { status: 200 }));
+
+    const result = await testGeminiApiKey('AIzaSy-apk-valid-key');
+
+    expect(result).toEqual({ valid: true, workingModel: 'gemini-3.5-flash-lite' });
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(globalThis.fetch).mock.calls[0][0]).toBe('https://api.example.com/api/gemini/test-key');
+    expect(generateContentMock).not.toHaveBeenCalled();
+  });
+
+  it('throws error if server returns non-ok status (400) during key validation', async () => {
     globalThis.fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({
       error: 'Invalid API key',
     }), { status: 400 }));
 
     await expect(testGeminiApiKey('bad-key')).rejects.toThrow('Invalid API key');
+    expect(generateContentMock).not.toHaveBeenCalled();
   });
 
-  it('validates API keys directly against GoogleGenAI on native APK without backend proxy fetch', async () => {
+  it('validates API keys directly on native APK when VITE_BACKEND_URL is not configured', async () => {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
-    vi.stubEnv('VITE_BACKEND_URL', 'https://stale-backend.example.com');
+    vi.stubEnv('VITE_BACKEND_URL', '');
     globalThis.fetch = vi.fn();
     generateContentMock.mockResolvedValueOnce({ text: 'OK' });
 
-    const result = await testGeminiApiKey('AIzaSy-apk-valid-key');
+    const result = await testGeminiApiKey('AIzaSy-apk-direct-key');
 
     expect(globalThis.fetch).not.toHaveBeenCalled();
     expect(generateContentMock).toHaveBeenCalledTimes(1);
     expect(result).toEqual({ valid: true, workingModel: 'gemini-3.5-flash-lite' });
   });
 
+  it('falls back to direct key validation when backend gateway is unreachable on APK', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    vi.stubEnv('VITE_BACKEND_URL', 'https://offline-backend.example.com');
+    globalThis.fetch = vi.fn().mockRejectedValue(new TypeError('Failed to fetch'));
+    generateContentMock.mockResolvedValueOnce({ text: 'OK' });
+
+    const result = await testGeminiApiKey('AIzaSy-fallback-key');
+
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    expect(generateContentMock).toHaveBeenCalledTimes(1);
+    expect(result).toEqual({ valid: true, workingModel: 'gemini-3.5-flash-lite' });
+  });
+
   it('throws an explicit error on native APK when direct key validation fails', async () => {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
-    vi.stubEnv('VITE_BACKEND_URL', 'https://stale-backend.example.com');
+    vi.stubEnv('VITE_BACKEND_URL', '');
     globalThis.fetch = vi.fn();
     generateContentMock.mockRejectedValueOnce({ status: 403, message: 'API_KEY_INVALID' });
 
     await expect(testGeminiApiKey('bad-apk-key')).rejects.toThrow('API Key không hợp lệ');
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
+
+  it('sends reset scheduler requests to the backend endpoint when backend is available', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ success: true }), { status: 200 }));
+
+    await resetServerGeminiScheduler();
+
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    const [url, init] = vi.mocked(globalThis.fetch).mock.calls[0];
+    expect(String(url)).toContain('/api/gemini/reset-scheduler');
+    expect(init?.method).toBe('POST');
+  });
+
+  it('skips server reset fetch on native APK when no backend URL is configured', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    vi.stubEnv('VITE_BACKEND_URL', '');
+    globalThis.fetch = vi.fn();
+
+    await resetServerGeminiScheduler();
+
     expect(globalThis.fetch).not.toHaveBeenCalled();
   });
 
@@ -152,5 +206,14 @@ describe('shared Gemini resources', () => {
     setPreferredAnalysisModel('unknown-model');
     expect(getPreferredAnalysisModel()).toBe('gemini-4-hydrogen');
     vi.unstubAllGlobals();
+  });
+
+  it('formats short display labels for supported deep analysis models', () => {
+    expect(formatAnalysisModelShortLabel('gemini-4-hydrogen')).toBe('4 Hydrogen');
+    expect(formatAnalysisModelShortLabel('gemini-6-flash')).toBe('6 Flash');
+    expect(formatAnalysisModelShortLabel('gemini-8-flash')).toBe('8 Flash');
+    expect(formatAnalysisModelShortLabel('gemini-3.5-flash-lite')).toBe('3.5 Flash Lite');
+    expect(formatAnalysisModelShortLabel('models/gemini-4-hydrogen')).toBe('4 Hydrogen');
+    expect(formatAnalysisModelShortLabel(undefined)).toBe('');
   });
 });

@@ -1,5 +1,6 @@
 import { parseGeminiApiKeys } from './geminiApiKeys';
 import {
+  clearPersistedRpdBlocks,
   GeminiQuotaScheduler,
   parseGeminiProjects,
   type GeminiProject,
@@ -12,6 +13,11 @@ export interface GeminiRequestContext {
 }
 
 const sharedSchedulerRegistry = new Map<string, GeminiRequestContext>();
+
+export function clearSharedGeminiRequestContext(): void {
+  sharedSchedulerRegistry.clear();
+  clearPersistedRpdBlocks();
+}
 
 export function normalizeGeminiKeysInput(rawKeys: unknown): string[] {
   return Array.isArray(rawKeys)

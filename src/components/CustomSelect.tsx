@@ -10,6 +10,8 @@ export interface SelectOption<T = string | number> {
 }
 
 interface CustomSelectProps<T = string | number> {
+  id?: string;
+  ariaLabelledBy?: string;
   value: T;
   onChange: (value: T) => void;
   options: SelectOption<T>[];
@@ -21,6 +23,8 @@ interface CustomSelectProps<T = string | number> {
 }
 
 export function CustomSelect<T = string | number>({
+  id,
+  ariaLabelledBy,
   value,
   onChange,
   options,
@@ -63,8 +67,12 @@ export function CustomSelect<T = string | number>({
   return (
     <div ref={containerRef} className={`relative w-full ${className}`}>
       <button
+        id={id}
         type="button"
         disabled={disabled}
+        aria-haspopup="listbox"
+        aria-expanded={isOpen}
+        aria-labelledby={ariaLabelledBy}
         onClick={() => !disabled && setIsOpen(!isOpen)}
         className={`w-full bg-white border border-slate-300 text-slate-800 flex items-center justify-between text-left transition-all duration-150 focus:outline-none focus:ring-2 focus:ring-emerald-500/40 focus:border-emerald-500 ${
           sizeClasses[size]

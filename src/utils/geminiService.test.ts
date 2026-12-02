@@ -65,7 +65,7 @@ function sseResponse(events: unknown[]): Response {
   });
 }
 
-describe('Gemini service backend routing', () => {
+describe('Gemini service dual-mode routing (backend + direct device fallback)', () => {
   const originalFetch = globalThis.fetch;
 
   afterEach(() => {
@@ -110,7 +110,7 @@ describe('Gemini service backend routing', () => {
     expect(generateContentMock).toHaveBeenCalledOnce();
   });
 
-  it('does not use the client executor when a configured backend route returns 404', async () => {
+  it('does not use the client executor when a configured backend route returns 404 on Web', async () => {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(false);
     vi.stubEnv('VITE_BACKEND_URL', 'https://api.example.com');
     vi.mocked(getSharedGeminiKeysForRequest).mockResolvedValue(['AIzaSy-preview-key']);
@@ -470,6 +470,8 @@ describe('Gemini service backend routing', () => {
     const analysis = await analyzeComprehensiveHealth(member, profile);
 
     expect(analysis.modelUsed).toBe('gemini-4-hydrogen');
+    expect(analysis.result.modelUsed).toBe('gemini-4-hydrogen');
+    expect(analysis.aiAnalysis.modelUsed).toBe('gemini-4-hydrogen');
     expect(analysis.result.healthScore).toBe(88);
     expect(vi.mocked(globalThis.fetch).mock.calls[0][0])
       .toBe('https://api.example.com/api/gemini/analyze-comprehensive');
@@ -942,15 +944,18 @@ describe('Gemini service backend routing', () => {
 
     const res8 = await analyzeComprehensiveHealth(member, profile, 'gemini-8-flash');
     expect(res8.modelUsed).toBe('gemini-8-flash');
+    expect(res8.result.modelUsed).toBe('gemini-8-flash');
+    expect(res8.aiAnalysis.modelUsed).toBe('gemini-8-flash');
     expect(generateContentMock.mock.calls[0][1].model).toBe('gemini-8-flash');
 
     const res6 = await analyzeComprehensiveHealth(member, profile, 'gemini-6-flash');
     expect(res6.modelUsed).toBe('gemini-6-flash');
+    expect(res6.result.modelUsed).toBe('gemini-6-flash');
     expect(generateContentMock.mock.calls[1][1].model).toBe('gemini-6-flash');
 
     const resLite = await analyzeComprehensiveHealth(member, profile, 'gemini-3.5-flash-lite');
     expect(resLite.modelUsed).toBe('gemini-3.5-flash-lite');
+    expect(resLite.result.modelUsed).toBe('gemini-3.5-flash-lite');
     expect(generateContentMock.mock.calls[2][1].model).toBe('gemini-3.5-flash-lite');
   });
 });
-

@@ -349,18 +349,32 @@ export function recordProjectFailure(
   if (details.isRateLimit || details.status === 429) {
     if (details.isDailyQuota) {
       const msUntilReset = getMsUntilNextPacificMidnight();
-      scheduler.markModelUnavailable(projectId, model, msUntilReset);
+      scheduler.markModelUnavailable(projectId, model, msUntilReset, 'rpd', details.message);
     } else {
       scheduler.markRateLimited(projectId, model, parseRetryAfterMs(error));
     }
     return true;
   }
   if (details.isInvalidKey) {
-    if (disableInvalidProject) scheduler.markProjectUnavailable(projectId);
+    if (disableInvalidProject) {
+      scheduler.markProjectUnavailable(
+        projectId,
+        undefined,
+        'API key trong Tài nguyên AI không hợp lệ hoặc đã bị vô hiệu hóa (401/403). Vui lòng kiểm tra lại key trong Tài nguyên AI.',
+      );
+    }
     return true;
   }
   if (details.status === 404 || /model.{0,40}(not found|unsupported|not available)/i.test(details.message)) {
-    if (disableUnavailableModel) scheduler.markModelUnavailable(projectId, model);
+    if (disableUnavailableModel) {
+      scheduler.markModelUnavailable(
+        projectId,
+        model,
+        undefined,
+        'unavailable',
+        `Mô hình ${model} hiện không khả dụng hoặc chưa được hỗ trợ trên API key của bạn (404). Hãy chọn model khác trong Tài nguyên AI.`,
+      );
+    }
     return true;
   }
   return details.status !== 400;
@@ -368,11 +382,11 @@ export function recordProjectFailure(
 
 export function createGeminiSdkClient(apiKey: string, timeoutMs?: number): GoogleGenAI {
   const isNodeServer = typeof window === 'undefined';
-  if (isNodeServer && timeoutMs) {
+  if (isNodeServer) {
     return new GoogleGenAI({
       apiKey,
       httpOptions: {
-        timeout: timeoutMs,
+        ...(timeoutMs ? { timeout: timeoutMs } : {}),
         headers: { 'User-Agent': 'aistudio-build' },
       },
     });
@@ -644,7 +658,7 @@ export async function executeGeminiWithPool(
           if (details.isDailyQuota) {
             dailyQuotaExhaustedProjectIds.add(project.id);
             const msUntilReset = getMsUntilNextPacificMidnight();
-            scheduler.markModelUnavailable(project.id, targetModel, msUntilReset);
+            scheduler.markModelUnavailable(project.id, targetModel, msUntilReset, 'rpd', details.message);
           }
           if (stopForFallback && !details.isDailyQuota) {
             sawAbortForFallback = true;

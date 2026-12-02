@@ -7,6 +7,7 @@ import {
 import {
   getPreferredAnalysisModel,
   parseGeminiKeyInput,
+  resetServerGeminiScheduler,
   setPreferredAnalysisModel,
   setSharedGeminiKeys,
   testGeminiApiKey,
@@ -18,6 +19,7 @@ import {
   isSupportedAnalysisModel,
   type AnalysisModelId,
 } from '../utils/geminiModels';
+import { CustomSelect, type SelectOption } from './CustomSelect';
 
 interface AiResourcesModalProps {
   isOpen: boolean;
@@ -113,6 +115,7 @@ export function AiResourcesModal({ isOpen, folderId, isAdmin, onClose }: AiResou
         return;
       }
       await saveSharedAiResources(folderId, parsedKeys, analysisModel);
+      void resetServerGeminiScheduler();
       setSharedGeminiKeys(parsedKeys);
       setKeys(parsedKeys);
       setInput(parsedKeys.join('\n'));
@@ -139,7 +142,7 @@ export function AiResourcesModal({ isOpen, folderId, isAdmin, onClose }: AiResou
         role="dialog"
         aria-modal="true"
         aria-labelledby="ai-resources-title"
-        className="w-full max-w-md overflow-hidden rounded-2xl bg-white shadow-2xl"
+        className="w-full max-w-md rounded-2xl bg-white shadow-2xl"
       >
         <header className="flex items-center justify-between border-b border-slate-100 px-5 py-4">
           <div className="flex items-center gap-2.5">
@@ -182,27 +185,29 @@ export function AiResourcesModal({ isOpen, folderId, isAdmin, onClose }: AiResou
                 className="w-full resize-y rounded-xl border border-slate-200 px-3 py-2.5 font-mono text-xs text-slate-800 outline-none focus:border-teal-500 focus:ring-2 focus:ring-teal-100"
               />
               <div className="space-y-1.5 pt-1">
-                <label htmlFor="analysis-model-select" className="block text-xs font-semibold text-slate-600">
+                <label id="analysis-model-label" htmlFor="analysis-model-select" className="block text-xs font-semibold text-slate-600">
                   Model phân tích chuyên sâu
                 </label>
-                <select
+                <CustomSelect<AnalysisModelId>
                   id="analysis-model-select"
+                  ariaLabelledBy="analysis-model-label"
                   value={analysisModel}
-                  onChange={(event) => {
-                    const value = event.target.value;
+                  disabled={isTesting}
+                  size="md"
+                  buttonClassName="border-slate-200 rounded-xl font-medium text-slate-800"
+                  onChange={(value) => {
                     if (isSupportedAnalysisModel(value)) {
                       setAnalysisModel(value);
                       setPreferredAnalysisModel(value);
                     }
                   }}
-                  className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-800 outline-none focus:border-teal-500 focus:ring-2 focus:ring-teal-100"
-                >
-                  {ANALYSIS_MODEL_OPTIONS.map((option) => (
-                    <option key={option.value} value={option.value}>
-                      {option.label}
-                    </option>
-                  ))}
-                </select>
+                  options={ANALYSIS_MODEL_OPTIONS.map(
+                    (option): SelectOption<AnalysisModelId> => ({
+                      value: option.value,
+                      label: option.label,
+                    }),
+                  )}
+                />
               </div>
               <button
                 type="button"

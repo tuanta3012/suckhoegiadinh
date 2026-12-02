@@ -1445,10 +1445,15 @@ export function HealthDashboard({
           if (autoDeepAnalysis) {
             try {
               const deepRes = await analyzeComprehensiveHealth(targetMember, refinedProfile, getPreferredAnalysisModel());
-              aiDeepAnalysis = deepRes.result;
+              const resolvedModel = deepRes.result.modelUsed || deepRes.modelUsed;
+              aiDeepAnalysis = {
+                ...deepRes.result,
+                ...(resolvedModel ? { modelUsed: resolvedModel } : {}),
+              };
               aiAnalysis = {
                 ...deepRes.aiAnalysis,
                 analyzedAt: deepRes.result.analyzedAt,
+                ...(resolvedModel ? { modelUsed: deepRes.aiAnalysis.modelUsed || resolvedModel } : {}),
               };
               aiAnalysisInvalidatedAt = undefined;
             } catch (deepErr) {
@@ -7848,13 +7853,18 @@ export function HealthDashboard({
       
       currentStep = 'save';
       const analysisNow = new Date().toISOString();
+      const resolvedModel = deepRes.result.modelUsed || deepRes.modelUsed || model;
       const updated: HealthProfile = {
         ...selectedProfile,
         summary: { ...selectedProfile.summary, narrative },
-        aiDeepAnalysis: deepRes.result,
+        aiDeepAnalysis: {
+          ...deepRes.result,
+          modelUsed: resolvedModel,
+        },
         aiAnalysis: {
           ...deepRes.aiAnalysis,
           analyzedAt: deepRes.result.analyzedAt || analysisNow,
+          modelUsed: deepRes.aiAnalysis.modelUsed || resolvedModel,
         },
         aiAnalysisInvalidatedAt: undefined,
         updatedAt: analysisNow,

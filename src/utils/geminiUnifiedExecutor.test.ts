@@ -346,5 +346,58 @@ describe('Gemini unified executor', () => {
       vi.useRealTimers();
     }
   });
+
+  it('surfaces model unavailability (404) and RPD exhaustion reasons on subsequent calls instead of reporting missing API keys', async () => {
+    const key = 'AIzaSy-test-key-012345678901234567890123456789012345';
+    const requestContext = createGeminiRequestContext([key]);
+
+    // 1. Model returns 404 -> first call throws 404, second call within cooldown throws clear 404 model message (not "No available projects remain")
+    generateContentMock.mockRejectedValue(
+      Object.assign(new Error('models/gemini-8-flash is not found for API version v1beta'), { status: 404 }),
+    );
+    await expect(
+      executeGeminiWithPool({
+        task: 'analysis',
+        preferredModel: 'gemini-8-flash',
+        contents: [{ text: 'Analyze' }],
+        requestContext,
+        maxPoolPasses: 1,
+      }),
+    ).rejects.toThrow(/not found/i);
+
+    await expect(
+      executeGeminiWithPool({
+        task: 'analysis',
+        preferredModel: 'gemini-8-flash',
+        contents: [{ text: 'Analyze again' }],
+        requestContext,
+        maxPoolPasses: 1,
+      }),
+    ).rejects.toThrow(/Mô hình gemini-8-flash hiện không khả dụng/i);
+
+    // 2. Different model hits RPD -> subsequent call still reports daily RPD exhaustion
+    generateContentMock.mockRejectedValue(
+      Object.assign(new Error('Quota exceeded for requests per day (RPD).'), { status: 429 }),
+    );
+    await expect(
+      executeGeminiWithPool({
+        task: 'analysis',
+        preferredModel: 'gemini-4-hydrogen',
+        contents: [{ text: 'Analyze' }],
+        requestContext,
+        maxPoolPasses: 1,
+      }),
+    ).rejects.toThrow(/All configured Gemini API keys have exhausted daily quota/i);
+
+    await expect(
+      executeGeminiWithPool({
+        task: 'analysis',
+        preferredModel: 'gemini-4-hydrogen',
+        contents: [{ text: 'Analyze again' }],
+        requestContext,
+        maxPoolPasses: 1,
+      }),
+    ).rejects.toThrow(/All configured Gemini API keys have exhausted daily quota/i);
+  });
 });
 

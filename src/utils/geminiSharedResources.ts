@@ -1,6 +1,7 @@
 import { Capacitor } from '@capacitor/core';
-import { buildApiUrl } from './apiConfig';
+import { buildApiUrl, hasConfiguredBackendUrl } from './apiConfig';
 import { readApiJson } from './apiResponse';
+import { clearSharedGeminiRequestContext } from './geminiRequestContext';
 import { testGeminiApiKeyDirect } from './geminiUnifiedExecutor';
 import { getFirebaseIdToken } from './googleDriveService';
 import { createApiRequestId } from './apiRequestId';
@@ -95,8 +96,25 @@ async function runDirectGeminiKeyTest(
   };
 }
 
+export async function resetServerGeminiScheduler(): Promise<void> {
+  clearSharedGeminiRequestContext();
+  if (isNativeApkRuntime() && !hasConfiguredBackendUrl()) {
+    return;
+  }
+  try {
+    const url = buildApiUrl('/api/gemini/reset-scheduler');
+    const headers: Record<string, string> = {};
+    const token = await getFirebaseIdToken().catch(() => null);
+    if (token) headers.Authorization = `Bearer ${token}`;
+    await fetch(url, { method: 'POST', headers });
+  } catch {
+    // Best-effort reset on server; ignore transient network errors.
+  }
+}
+
 /**
- * Kiểm tra tính hợp lệ của API Key trực tiếp trên APK hoặc qua server proxy trên Web.
+ * Kiểm tra tính hợp lệ của API Key qua Express server proxy (/api/gemini/test-key),
+ * và tự động chạy trực tiếp trên thiết bị nếu không có backend Express (APK hoặc static hosting).
  */
 export async function testGeminiApiKey(key: string): Promise<{ valid: boolean; workingModel?: string; quotaExhausted?: boolean }> {
   const cleanKey = key.trim();
@@ -104,7 +122,7 @@ export async function testGeminiApiKey(key: string): Promise<{ valid: boolean; w
     throw new Error('API key không được để trống.');
   }
 
-  if (isNativeApkRuntime()) {
+  if (isNativeApkRuntime() && !hasConfiguredBackendUrl()) {
     return await runDirectGeminiKeyTest(cleanKey);
   }
 
@@ -129,7 +147,7 @@ export async function testGeminiApiKey(key: string): Promise<{ valid: boolean; w
       body: JSON.stringify({ key: cleanKey }),
     });
   } catch (error) {
-    digitizationLogger.log('warn', 'api_request_failed', 'Không kết nối được gateway khi kiểm tra key.', {
+    digitizationLogger.log('warn', 'api_request_failed', 'Không kết nối được gateway khi kiểm tra key; chuyển sang kiểm tra trực tiếp.', {
       requestId,
       endpoint: 'test-key',
       errorName: error instanceof Error ? error.name : 'UnknownError',

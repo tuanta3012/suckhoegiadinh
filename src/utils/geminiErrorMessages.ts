@@ -43,7 +43,10 @@ export function cleanErrorMessage(rawMessage?: string): string {
     return 'Hệ thống AI đang bận điều phối tài nguyên, vui lòng thử lại sau ít giây.';
   }
   if (/No available projects remain/i.test(msg)) {
-    return 'Chưa có API key nào khả dụng. Vui lòng kiểm tra cấu hình Gemini API trong Tài nguyên AI.';
+    return 'Không có API key nào sẵn sàng cho mô hình này (có thể key đang tạm khóa do lỗi hoặc hết hạn mức). Vui lòng kiểm tra Tài nguyên AI hoặc thử đổi model khác.';
+  }
+  if (/is not found for API version|models\/[^\s]+ is not found|model.{0,40}(not found|unsupported|not available)/i.test(msg)) {
+    return 'Mô hình AI đã chọn hiện chưa được hỗ trợ hoặc không khả dụng trên API key của bạn (404). Vui lòng chọn model khác trong Tài nguyên AI.';
   }
   if (/DEADLINE_EXCEEDED|504|Deadline expired|deadline/i.test(msg)) {
     return 'Yêu cầu AI xử lý bị quá thời gian chờ từ máy chủ Google (504 Deadline Exceeded). Vui lòng thử lại.';
