@@ -17,7 +17,7 @@ import {
 } from './healthAiPrompts';
 import { createMedicalSearchQuery, type HealthAssistantHistoryMessage } from './healthAssistantContext';
 import { isRequestCancelledError } from './geminiErrorMessages';
-import { TASK_MODELS } from './geminiModels';
+import { normalizeAnalysisModelId, TASK_MODELS } from './geminiModels';
 import { sleep } from './healthRecordService';
 
 export { TASK_MODELS } from './geminiModels';
@@ -91,11 +91,19 @@ function isNetworkOrTimeoutBeforeProvider(error: unknown): boolean {
   );
 }
 
+const MODEL_RPM_QUOTAS: Record<string, number> = {
+  'gemini-4-hydrogen': 5,
+  'gemini-3.8-flash': 5,
+  'gemini-3.6-flash': 5,
+  'gemini-3.5-flash-lite': 15,
+};
+
 export function getModelQuota(model: string): GeminiQuota {
-  if (model === 'gemini-4-hydrogen') {
-    return { rpm: 5 };
-  }
-  return { rpm: 15 };
+  const normalized =
+    normalizeAnalysisModelId(model) ??
+    model.trim().replace(/^models\//i, '').toLowerCase();
+  const rpm = MODEL_RPM_QUOTAS[normalized] ?? 15;
+  return { rpm };
 }
 
 export function getTaskQuota(task: GeminiTask): GeminiQuota {
@@ -189,7 +197,7 @@ export function describeGeminiError(error: unknown): {
 
   const structuredDetailsText = structuredDetailsChunks.join(' ');
   let statusCode = typeof statusValue === 'number' ? statusValue : Number(statusValue);
-  if (!Number.isFinite(statusCode) || statusCode <= 0) {
+  if (!Number.isInteger(statusCode) || statusCode < 100 || statusCode > 599) {
     statusCode = 0;
   }
 
@@ -223,6 +231,19 @@ export function describeGeminiError(error: unknown): {
     };
   }
 
+  const isProxyGenerationDisabled = /PROXY_GENERATION_DISABLED/i.test(candidateMessage);
+  if (isProxyGenerationDisabled) {
+    return {
+      status: statusCode || 502,
+      message: 'Môi trường trình duyệt preview không hỗ trợ gọi trực tiếp generateContent (PROXY_GENERATION_DISABLED). Web/Preview phải gọi qua máy chủ backend.',
+      isInvalidKey: false,
+      isDailyQuota: false,
+      isPlanOrBillingQuota: false,
+      isRateLimit: false,
+      isTransient: false,
+    };
+  }
+
   const isDeadline =
     !isInternalSchedulerMessage && (
       statusCode === 504 ||
@@ -241,10 +262,18 @@ export function describeGeminiError(error: unknown): {
       statusValue === 'RESOURCE_EXHAUSTED' ||
       /429|RESOURCE_EXHAUSTED|(?<!\w)quota(?!\s*slot)|rate limit/i.test(candidateMessage)
     );
+  const isModelUnsupported =
+    statusCode === 404 ||
+    /is not found for API version|models\/[^\s]+ is not found|not supported for generateContent|model.{0,40}(not found|unsupported|not available|does not exist)/i.test(
+      candidateMessage,
+    );
   const isInvalidKey =
-    statusCode === 401 ||
-    statusCode === 403 ||
-    /API_KEY_INVALID|PERMISSION_DENIED|unauthorized|invalid api key|api key not valid/i.test(candidateMessage);
+    !isModelUnsupported &&
+    (statusCode === 401 ||
+      statusCode === 403 ||
+      /API_KEY_INVALID|API_KEY_SERVICE_BLOCKED|API_KEY_ANDROID_APP_BLOCKED|API_KEY_IOS_APP_BLOCKED|API_KEY_HTTP_REFERRER_BLOCKED|API_KEY_IP_ADDRESS_BLOCKED|PERMISSION_DENIED|unauthorized|invalid api key|api key not valid|api key expired/i.test(
+        candidateMessage,
+      ));
   const hasRetryDelayHint = /retry(?:\s+in)?\s+\d+(?:\.\d+)?\s*s/i.test(candidateMessage);
   const isDailyQuota =
     isRateLimit &&
@@ -365,7 +394,10 @@ export function recordProjectFailure(
     }
     return true;
   }
-  if (details.status === 404 || /model.{0,40}(not found|unsupported|not available)/i.test(details.message)) {
+  if (/PROXY_GENERATION_DISABLED/i.test(details.message)) {
+    return false;
+  }
+  if (details.status === 404 || /not found for API version|not supported for generateContent|model.{0,40}(not found|unsupported|not available|does not exist)/i.test(details.message)) {
     if (disableUnavailableModel) {
       scheduler.markModelUnavailable(
         projectId,

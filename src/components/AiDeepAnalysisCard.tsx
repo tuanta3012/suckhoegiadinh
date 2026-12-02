@@ -14,6 +14,7 @@ import {
   Stethoscope,
   TrendingUp,
   RefreshCw,
+  X,
 } from 'lucide-react';
 import type { AiAnalysisBlock, AiDeepAnalysisResult, MedicalHistory } from '../types';
 import { formatDateVN } from '../utils/formatters';
@@ -31,6 +32,7 @@ interface AiDeepAnalysisCardProps {
   isRefining?: boolean;
   isInvalidated?: boolean;
   error?: string;
+  onDismissError?: () => void;
 }
 
 function AnalysisBullet({
@@ -59,6 +61,7 @@ export function AiDeepAnalysisCard({
   isRefining,
   isInvalidated,
   error,
+  onDismissError,
 }: AiDeepAnalysisCardProps) {
   if (!analysis && !aiAnalysis) {
     return (
@@ -92,10 +95,22 @@ export function AiDeepAnalysisCard({
             </div>
           </div>
         ) : error ? (
-          <div className="rounded-xl bg-rose-50 border border-rose-100 p-3 space-y-2.5">
-            <div className="flex items-start gap-2 text-xs text-rose-800 font-medium leading-relaxed">
-              <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-              <p>{error}</p>
+          <div role="alert" className="rounded-xl bg-rose-50 border border-rose-200 p-3 space-y-2.5">
+            <div className="flex items-start justify-between gap-2 text-xs text-rose-800 font-medium leading-relaxed">
+              <div className="flex items-start gap-2 min-w-0 flex-1">
+                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                <p className="break-words">{error}</p>
+              </div>
+              {onDismissError && (
+                <button
+                  type="button"
+                  onClick={onDismissError}
+                  aria-label="Đóng thông báo lỗi"
+                  className="h-6 w-6 shrink-0 -mr-1 -mt-0.5 rounded-lg inline-flex items-center justify-center text-rose-600 hover:bg-rose-100 active:scale-95 transition-colors"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
             </div>
             {onRetry && (
               <button

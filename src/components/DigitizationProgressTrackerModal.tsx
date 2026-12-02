@@ -80,8 +80,6 @@ export function DigitizationProgressTrackerModal({
       memberId: member.id,
       step,
     });
-    const timer = window.setTimeout(() => setVisibleError(null), 1000);
-    return () => window.clearTimeout(timer);
   }, [error, file?.name, member.id, step]);
 
   // Generate local image preview thumbnail if file is an image
@@ -279,14 +277,24 @@ export function DigitizationProgressTrackerModal({
             </div>
           </div>
 
-          {/* Error Banner if any (auto-hides after 1s) */}
+          {/* Error Banner if any (remains visible until closed) */}
           {visibleError && (
             <div role="alert" className="p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-rose-900 text-xs space-y-1.5">
-              <div className="font-bold flex items-center gap-1.5 text-rose-800">
-                <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
-                <span>Không thể hoàn tất phân tích tự động</span>
+              <div className="flex items-start justify-between gap-2">
+                <div className="font-bold flex items-center gap-1.5 text-rose-800">
+                  <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
+                  <span>Không thể hoàn tất phân tích tự động</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setVisibleError(null)}
+                  aria-label="Đóng thông báo lỗi"
+                  className="h-6 w-6 shrink-0 -mr-1 -mt-0.5 rounded-lg inline-flex items-center justify-center text-rose-600 hover:bg-rose-100 active:scale-95 transition-colors"
+                >
+                  <X className="w-4 h-4" />
+                </button>
               </div>
-              <p className="text-[11px] leading-relaxed text-rose-700">{visibleError}</p>
+              <p className="text-[11px] leading-relaxed text-rose-700 break-words">{visibleError}</p>
             </div>
           )}
 

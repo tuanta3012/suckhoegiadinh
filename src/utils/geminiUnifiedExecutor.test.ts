@@ -53,7 +53,13 @@ describe('Gemini unified executor', () => {
     expect(getTaskQuota('analysis')).toEqual(getModelQuota(TASK_MODELS.analysis[0]));
     expect(getTaskQuota('assistant')).toEqual(getModelQuota(TASK_MODELS.assistant[0]));
     expect(getModelQuota('gemini-3.5-flash-lite')).toEqual({ rpm: 15 });
+    expect(getModelQuota('models/gemini-3.5-flash-lite')).toEqual({ rpm: 15 });
     expect(getModelQuota('gemini-4-hydrogen')).toEqual({ rpm: 5 });
+    expect(getModelQuota('gemini-3.8-flash')).toEqual({ rpm: 5 });
+    expect(getModelQuota('gemini-3.6-flash')).toEqual({ rpm: 5 });
+    expect(getModelQuota('models/gemini-3.8-flash')).toEqual({ rpm: 5 });
+    expect(getModelQuota('gemini-8-flash')).toEqual({ rpm: 5 });
+    expect(getModelQuota('gemini-6-flash')).toEqual({ rpm: 5 });
   });
 
   it('fails over when Gemini confirms RPD exhaustion for one key', async () => {
@@ -353,12 +359,12 @@ describe('Gemini unified executor', () => {
 
     // 1. Model returns 404 -> first call throws 404, second call within cooldown throws clear 404 model message (not "No available projects remain")
     generateContentMock.mockRejectedValue(
-      Object.assign(new Error('models/gemini-8-flash is not found for API version v1beta'), { status: 404 }),
+      Object.assign(new Error('models/gemini-3.8-flash is not found for API version v1beta'), { status: 404 }),
     );
     await expect(
       executeGeminiWithPool({
         task: 'analysis',
-        preferredModel: 'gemini-8-flash',
+        preferredModel: 'gemini-3.8-flash',
         contents: [{ text: 'Analyze' }],
         requestContext,
         maxPoolPasses: 1,
@@ -368,12 +374,12 @@ describe('Gemini unified executor', () => {
     await expect(
       executeGeminiWithPool({
         task: 'analysis',
-        preferredModel: 'gemini-8-flash',
+        preferredModel: 'gemini-3.8-flash',
         contents: [{ text: 'Analyze again' }],
         requestContext,
         maxPoolPasses: 1,
       }),
-    ).rejects.toThrow(/Mô hình gemini-8-flash hiện không khả dụng/i);
+    ).rejects.toThrow(/Mô hình gemini-3.8-flash hiện không khả dụng/i);
 
     // 2. Different model hits RPD -> subsequent call still reports daily RPD exhaustion
     generateContentMock.mockRejectedValue(
@@ -398,6 +404,45 @@ describe('Gemini unified executor', () => {
         maxPoolPasses: 1,
       }),
     ).rejects.toThrow(/All configured Gemini API keys have exhausted daily quota/i);
+  });
+
+  it('classifies PROXY_GENERATION_DISABLED without marking keys invalid and ignores non-HTTP exception codes', () => {
+    const proxyErr = describeGeminiError(
+      Object.assign(new Error('PROXY_GENERATION_DISABLED: generateContent is not supported'), { status: 403 }),
+    );
+    expect(proxyErr).toMatchObject({
+      status: 403,
+      isInvalidKey: false,
+      isTransient: false,
+    });
+    expect(proxyErr.message).toContain('PROXY_GENERATION_DISABLED');
+
+    const abortErr = describeGeminiError(new DOMException('The operation was aborted', 'AbortError'));
+    expect(abortErr.status).toBeUndefined();
+  });
+
+  it('rotates past a 400 API-key-invalid key to the next available key', async () => {
+    generateContentMock
+      .mockRejectedValueOnce(
+        Object.assign(new Error('API key not valid. Please pass a valid API key.'), { status: 400 }),
+      )
+      .mockResolvedValueOnce({ text: 'Recovered via valid key.' });
+
+    const requestContext = createGeminiRequestContext([
+      'AIzaSy-invalid-key-01234567890123456789012345678901',
+      'AIzaSy-valid-key-0123456789012345678901234567890123',
+    ]);
+
+    const result = await executeGeminiWithPool({
+      task: 'assistant',
+      contents: [{ text: 'Hello' }],
+      requestContext,
+      maxPoolPasses: 1,
+    });
+
+    expect(result.text).toBe('Recovered via valid key.');
+    expect(result.projectId).toBe('account-2');
+    expect(generateContentMock).toHaveBeenCalledTimes(2);
   });
 });
 

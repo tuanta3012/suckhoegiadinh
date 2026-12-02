@@ -121,6 +121,20 @@ describe('shared Gemini resources', () => {
     expect(generateContentMock).not.toHaveBeenCalled();
   });
 
+  it('does not fall back to browser GoogleGenAI when backend key validation is unavailable on Web', async () => {
+    globalThis.fetch = vi.fn().mockRejectedValue(new TypeError('Failed to fetch'));
+
+    await expect(testGeminiApiKey('AIzaSy-web-key')).rejects.toThrow('Không thể kết nối đến máy chủ AI');
+    expect(generateContentMock).not.toHaveBeenCalled();
+
+    globalThis.fetch = vi.fn().mockResolvedValue(new Response('<!doctype html>', {
+      status: 503,
+      headers: { 'Content-Type': 'text/html' },
+    }));
+    await expect(testGeminiApiKey('AIzaSy-web-key')).rejects.toThrow('HTML thay vì JSON (HTTP 503)');
+    expect(generateContentMock).not.toHaveBeenCalled();
+  });
+
   it('validates API keys directly on native APK when VITE_BACKEND_URL is not configured', async () => {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
     vi.stubEnv('VITE_BACKEND_URL', '');
@@ -194,11 +208,17 @@ describe('shared Gemini resources', () => {
     });
     expect(getPreferredAnalysisModel()).toBe('gemini-4-hydrogen');
 
+    setPreferredAnalysisModel('gemini-3.8-flash');
+    expect(getPreferredAnalysisModel()).toBe('gemini-3.8-flash');
+
+    setPreferredAnalysisModel('gemini-3.6-flash');
+    expect(getPreferredAnalysisModel()).toBe('gemini-3.6-flash');
+
     setPreferredAnalysisModel('gemini-8-flash');
-    expect(getPreferredAnalysisModel()).toBe('gemini-8-flash');
+    expect(getPreferredAnalysisModel()).toBe('gemini-3.8-flash');
 
     setPreferredAnalysisModel('gemini-6-flash');
-    expect(getPreferredAnalysisModel()).toBe('gemini-6-flash');
+    expect(getPreferredAnalysisModel()).toBe('gemini-3.6-flash');
 
     setPreferredAnalysisModel('gemini-3.5-flash-lite');
     expect(getPreferredAnalysisModel()).toBe('gemini-3.5-flash-lite');
@@ -210,8 +230,8 @@ describe('shared Gemini resources', () => {
 
   it('formats short display labels for supported deep analysis models', () => {
     expect(formatAnalysisModelShortLabel('gemini-4-hydrogen')).toBe('4 Hydrogen');
-    expect(formatAnalysisModelShortLabel('gemini-6-flash')).toBe('6 Flash');
-    expect(formatAnalysisModelShortLabel('gemini-8-flash')).toBe('8 Flash');
+    expect(formatAnalysisModelShortLabel('gemini-3.6-flash')).toBe('3.6 Flash');
+    expect(formatAnalysisModelShortLabel('gemini-3.8-flash')).toBe('3.8 Flash');
     expect(formatAnalysisModelShortLabel('gemini-3.5-flash-lite')).toBe('3.5 Flash Lite');
     expect(formatAnalysisModelShortLabel('models/gemini-4-hydrogen')).toBe('4 Hydrogen');
     expect(formatAnalysisModelShortLabel(undefined)).toBe('');

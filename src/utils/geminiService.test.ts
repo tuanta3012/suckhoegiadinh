@@ -93,21 +93,20 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
       .toBe('https://api.example.com/api/gemini/ask-assistant');
   });
 
-  it('uses the shared client executor when a static preview has no Gemini API route', async () => {
+  it('keeps Web/Preview requests on the backend instead of calling browser GoogleGenAI on 404 HTML', async () => {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(false);
     vi.stubEnv('VITE_BACKEND_URL', '');
     vi.mocked(getSharedGeminiKeysForRequest).mockResolvedValue(['AIzaSy-preview-key']);
-    generateContentMock.mockResolvedValue({ text: 'Câu trả lời từ preview.' });
     globalThis.fetch = vi.fn().mockResolvedValue(new Response('<!doctype html>', {
       status: 404,
       headers: { 'Content-Type': 'text/html' },
     }));
 
-    const result = await askHealthAssistant('Lần gần nhất tôi khám ở đâu?', member, profile);
+    await expect(askHealthAssistant('Lần gần nhất tôi khám ở đâu?', member, profile))
+      .rejects.toThrow('trả về HTML thay vì JSON (HTTP 404)');
 
-    expect(result.answer).toBe('Câu trả lời từ preview.');
     expect(globalThis.fetch).toHaveBeenCalledOnce();
-    expect(generateContentMock).toHaveBeenCalledOnce();
+    expect(generateContentMock).not.toHaveBeenCalled();
   });
 
   it('does not use the client executor when a configured backend route returns 404 on Web', async () => {
@@ -125,31 +124,23 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
     expect(generateContentMock).not.toHaveBeenCalled();
   });
 
-  it('streams from the shared client executor when a static preview returns 404', async () => {
+  it('does not fall back to browser streaming when Web/Preview receives 404 HTML', async () => {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(false);
     vi.stubEnv('VITE_BACKEND_URL', '');
     vi.mocked(getSharedGeminiKeysForRequest).mockResolvedValue(['AIzaSy-preview-stream-key']);
-    generateContentStreamMock.mockImplementation(async () => ({
-      async *[Symbol.asyncIterator]() {
-        yield { text: 'Câu trả lời streaming từ preview.' };
-      },
-    }));
     globalThis.fetch = vi.fn().mockResolvedValue(new Response('<!doctype html>', {
       status: 404,
       headers: { 'Content-Type': 'text/html' },
     }));
 
-    const chunks: string[] = [];
-    const result = await streamHealthAssistant(
+    await expect(streamHealthAssistant(
       'Lần gần nhất tôi khám ở đâu?',
       member,
       profile,
-      (chunk) => chunks.push(chunk),
-    );
+      () => {},
+    )).rejects.toThrow('HTML thay vì JSON (HTTP 404)');
 
-    expect(result.answer).toBe('Câu trả lời streaming từ preview.');
-    expect(chunks.join('')).toBe(result.answer);
-    expect(generateContentStreamMock).toHaveBeenCalledOnce();
+    expect(generateContentStreamMock).not.toHaveBeenCalled();
   });
 
   it('uses the shared device executor when an APK has no configured backend URL', async () => {
@@ -266,31 +257,23 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
     expect(generateContentMock).toHaveBeenCalledOnce();
   });
 
-  it('falls back to the shared client executor when a static preview returns 200 HTML instead of SSE', async () => {
+  it('does not fall back to browser streaming when Web/Preview receives 200 HTML instead of SSE', async () => {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(false);
     vi.stubEnv('VITE_BACKEND_URL', '');
     vi.mocked(getSharedGeminiKeysForRequest).mockResolvedValue(['AIzaSy-preview-spa-html-key']);
-    generateContentStreamMock.mockImplementation(async () => ({
-      async *[Symbol.asyncIterator]() {
-        yield { text: 'Trả lời fallback từ SPA preview.' };
-      },
-    }));
     globalThis.fetch = vi.fn().mockResolvedValue(new Response('<!doctype html><div id="root"></div>', {
       status: 200,
       headers: { 'Content-Type': 'text/html' },
     }));
 
-    const chunks: string[] = [];
-    const result = await streamHealthAssistant(
+    await expect(streamHealthAssistant(
       'Lần gần nhất tôi khám ở đâu?',
       member,
       profile,
-      (chunk) => chunks.push(chunk),
-    );
+      () => {},
+    )).rejects.toThrow('HTML thay vì JSON (HTTP 200)');
 
-    expect(result.answer).toBe('Trả lời fallback từ SPA preview.');
-    expect(chunks.join('')).toBe(result.answer);
-    expect(generateContentStreamMock).toHaveBeenCalledOnce();
+    expect(generateContentStreamMock).not.toHaveBeenCalled();
   });
 
   it('routes APK chat and its AI-resource keys through the shared backend', async () => {
@@ -922,7 +905,7 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
     expect(directPromptJson.preferredResponseStyle.instruction).toContain('CHI TIẾT');
   });
 
-  it('uses selectable analysis models such as gemini-8-flash and gemini-6-flash in direct execution', async () => {
+  it('uses selectable analysis models such as gemini-3.8-flash and gemini-3.6-flash in direct execution', async () => {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
     vi.stubEnv('VITE_APP_MODE', 'apk');
     vi.stubEnv('VITE_BACKEND_URL', '');
@@ -942,20 +925,24 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
       }),
     });
 
-    const res8 = await analyzeComprehensiveHealth(member, profile, 'gemini-8-flash');
-    expect(res8.modelUsed).toBe('gemini-8-flash');
-    expect(res8.result.modelUsed).toBe('gemini-8-flash');
-    expect(res8.aiAnalysis.modelUsed).toBe('gemini-8-flash');
-    expect(generateContentMock.mock.calls[0][1].model).toBe('gemini-8-flash');
+    const res38 = await analyzeComprehensiveHealth(member, profile, 'gemini-3.8-flash');
+    expect(res38.modelUsed).toBe('gemini-3.8-flash');
+    expect(res38.result.modelUsed).toBe('gemini-3.8-flash');
+    expect(res38.aiAnalysis.modelUsed).toBe('gemini-3.8-flash');
+    expect(generateContentMock.mock.calls[0][1].model).toBe('gemini-3.8-flash');
 
-    const res6 = await analyzeComprehensiveHealth(member, profile, 'gemini-6-flash');
-    expect(res6.modelUsed).toBe('gemini-6-flash');
-    expect(res6.result.modelUsed).toBe('gemini-6-flash');
-    expect(generateContentMock.mock.calls[1][1].model).toBe('gemini-6-flash');
+    const res36 = await analyzeComprehensiveHealth(member, profile, 'gemini-3.6-flash');
+    expect(res36.modelUsed).toBe('gemini-3.6-flash');
+    expect(res36.result.modelUsed).toBe('gemini-3.6-flash');
+    expect(generateContentMock.mock.calls[1][1].model).toBe('gemini-3.6-flash');
+
+    const resLegacy8 = await analyzeComprehensiveHealth(member, profile, 'gemini-8-flash');
+    expect(resLegacy8.modelUsed).toBe('gemini-3.8-flash');
+    expect(generateContentMock.mock.calls[2][1].model).toBe('gemini-3.8-flash');
 
     const resLite = await analyzeComprehensiveHealth(member, profile, 'gemini-3.5-flash-lite');
     expect(resLite.modelUsed).toBe('gemini-3.5-flash-lite');
     expect(resLite.result.modelUsed).toBe('gemini-3.5-flash-lite');
-    expect(generateContentMock.mock.calls[2][1].model).toBe('gemini-3.5-flash-lite');
+    expect(generateContentMock.mock.calls[3][1].model).toBe('gemini-3.5-flash-lite');
   });
 });

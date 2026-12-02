@@ -1,4 +1,5 @@
-import React, { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
+import React, { createContext, useCallback, useContext, useRef, useState, type ReactNode } from 'react';
+import { X } from 'lucide-react';
 import { digitizationLogger } from '../utils/digitizationLogger';
 
 export type ToastType = 'success' | 'info' | 'error';
@@ -14,29 +15,22 @@ interface ToastItem {
 }
 
 const ToastContext = createContext<ToastContextType | undefined>(undefined);
-const ERROR_TOAST_DURATION_MS = 1000;
 
 export const ToastProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
   const [toast, setToast] = useState<ToastItem | null>(null);
   const nextId = useRef(0);
-  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const showToast = useCallback((message: string, type: ToastType = 'info', _duration = ERROR_TOAST_DURATION_MS) => {
+  const dismissToast = useCallback(() => {
+    setToast(null);
+  }, []);
+
+  const showToast = useCallback((message: string, type: ToastType = 'info') => {
     // Only allow error notifications (red) as requested by user
     if (type !== 'error') return;
 
     digitizationLogger.log('error', 'ui_toast', message);
-    if (timer.current) clearTimeout(timer.current);
     const id = ++nextId.current;
     setToast({ id, message, type });
-    timer.current = setTimeout(
-      () => setToast((current) => (current?.id === id ? null : current)),
-      ERROR_TOAST_DURATION_MS,
-    );
-  }, []);
-
-  useEffect(() => () => {
-    if (timer.current) clearTimeout(timer.current);
   }, []);
 
   return (
@@ -45,7 +39,7 @@ export const ToastProvider: React.FC<{ children: ReactNode }> = ({ children }) =
       {toast && (
         <div
           role={toast.type === 'error' ? 'alert' : 'status'}
-          className={`fixed top-20 left-1/2 z-[100] w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 rounded-xl px-4 py-3 text-sm font-semibold shadow-xl ${
+          className={`fixed top-20 left-1/2 z-[100] w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 rounded-xl px-4 py-3 text-sm font-semibold shadow-xl flex items-start justify-between gap-3 ${
             toast.type === 'error'
               ? 'bg-rose-700 text-white'
               : toast.type === 'success'
@@ -53,7 +47,15 @@ export const ToastProvider: React.FC<{ children: ReactNode }> = ({ children }) =
                 : 'bg-slate-900 text-white'
           }`}
         >
-          {toast.message}
+          <span className="flex-1 min-w-0 leading-relaxed break-words">{toast.message}</span>
+          <button
+            type="button"
+            onClick={dismissToast}
+            aria-label="Đóng thông báo"
+            className="h-7 w-7 shrink-0 -mr-1 -mt-0.5 rounded-lg inline-flex items-center justify-center text-white/90 hover:text-white hover:bg-white/15 active:scale-95 transition-colors"
+          >
+            <X className="w-4 h-4" />
+          </button>
         </div>
       )}
     </ToastContext.Provider>

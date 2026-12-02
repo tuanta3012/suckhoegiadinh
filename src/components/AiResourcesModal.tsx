@@ -74,8 +74,6 @@ export function AiResourcesModal({ isOpen, folderId, isAdmin, onClose }: AiResou
   useEffect(() => {
     if (!error) return;
     digitizationLogger.log('error', 'ai_resources_error', error);
-    const timer = window.setTimeout(() => setError(''), 1000);
-    return () => window.clearTimeout(timer);
   }, [error]);
 
   useBackHandler(
@@ -238,7 +236,19 @@ export function AiResourcesModal({ isOpen, folderId, isAdmin, onClose }: AiResou
             </div>
           )}
 
-          {error && <p role="alert" className="text-xs leading-relaxed text-rose-600 bg-rose-50 p-2.5 rounded-xl border border-rose-100">{error}</p>}
+          {error && (
+            <div role="alert" className="flex items-start justify-between gap-2 text-xs leading-relaxed text-rose-700 bg-rose-50 p-2.5 rounded-xl border border-rose-200">
+              <span className="flex-1 min-w-0 break-words">{error}</span>
+              <button
+                type="button"
+                onClick={() => setError('')}
+                aria-label="Đóng thông báo lỗi"
+                className="h-6 w-6 shrink-0 -mr-0.5 -mt-0.5 rounded-lg inline-flex items-center justify-center text-rose-600 hover:bg-rose-100 active:scale-95 transition-colors"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          )}
           {message && (
             <p role="status" className="flex items-center gap-1.5 text-xs text-emerald-700 bg-emerald-50 p-2.5 rounded-xl border border-emerald-100">
               <Check className="h-4 w-4 shrink-0" /> {message}

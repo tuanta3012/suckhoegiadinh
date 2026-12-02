@@ -926,22 +926,16 @@ export function HealthDashboard({
   useEffect(() => {
     if (!errorMessage) return;
     digitizationLogger.log('error', 'ui_error_banner', errorMessage);
-    const timer = window.setTimeout(() => setErrorMessage(''), 1000);
-    return () => window.clearTimeout(timer);
   }, [errorMessage]);
 
   useEffect(() => {
     if (!analysisError) return;
     digitizationLogger.log('error', 'ui_analysis_error', analysisError);
-    const timer = window.setTimeout(() => setAnalysisError(''), 1000);
-    return () => window.clearTimeout(timer);
   }, [analysisError]);
 
   useEffect(() => {
     if (!digitizationError) return;
     digitizationLogger.log('error', 'ui_digitization_error', digitizationError);
-    const timer = window.setTimeout(() => setDigitizationError(''), 1000);
-    return () => window.clearTimeout(timer);
   }, [digitizationError]);
   useEffect(() => {
     const handleOnline = () => setIsOnline(true);
@@ -8485,6 +8479,7 @@ export function HealthDashboard({
                 <button
                   type="button"
                   onClick={() => setErrorMessage('')}
+                  aria-label="Đóng thông báo"
                   className="p-1 rounded-lg text-rose-500 hover:bg-rose-100 shrink-0"
                 >
                   <X className="w-4 h-4" />
@@ -8799,6 +8794,7 @@ export function HealthDashboard({
                       isRefining={isRefining}
                       isInvalidated={Boolean(selectedProfile.aiAnalysisInvalidatedAt)}
                       error={analysisError}
+                      onDismissError={() => setAnalysisError('')}
                     />
                     {metricOptions.length > 0 && (() => {
                       const metricInfo = resolveHealthMetricDisplayInfo(
@@ -10799,6 +10795,7 @@ export function HealthDashboard({
           fileName={identityResolutionDraft.source.name}
           isSaving={isCreatingSubjectMember}
           error={digitizationError}
+          onDismissError={() => setDigitizationError('')}
           members={members}
           probableMatches={
             identityResolutionDraft.extracted.patientName

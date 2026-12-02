@@ -24,7 +24,7 @@ import {
   TASK_MODELS,
   testGeminiApiKeyDirect,
 } from './src/utils/geminiUnifiedExecutor.ts';
-import { isSupportedAnalysisModel } from './src/utils/geminiModels.ts';
+import { normalizeAnalysisModelId } from './src/utils/geminiModels.ts';
 import {
   buildComprehensiveAnalysisPrompt,
   buildRefinePrompt,
@@ -149,6 +149,12 @@ function getGeminiRequestId(res: Response): string | undefined {
   return res.locals.requestId as string | undefined;
 }
 
+function toHttpErrorStatus(status?: number): number {
+  return typeof status === 'number' && Number.isInteger(status) && status >= 400 && status <= 599
+    ? status
+    : 500;
+}
+
 function logServerRouteError(
   endpoint: string,
   res: Response,
@@ -221,8 +227,8 @@ async function startServer() {
       modelQuotas: {
         'gemini-3.5-flash-lite': getModelQuota('gemini-3.5-flash-lite'),
         'gemini-4-hydrogen': getModelQuota('gemini-4-hydrogen'),
-        'gemini-8-flash': getModelQuota('gemini-8-flash'),
-        'gemini-6-flash': getModelQuota('gemini-6-flash'),
+        'gemini-3.8-flash': getModelQuota('gemini-3.8-flash'),
+        'gemini-3.6-flash': getModelQuota('gemini-3.6-flash'),
       },
       ocr: {
         strategy: 'whole-pdf-first-with-context-chunk-fallback',
@@ -402,7 +408,7 @@ async function startServer() {
         task: 'assistant',
         contents,
         requestId: getGeminiRequestId(res),
-        preferredModel: model,
+        preferredModel: normalizeAnalysisModelId(model) || model.trim(),
         generationConfig: isRecord(config) ? config : undefined,
         timeoutMs: 60_000,
         signal: getGeminiRequestSignal(res),
@@ -411,8 +417,9 @@ async function startServer() {
       res.json({ success: true, text, modelUsed });
     } catch (err) {
       const details = describeGeminiError(err);
-      logServerRouteError('/api/gemini/generate-content', res, err, details.status || 500);
-      res.status(details.status || 500).json({ error: details.message || 'Lỗi khi gọi Gemini API.' });
+      const httpStatus = toHttpErrorStatus(details.status);
+      logServerRouteError('/api/gemini/generate-content', res, err, httpStatus);
+      res.status(httpStatus).json({ error: details.message || 'Lỗi khi gọi Gemini API.' });
     }
   });
 
@@ -556,12 +563,13 @@ async function startServer() {
         return;
       }
       const details = describeGeminiError(error);
-      logServerRouteError('/api/gemini/extract-health-event', res, error, details.status || 500);
+      const httpStatus = toHttpErrorStatus(details.status);
+      logServerRouteError('/api/gemini/extract-health-event', res, error, httpStatus);
       if (res.headersSent) {
         writeSse(res, { type: 'error', error: details.message });
         res.end();
       } else {
-        res.status(details.status || 500).json({ error: details.message });
+        res.status(httpStatus).json({ error: details.message });
       }
     }
   });
@@ -601,8 +609,9 @@ async function startServer() {
       });
     } catch (error) {
       const details = describeGeminiError(error);
-      logServerRouteError('/api/gemini/refine-and-organize', res, error, details.status || 500);
-      res.status(details.status || 500).json({ error: details.message });
+      const httpStatus = toHttpErrorStatus(details.status);
+      logServerRouteError('/api/gemini/refine-and-organize', res, error, httpStatus);
+      res.status(httpStatus).json({ error: details.message });
     }
   });
 
@@ -626,13 +635,17 @@ async function startServer() {
       res.json({ success: true, summary: parsed.summary || text, modelUsed });
     } catch (error) {
       const details = describeGeminiError(error);
-      logServerRouteError('/api/gemini/summarize', res, error, details.status || 500);
-      res.status(details.status || 500).json({ error: details.message });
+      const httpStatus = toHttpErrorStatus(details.status);
+      logServerRouteError('/api/gemini/summarize', res, error, httpStatus);
+      res.status(httpStatus).json({ error: details.message });
     }
   });
 
   // 5. Phân tích chuyên sâu 4 lớp y khoa
   app.post('/api/gemini/analyze-comprehensive', async (req: Request, res: Response) => {
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
+    let analysisTimeout: ReturnType<typeof setTimeout> | undefined;
+    let streamController: AbortController | undefined;
     try {
       const { member, profile } = req.body;
       const memberName = member?.name || 'Thành viên';
@@ -642,9 +655,46 @@ async function startServer() {
         eventCount: profile?.timeline?.length,
       }, undefined, 'server');
 
-      const requestedModel = isSupportedAnalysisModel(req.body.model)
-        ? req.body.model
-        : TASK_MODELS.analysis[0];
+      const requestedModel =
+        normalizeAnalysisModelId(req.body.model) || TASK_MODELS.analysis[0];
+
+      let signal = getGeminiRequestSignal(res);
+      if (req.body.stream) {
+        res.setHeader('Content-Type', 'text/event-stream');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.setHeader('Connection', 'keep-alive');
+        res.setHeader('X-Accel-Buffering', 'no');
+        res.flushHeaders();
+        streamController = new AbortController();
+        const requestSignal = signal;
+        if (requestSignal) {
+          if (requestSignal.aborted) {
+            streamController.abort(requestSignal.reason);
+          } else {
+            requestSignal.addEventListener('abort', () => streamController?.abort(requestSignal.reason), { once: true });
+          }
+        }
+        signal = streamController.signal;
+        writeSse(res, {
+          type: 'progress',
+          message: `Đang phân tích 4 lớp y khoa bằng ${requestedModel}...`,
+        });
+        heartbeat = setInterval(() => {
+          writeSse(res, {
+            type: 'progress',
+            message: `AI (${requestedModel}) đang tiếp tục phân tích chuyên sâu...`,
+          });
+        }, 8_000);
+        analysisTimeout = setTimeout(
+          () => streamController?.abort(new Error('Yêu cầu phân tích chuyên sâu vượt quá thời gian chờ tối đa.')),
+          GEMINI_TIMEOUTS.analysisTotalMs,
+        );
+        res.on('close', () => {
+          if (!res.writableEnded) streamController?.abort(new Error('Client disconnected.'));
+          if (heartbeat) clearInterval(heartbeat);
+          if (analysisTimeout) clearTimeout(analysisTimeout);
+        });
+      }
 
       const { text, modelUsed } = await executeGeminiWithPool({
         task: 'analysis',
@@ -653,12 +703,26 @@ async function startServer() {
         responseMimeType: 'application/json',
         responseSchema: COMPREHENSIVE_ANALYSIS_RESPONSE_SCHEMA,
         preferredModel: requestedModel,
-        signal: getGeminiRequestSignal(res),
+        signal,
         clientGeminiKeys: resolveServerGeminiKeys(req.body.clientGeminiKeys),
       });
 
       const parsed = parseJsonSafely(text);
       const normalized = normalizeComprehensiveAnalysisPayload(parsed, memberName);
+
+      if (heartbeat) clearInterval(heartbeat);
+      if (analysisTimeout) clearTimeout(analysisTimeout);
+
+      if (req.body.stream || res.headersSent) {
+        writeSse(res, {
+          type: 'complete',
+          success: true,
+          ...normalized,
+          modelUsed,
+        });
+        res.end();
+        return;
+      }
 
       res.json({
         success: true,
@@ -666,9 +730,17 @@ async function startServer() {
         modelUsed,
       });
     } catch (error) {
+      if (heartbeat) clearInterval(heartbeat);
+      if (analysisTimeout) clearTimeout(analysisTimeout);
       const details = describeGeminiError(error);
-      logServerRouteError('/api/gemini/analyze-comprehensive', res, error, details.status || 500);
-      res.status(details.status || 500).json({ error: details.message });
+      const httpStatus = toHttpErrorStatus(details.status);
+      logServerRouteError('/api/gemini/analyze-comprehensive', res, error, httpStatus);
+      if (res.headersSent) {
+        writeSse(res, { type: 'error', error: details.message });
+        res.end();
+      } else {
+        res.status(httpStatus).json({ error: details.message });
+      }
     }
   });
 
@@ -802,7 +874,8 @@ async function startServer() {
       res.json({ success: true, answer: text, citations: research.citations, modelUsed });
     } catch (error) {
       const details = describeGeminiError(error);
-      logServerRouteError('/api/gemini/ask-assistant', res, error, details.status || 500, { stream: Boolean(req.body?.stream) });
+      const httpStatus = toHttpErrorStatus(details.status);
+      logServerRouteError('/api/gemini/ask-assistant', res, error, httpStatus, { stream: Boolean(req.body?.stream) });
       if (res.headersSent) {
         writeSse(res, {
           type: 'error',
@@ -810,7 +883,7 @@ async function startServer() {
         });
         res.end();
       } else {
-        res.status(details.status || 500).json({ error: details.message });
+        res.status(httpStatus).json({ error: details.message });
       }
     }
   });

@@ -34,7 +34,7 @@ import {
   saveLocalGeminiKeys,
   setPreferredAnalysisModel,
 } from './geminiSharedResources';
-import { isSupportedAnalysisModel, type AnalysisModelId } from './geminiModels';
+import { normalizeAnalysisModelId, type AnalysisModelId } from './geminiModels';
 
 const DRIVE_API = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3';
@@ -1791,8 +1791,8 @@ export async function loadSharedAiResources(folderId?: string | null): Promise<S
     }
     const driveKeys = Array.from(new Set(parsed.keys.map((key) => key.trim()).filter(Boolean)));
     const driveAnalysisModel =
-      'analysisModel' in parsed && isSupportedAnalysisModel(parsed.analysisModel)
-        ? parsed.analysisModel
+      'analysisModel' in parsed
+        ? normalizeAnalysisModelId(parsed.analysisModel)
         : undefined;
     // Lưu vào local cache để dùng khi offline
     saveLocalGeminiKeys(driveKeys);
@@ -1819,9 +1819,7 @@ export async function saveSharedAiResources(
   analysisModel?: AnalysisModelId,
 ): Promise<void> {
   const cleanKeys = Array.from(new Set(keys.map((k) => k.trim()).filter(Boolean)));
-  const resolvedModel = isSupportedAnalysisModel(analysisModel)
-    ? analysisModel
-    : getPreferredAnalysisModel();
+  const resolvedModel = normalizeAnalysisModelId(analysisModel) || getPreferredAnalysisModel();
   // Luôn luôn lưu vào local cache trước
   saveLocalGeminiKeys(cleanKeys);
   setPreferredAnalysisModel(resolvedModel);

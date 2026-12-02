@@ -8,7 +8,7 @@ import { createApiRequestId } from './apiRequestId';
 import { digitizationLogger } from './digitizationLogger';
 import {
   DEFAULT_ANALYSIS_MODEL,
-  isSupportedAnalysisModel,
+  normalizeAnalysisModelId,
   type AnalysisModelId,
 } from './geminiModels';
 
@@ -147,24 +147,28 @@ export async function testGeminiApiKey(key: string): Promise<{ valid: boolean; w
       body: JSON.stringify({ key: cleanKey }),
     });
   } catch (error) {
-    digitizationLogger.log('warn', 'api_request_failed', 'Không kết nối được gateway khi kiểm tra key; chuyển sang kiểm tra trực tiếp.', {
+    digitizationLogger.log('warn', 'api_request_failed', 'Không kết nối được gateway khi kiểm tra key.', {
       requestId,
       endpoint: 'test-key',
       errorName: error instanceof Error ? error.name : 'UnknownError',
       durationMs: Date.now() - startedAt,
     }, Date.now() - startedAt);
-    return await runDirectGeminiKeyTest(cleanKey);
+    if (isNativeApkRuntime()) {
+      return await runDirectGeminiKeyTest(cleanKey);
+    }
+    throw new Error('Không thể kết nối đến máy chủ AI để kiểm tra API key. Vui lòng thử lại.', { cause: error });
   }
 
   const contentType = response.headers.get('content-type')?.toLowerCase() || '';
   if (
-    response.status === 404 ||
-    response.status === 502 ||
-    response.status === 503 ||
-    response.status === 504 ||
-    contentType.includes('text/html')
+    isNativeApkRuntime() &&
+    (response.status === 404 ||
+      response.status === 502 ||
+      response.status === 503 ||
+      response.status === 504 ||
+      contentType.includes('text/html'))
   ) {
-    digitizationLogger.log('warn', 'api_request_failed', 'Gateway không sẵn sàng; kiểm tra key trực tiếp.', {
+    digitizationLogger.log('warn', 'api_request_failed', 'Gateway không sẵn sàng trên APK; kiểm tra key trực tiếp.', {
       requestId,
       endpoint: 'test-key',
       status: response.status,
@@ -203,13 +207,13 @@ const LOCAL_ANALYSIS_MODEL_STORAGE_KEY = 'health_preferred_analysis_model_v1';
 export function getPreferredAnalysisModel(): AnalysisModelId {
   if (typeof localStorage === 'undefined') return DEFAULT_ANALYSIS_MODEL;
   const saved = localStorage.getItem(LOCAL_ANALYSIS_MODEL_STORAGE_KEY);
-  return isSupportedAnalysisModel(saved) ? saved : DEFAULT_ANALYSIS_MODEL;
+  return normalizeAnalysisModelId(saved) ?? DEFAULT_ANALYSIS_MODEL;
 }
 
 export function setPreferredAnalysisModel(model: string): void {
   if (typeof localStorage === 'undefined') return;
   localStorage.setItem(
     LOCAL_ANALYSIS_MODEL_STORAGE_KEY,
-    isSupportedAnalysisModel(model) ? model : DEFAULT_ANALYSIS_MODEL,
+    normalizeAnalysisModelId(model) ?? DEFAULT_ANALYSIS_MODEL,
   );
 }

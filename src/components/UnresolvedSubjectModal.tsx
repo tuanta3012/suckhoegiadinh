@@ -10,6 +10,7 @@ interface UnresolvedSubjectModalProps {
   fileName: string;
   isSaving: boolean;
   error?: string;
+  onDismissError?: () => void;
   members?: FamilyMember[];
   probableMatches?: FamilyMember[];
   adminEmail?: string | null;
@@ -28,6 +29,7 @@ export function UnresolvedSubjectModal({
   fileName,
   isSaving,
   error,
+  onDismissError,
   members = [],
   probableMatches = [],
   adminEmail,
@@ -228,9 +230,19 @@ export function UnresolvedSubjectModal({
         </div>
 
         {error && (
-          <p role="alert" className="rounded-2xl bg-rose-50 border border-rose-200 px-3.5 py-2 text-xs font-semibold text-rose-700">
-            {error}
-          </p>
+          <div role="alert" className="flex items-start justify-between gap-2 rounded-2xl bg-rose-50 border border-rose-200 px-3.5 py-2 text-xs font-semibold text-rose-700">
+            <span className="flex-1 min-w-0 break-words leading-relaxed">{error}</span>
+            {onDismissError && (
+              <button
+                type="button"
+                onClick={onDismissError}
+                aria-label="Đóng thông báo lỗi"
+                className="h-6 w-6 shrink-0 -mr-1 -mt-0.5 rounded-lg inline-flex items-center justify-center text-rose-600 hover:bg-rose-100 active:scale-95 transition-colors"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
         )}
 
         {/* Footer Actions */}

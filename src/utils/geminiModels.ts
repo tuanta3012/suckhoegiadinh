@@ -7,14 +7,19 @@ export const TASK_MODELS = {
 
 export const ANALYSIS_MODEL_OPTIONS = [
   { value: 'gemini-4-hydrogen', label: 'gemini-4-hydrogen (Mặc định)' },
-  { value: 'gemini-8-flash', label: 'gemini-8-flash' },
-  { value: 'gemini-6-flash', label: 'gemini-6-flash' },
+  { value: 'gemini-3.8-flash', label: 'gemini-3.8-flash' },
+  { value: 'gemini-3.6-flash', label: 'gemini-3.6-flash' },
   { value: 'gemini-3.5-flash-lite', label: 'gemini-3.5-flash-lite' },
 ] as const;
 
 export type AnalysisModelId = (typeof ANALYSIS_MODEL_OPTIONS)[number]['value'];
 
 export const DEFAULT_ANALYSIS_MODEL: AnalysisModelId = 'gemini-4-hydrogen';
+
+const LEGACY_ANALYSIS_MODEL_ALIASES: Record<string, AnalysisModelId> = {
+  'gemini-8-flash': 'gemini-3.8-flash',
+  'gemini-6-flash': 'gemini-3.6-flash',
+};
 
 export function isSupportedAnalysisModel(value: unknown): value is AnalysisModelId {
   return (
@@ -23,10 +28,18 @@ export function isSupportedAnalysisModel(value: unknown): value is AnalysisModel
   );
 }
 
+export function normalizeAnalysisModelId(value: unknown): AnalysisModelId | undefined {
+  if (typeof value !== 'string') return undefined;
+  const normalized = value.trim().replace(/^models\//i, '').toLowerCase();
+  if (!normalized) return undefined;
+  if (isSupportedAnalysisModel(normalized)) return normalized;
+  return LEGACY_ANALYSIS_MODEL_ALIASES[normalized];
+}
+
 const ANALYSIS_MODEL_SHORT_LABELS: Record<AnalysisModelId, string> = {
   'gemini-4-hydrogen': '4 Hydrogen',
-  'gemini-8-flash': '8 Flash',
-  'gemini-6-flash': '6 Flash',
+  'gemini-3.8-flash': '3.8 Flash',
+  'gemini-3.6-flash': '3.6 Flash',
   'gemini-3.5-flash-lite': '3.5 Flash Lite',
 };
 

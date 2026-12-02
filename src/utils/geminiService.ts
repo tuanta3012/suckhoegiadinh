@@ -29,7 +29,7 @@ import { getPreferredAnalysisModel, getSharedGeminiKeysForRequest } from './gemi
 import { buildApiUrl, hasConfiguredBackendUrl } from './apiConfig';
 import { readApiJson } from './apiResponse';
 import { cleanErrorMessage, isRequestCancelledError } from './geminiErrorMessages';
-import { isSupportedAnalysisModel, TASK_MODELS } from './geminiModels';
+import { normalizeAnalysisModelId, TASK_MODELS } from './geminiModels';
 import {
   buildComprehensiveAnalysisPrompt,
   buildRefinePrompt,
@@ -281,7 +281,7 @@ function isNativeApkRuntime(): boolean {
 }
 
 function canFallbackOnMissingGatewayRoute(): boolean {
-  return isNativeApkRuntime() || !hasConfiguredBackendUrl();
+  return isNativeApkRuntime();
 }
 
 function isHtmlGatewayResponse(response: Response): boolean {
@@ -289,12 +289,7 @@ function isHtmlGatewayResponse(response: Response): boolean {
 }
 
 function shouldFallbackToDirectGemini(error: unknown): boolean {
-  if (isNativeApkRuntime()) return isBackendUnavailableError(error);
-  return (
-    !hasConfiguredBackendUrl() &&
-    ((error instanceof BackendGatewayError && (error.status === 404 || error.isMissingGatewayRoute)) ||
-      isUnreachableBackendError(error))
-  );
+  return isNativeApkRuntime() && isBackendUnavailableError(error);
 }
 
 async function runDirectGeminiFallback<T>(
@@ -349,9 +344,7 @@ async function runDirectGeminiFallback<T>(
   } else if (endpoint === 'analyze-comprehensive') {
     const member = body.member as FamilyMember;
     const profile = body.profile as HealthProfile;
-    const model = isSupportedAnalysisModel(body.model)
-      ? body.model
-      : TASK_MODELS.analysis[0];
+    const model = normalizeAnalysisModelId(body.model) || TASK_MODELS.analysis[0];
     const { text, modelUsed } = await executeGeminiWithPool({
       task: 'analysis',
       contents: [{ text: buildComprehensiveAnalysisPrompt(member.name, member, profile) }],
@@ -554,7 +547,45 @@ async function callGemini<T>(endpoint: string, body: Record<string, unknown>): P
         );
       }
 
-      const data = await readApiJson<T>(response, `Server Gemini (${endpoint})`);
+      let data: T;
+      if (response.headers.get('content-type')?.toLowerCase().includes('text/event-stream')) {
+        const reader = response.body?.getReader();
+        if (!reader) throw new Error(`Server Gemini (${endpoint}) không thể khởi tạo luồng dữ liệu.`);
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let completedPayload: T | null = null;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() || '';
+          for (const line of lines) {
+            if (!line.startsWith('data: ')) continue;
+            const raw = line.slice(6).trim();
+            if (!raw || raw === '[DONE]') continue;
+            let event: unknown;
+            try {
+              event = JSON.parse(raw);
+            } catch {
+              continue;
+            }
+            if (!isRecord(event)) continue;
+            if (event.type === 'error') {
+              throw new Error(typeof event.error === 'string' ? event.error : 'Lỗi xử lý từ server AI.');
+            }
+            if (event.type === 'complete') {
+              completedPayload = event as unknown as T;
+            }
+          }
+        }
+        if (!completedPayload) {
+          throw new Error(`Server Gemini (${endpoint}) kết thúc luồng nhưng chưa trả về kết quả.`);
+        }
+        data = completedPayload;
+      } else {
+        data = await readApiJson<T>(response, `Server Gemini (${endpoint})`);
+      }
       const durationMs = getDuration();
       digitizationLogger.log(
         'info',
@@ -707,7 +738,7 @@ async function extractServerHealthEvent(
     if (options?.signal?.aborted || isRequestCancelledError(error, options?.signal)) {
       throw error;
     }
-    if ((isNativeApkRuntime() || !hasConfiguredBackendUrl()) && isUnreachableBackendError(error)) {
+    if (isNativeApkRuntime() && isUnreachableBackendError(error)) {
       return runDirectHealthDocumentOcr(
         file, member, mimeType, base64Data, clientGeminiKeys, requestId, onProgress, options,
       );
@@ -1490,6 +1521,7 @@ export async function analyzeComprehensiveHealth(
       member,
       profile: compactedProfile,
       model,
+      stream: true,
     });
 
     const rawResult = isRecord(data?.result) ? (data.result as Record<string, any>) : {};

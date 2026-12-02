@@ -69,6 +69,9 @@ export function cleanErrorMessage(rawMessage?: string): string {
   if (/503|UNAVAILABLE|high demand|overloaded/i.test(msg)) {
     return 'Máy chủ AI Google hiện đang bận hoặc quá tải (503 Service Unavailable). Vui lòng thử lại sau ít giây.';
   }
+  if (/PROXY_GENERATION_DISABLED/i.test(msg)) {
+    return 'Môi trường trình duyệt preview không hỗ trợ gọi trực tiếp generateContent (PROXY_GENERATION_DISABLED). Web/Preview phải gọi qua máy chủ backend.';
+  }
   if (/failed to fetch|networkerror|load failed|network request failed/i.test(msg)) {
     return 'Không thể kết nối đến máy chủ AI (Lỗi mạng hoặc kết nối). Vui lòng kiểm tra đường truyền và thử lại.';
   }
