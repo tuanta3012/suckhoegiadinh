@@ -1171,6 +1171,62 @@ describe('health profile', () => {
     expect(isNarrativeSummaryCurrent(parsed)).toBe(false);
   });
 
+  it('does not re-timestamp unchanged source-index review notes on every profile read', () => {
+    const rawProfile = {
+      schemaVersion: 2,
+      member,
+      timeline: [{
+        ...event,
+        sourceFileId: 'pdf-main',
+        additionalSources: [{ driveFileId: 'vitals-image', fileName: 'sinh-hieu.jpg' }],
+        physicalExam: { weight_kg: 60 },
+        vitals: { bloodPressure: null, heightCm: null, weightKg: 60 },
+      }],
+      sources: [
+        {
+          driveFileId: 'pdf-main',
+          fileName: 'phieu-kham.pdf',
+          mimeType: 'application/pdf',
+          uploadedAt: '2026-11-27T08:00:00.000Z',
+          status: 'processed',
+          contentIndexPages: [],
+        },
+        {
+          driveFileId: 'vitals-image',
+          fileName: 'sinh-hieu.jpg',
+          mimeType: 'image/jpeg',
+          uploadedAt: '2026-11-27T08:01:00.000Z',
+          status: 'processed',
+          mergedIntoFileId: 'pdf-main',
+          contentIndexPages: ['Cân nặng: 66.6 kg.'],
+        },
+      ],
+      summary: { latestDiagnoses: [], latestMetrics: {} },
+    };
+
+    const parsedOnce = parseHealthProfile(rawProfile, member);
+    const savedWithFreshSummary = {
+      ...parsedOnce,
+      summary: {
+        ...parsedOnce.summary,
+        narrative: 'Tóm tắt mới nhất.',
+        narrativeUpdatedAt: new Date(
+          Date.parse(parsedOnce.timelineUpdatedAt || '') + 1000,
+        ).toISOString(),
+      },
+    };
+    const parsedTwice = parseHealthProfile(savedWithFreshSummary, member);
+
+    expect(parsedOnce.timeline[0].reviewNote).toContain('khác giá trị đã trích xuất');
+    expect(parsedTwice.timeline).toEqual(parsedOnce.timeline);
+    expect(parsedTwice.timelineUpdatedAt).toBe(parsedOnce.timelineUpdatedAt);
+    expect(parsedTwice.summary.narrative).toBe('Tóm tắt mới nhất.');
+    expect(parsedTwice.summary.narrativeUpdatedAt).toBe(
+      savedWithFreshSummary.summary.narrativeUpdatedAt,
+    );
+    expect(isNarrativeSummaryCurrent(parsedTwice)).toBe(true);
+  });
+
   it('drops superseded nextFollowUp dates and extracts pending biopsy, empty prescription, and overdue repeat recommendations', () => {
     const summary = summarizeTimeline(
       [

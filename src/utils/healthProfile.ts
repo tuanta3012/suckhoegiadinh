@@ -2397,7 +2397,6 @@ function reconcileTimelineWithSourceIndexes(
       expectedResultDescription !== event.expectedResultDescription;
     if (!recoveredAny && reviewNotes.length === 0) return event;
 
-    changed = true;
     const linkedSources = new Map(
       (event.additionalSources || []).map((source) => [source.driveFileId, source]),
     );
@@ -2409,8 +2408,15 @@ function reconcileTimelineWithSourceIndexes(
         });
       }
     }
-    const reviewNote = [...new Set([event.reviewNote, ...reviewNotes].filter(Boolean))].join(' ');
-    return {
+    const normalizeReviewNote = (value: string) =>
+      removeVietnameseAccents(value).toLowerCase().replace(/\s+/g, ' ').trim();
+    const existingReviewNote = event.reviewNote?.trim() || '';
+    const normalizedExistingReviewNote = normalizeReviewNote(existingReviewNote);
+    const newReviewNotes = reviewNotes.filter(
+      (note) => !normalizedExistingReviewNote.includes(normalizeReviewNote(note)),
+    );
+    const reviewNote = [existingReviewNote, ...newReviewNotes].filter(Boolean).join(' ');
+    const reconciledEvent: HealthEvent = {
       ...event,
       ...(Object.keys(nextPhysicalExam).length > 0 ? { physicalExam: nextPhysicalExam } : {}),
       ...(Object.values(nextVitals).some((value) => value !== null && value !== undefined)
@@ -2424,6 +2430,8 @@ function reconcileTimelineWithSourceIndexes(
       ...(expectedResultDescription ? { expectedResultDescription } : {}),
       ...(reviewNotes.length > 0 ? { needsReview: true, reviewNote } : {}),
     };
+    if (JSON.stringify(reconciledEvent) !== JSON.stringify(event)) changed = true;
+    return reconciledEvent;
   });
   return { timeline: reconciledTimeline, changed };
 }
