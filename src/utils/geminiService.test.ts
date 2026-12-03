@@ -53,9 +53,14 @@ import {
 } from './geminiService';
 import { getSharedGeminiKeysForRequest } from './geminiSharedResources';
 import { getFirebaseIdToken } from './googleDriveService';
+import { createNarrativeSummarySourceFingerprint } from './deepDiveDataPrep';
+import { createHealthProfile } from './healthProfile';
 
 const member = { id: 'm1', name: 'Truong Anh Tuan' } as FamilyMember;
-const profile = { timeline: [], metrics: [] } as unknown as HealthProfile;
+const profile: HealthProfile = createHealthProfile(member);
+profile.summary.narrative = 'Tóm tắt dữ liệu hồ sơ hiện có.';
+profile.summary.narrativeUpdatedAt = new Date().toISOString();
+profile.summary.narrativeSourceFingerprint = createNarrativeSummarySourceFingerprint(member, profile);
 
 function sseResponse(events: unknown[]): Response {
   const body = events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join('');
@@ -464,6 +469,23 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
     expect(generateContentMock).not.toHaveBeenCalled();
   });
 
+  it('refuses comprehensive analysis when the saved narrative fingerprint is stale', async () => {
+    const fetchMock = vi.fn();
+    globalThis.fetch = fetchMock;
+    const staleProfile = {
+      ...profile,
+      summary: {
+        ...profile.summary,
+        narrativeSourceFingerprint: 'stale-source',
+      },
+    };
+
+    await expect(analyzeComprehensiveHealth(member, staleProfile))
+      .rejects.toThrow('Bản tóm tắt hồ sơ đã cũ hoặc chưa được lưu');
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(generateContentMock).not.toHaveBeenCalled();
+  });
+
   it('falls back to the shared device executor when a configured APK backend returns 404 HTML', async () => {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
     vi.stubEnv('VITE_APP_MODE', 'apk');
@@ -553,6 +575,10 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
       createdAt: '2021-01-10T00:00:00.000Z',
       updatedAt: '2026-11-10T00:00:00.000Z',
     } as unknown as HealthProfile;
+    bulkyProfile.summary.narrative = 'Tóm tắt dữ liệu hồ sơ đầy đủ.';
+    bulkyProfile.summary.narrativeUpdatedAt = new Date().toISOString();
+    bulkyProfile.summary.narrativeSourceFingerprint =
+      createNarrativeSummarySourceFingerprint(member, bulkyProfile);
 
     globalThis.fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({
       success: true,

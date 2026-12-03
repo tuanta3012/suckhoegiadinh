@@ -141,10 +141,12 @@ import {
   mergeDuplicateMemberProfiles,
   mergeHealthProfiles,
   parseHealthProfile,
+  isNarrativeSummaryCurrent,
   summarizeTimeline,
   updateTimelineEventInProfile,
   upsertDeletionTombstones,
 } from '../utils/healthProfile';
+import { createNarrativeSummarySourceFingerprint } from '../utils/deepDiveDataPrep';
 import {
   buildHealthMetricChartData,
   extractOverviewHealthMetricOptions,
@@ -1383,6 +1385,41 @@ export function HealthDashboard({
       showToast('Không thể xóa trạng thái khôi phục OCR khỏi thiết bị.', 'error');
     }
   }
+  async function summarizeAndSaveLatestProfile(
+    member: FamilyMember,
+    profile: HealthProfile,
+  ): Promise<HealthProfile> {
+    let sourceProfile = profile;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const narrativeSourceFingerprint = createNarrativeSummarySourceFingerprint(
+        member,
+        sourceProfile,
+      );
+      const narrative = await summarizeHealthProfile(member, sourceProfile);
+      const narrativeUpdatedAt = new Date().toISOString();
+      const saved = await saveHealthProfile(member.profileFileId, {
+        ...sourceProfile,
+        summary: {
+          ...sourceProfile.summary,
+          narrative,
+          narrativeUpdatedAt,
+          narrativeSourceFingerprint,
+        },
+        updatedAt: narrativeUpdatedAt,
+      });
+      profilesRef.current = { ...profilesRef.current, [member.id]: saved };
+      setProfiles((previous) => ({ ...previous, [member.id]: saved }));
+      if (isNarrativeSummaryCurrent(saved, member)) return saved;
+      sourceProfile = saved;
+      digitizationLogger.log(
+        'warn',
+        'summary_stale_after_save',
+        `Hồ sơ ${member.name} vừa thay đổi trong lúc tạo tóm tắt; sẽ tổng hợp lại từ phiên bản mới nhất.`,
+        { memberId: member.id, attempt: attempt + 1 },
+      );
+    }
+    throw new Error('Hồ sơ tiếp tục thay đổi trong lúc tạo tóm tắt. Hãy đợi đồng bộ xong rồi thử lại.');
+  }
   async function runFamilyDoctorSummaryAfterQueue(memberIds: string[]) {
     const updatedMemberIds = Array.from(new Set(memberIds));
     if (updatedMemberIds.length === 0) return;
@@ -1431,14 +1468,22 @@ export function HealthDashboard({
             pipelineNow,
           );
           const refinedProfile = consolidatedAfterAi.profile;
-          const narrative = await summarizeHealthProfile(targetMember, refinedProfile);
+          const summarySaved = await summarizeAndSaveLatestProfile(
+            targetMember,
+            {
+              ...refinedProfile,
+              aiDeepAnalysis: undefined,
+              aiAnalysis: undefined,
+              aiAnalysisInvalidatedAt: pipelineNow,
+            },
+          );
           let aiDeepAnalysis: HealthProfile['aiDeepAnalysis'] = undefined;
           let aiAnalysis: HealthProfile['aiAnalysis'] = undefined;
           let aiAnalysisInvalidatedAt: string | undefined = pipelineNow;
 
           if (autoDeepAnalysis) {
             try {
-              const deepRes = await analyzeComprehensiveHealth(targetMember, refinedProfile, getPreferredAnalysisModel());
+              const deepRes = await analyzeComprehensiveHealth(targetMember, summarySaved, getPreferredAnalysisModel());
               const resolvedModel = deepRes.result.modelUsed || deepRes.modelUsed;
               aiDeepAnalysis = {
                 ...deepRes.result,
@@ -1456,8 +1501,7 @@ export function HealthDashboard({
           }
 
           const updatedProfile: HealthProfile = {
-            ...refinedProfile,
-            summary: { ...refinedProfile.summary, narrative },
+            ...summarySaved,
             aiDeepAnalysis,
             aiAnalysis,
             aiAnalysisInvalidatedAt,
@@ -6570,6 +6614,8 @@ export function HealthDashboard({
       ...(extracted.recommendations?.length ? { recommendations: extracted.recommendations } : {}),
       advice: extracted.advice,
       nextFollowUp: extracted.nextFollowUp,
+      expectedResultDate: extracted.expectedResultDate,
+      expectedResultDescription: extracted.expectedResultDescription,
       notes: extracted.notes,
       patientName: extracted.patientName?.trim() || undefined,
       patientBirthDate: extracted.patientBirthDate,
@@ -7342,6 +7388,8 @@ export function HealthDashboard({
       ...(extracted.recommendations?.length ? { recommendations: extracted.recommendations } : {}),
       advice: String(form.get('advice') || '').trim() || undefined,
       nextFollowUp: String(form.get('nextFollowUp') || '').trim() || undefined,
+      expectedResultDate: extracted.expectedResultDate,
+      expectedResultDescription: extracted.expectedResultDescription,
       notes: String(form.get('notes') || '').trim() || undefined,
       patientName: extracted.patientName,
       patientBirthDate: extracted.patientBirthDate,
@@ -7836,21 +7884,23 @@ export function HealthDashboard({
     digitizationLogger.log('info', 'analysis', `Bắt đầu phân tích chuyên sâu (${model})`, { memberId: selectedMember.id, model });
     
     try {
-      // Step 1: Narrative Summary (3.5-flash-lite)
-      showToast('Đang tạo đánh giá tổng quan...', 'info');
-      const narrative = await summarizeHealthProfile(selectedMember, selectedProfile);
+      let analysisProfile = profilesRef.current[selectedMember.id] || selectedProfile;
+      if (!isNarrativeSummaryCurrent(analysisProfile, selectedMember)) {
+        showToast('Đang cập nhật bản tóm tắt hồ sơ trước khi phân tích...', 'info');
+        const savedSummary = await summarizeAndSaveLatestProfile(selectedMember, analysisProfile);
+        analysisProfile = savedSummary;
+      }
       
       // Step 2: Comprehensive 4-Layer Analysis
       currentStep = 'analyze-comprehensive';
       showToast('Đang phân tích 4 lớp y khoa chuyên sâu bằng AI...', 'info');
-      const deepRes = await analyzeComprehensiveHealth(selectedMember, selectedProfile, model);
+      const deepRes = await analyzeComprehensiveHealth(selectedMember, analysisProfile, model);
       
       currentStep = 'save';
       const analysisNow = new Date().toISOString();
       const resolvedModel = deepRes.result.modelUsed || deepRes.modelUsed || model;
       const updated: HealthProfile = {
-        ...selectedProfile,
-        summary: { ...selectedProfile.summary, narrative },
+        ...analysisProfile,
         aiDeepAnalysis: {
           ...deepRes.result,
           modelUsed: resolvedModel,

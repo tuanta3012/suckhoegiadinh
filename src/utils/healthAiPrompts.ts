@@ -4,7 +4,7 @@ const Type = {
   NUMBER: 'NUMBER',
   ARRAY: 'ARRAY',
 } as const;
-import { prepareDataForDeepDive } from './deepDiveDataPrep';
+import { prepareDataForDeepDive, prepareNarrativeSummaryInput } from './deepDiveDataPrep';
 import {
   filterMedicalAssistantCitations,
   normalizeHealthAssistantHistory,
@@ -108,6 +108,11 @@ export const HEALTH_DOCUMENT_EXTRACTION_RESPONSE_SCHEMA = {
         blood_pressure: { type: Type.STRING, nullable: true },
         height_cm: { type: Type.NUMBER, nullable: true },
         weight_kg: { type: Type.NUMBER, nullable: true },
+        pulse_bpm: { type: Type.NUMBER, nullable: true },
+        bmi: { type: Type.NUMBER, nullable: true },
+        temperature_c: { type: Type.NUMBER, nullable: true },
+        spo2_percent: { type: Type.NUMBER, nullable: true },
+        respiratory_rate_per_min: { type: Type.NUMBER, nullable: true },
       },
       required: ['blood_pressure', 'height_cm', 'weight_kg'],
     },
@@ -207,6 +212,8 @@ export const HEALTH_DOCUMENT_EXTRACTION_RESPONSE_SCHEMA = {
     },
     advice: { type: Type.STRING, nullable: true },
     nextFollowUp: { type: Type.STRING, nullable: true },
+    expectedResultDate: { type: Type.STRING, nullable: true },
+    expectedResultDescription: { type: Type.STRING, nullable: true },
     notes: { type: Type.STRING, nullable: true },
     pageTexts: {
       type: Type.ARRAY,
@@ -284,11 +291,12 @@ NGUYÊN TẮC BẮT BUỘC CỦA BƯỚC 1 (RAW OCR EXTRACTION — TUYỆT ĐỐ
    - "lab_metadata": Trích xuất "facility" (Cơ sở/Trung tâm xét nghiệm), "doctor_name" (Bác sĩ chỉ định/ký duyệt), "registration_time", "sampling_time" (Thời gian lấy mẫu), "receipt_time" (Thời gian nhận mẫu), "report_time" (Thời gian trả kết quả), và "analyzer_devices" (mảng tên máy xét nghiệm/hệ thống phân tích in trên phiếu, VD: ["Cobas Pro", "Sysmex XN-1000"]).
 
 3. SINH HIỆU ("vitals"):
-   - "vitals" CHỈ gồm 3 trường: "blood_pressure" (chuỗi VD "120/80 mmHg"), "height_cm" (số), "weight_kg" (số).
-   - BẮT BUỘC trả về null cho từng trường nếu tài liệu (VD phiếu xét nghiệm máu/nước tiểu đơn thuần) KHÔNG đo/không in chỉ số đó. Tuyệt đối KHÔNG bịa số và KHÔNG trộn chỉ số xét nghiệm lab vào "vitals".
+   - Trích riêng các trường có in trên tài liệu: "blood_pressure", "height_cm", "weight_kg", "pulse_bpm", "bmi", "temperature_c", "spo2_percent", "respiratory_rate_per_min".
+   - BẮT BUỘC trả về null cho trường không được đo/in; tuyệt đối KHÔNG bịa số và KHÔNG trộn chỉ số xét nghiệm lab vào "vitals".
 
 4. DIỄN GIẢI CUỐI TRANG & KHUYẾN NGHỊ ("recommendations"):
    - Quét phần cuối từng mục/cuối trang/trang kết luận để trích xuất ĐẦY ĐỦ vào mảng "recommendations" mọi câu diễn giải lâm sàng, lời dặn chế độ ăn, đề nghị xét nghiệm bổ sung hoặc lịch hẹn tái kiểm tra định kỳ. Đồng thời tóm gọn vào "advice".
+   - Tách ngày "Tái khám/Hẹn khám" vào "nextFollowUp"; ngày dự kiến có/trả kết quả (như giải phẫu bệnh, sinh thiết) vào "expectedResultDate" và mô tả hạng mục vào "expectedResultDescription". Không dùng ngày trả kết quả làm ngày tái khám.
 
 5. XÁC ĐỊNH NGÀY KHÁM ("date") & LOẠI TÀI LIỆU ("type"):
    - Chọn mốc ngày thực tế lấy mẫu / khám / xét nghiệm phổ biến nhất ("YYYY-MM-DD"), KHÔNG lấy ngày sinh (${memberBirth}), KHÔNG lấy ngày in bìa năm cũ nếu phiếu bên trong ghi năm thực tế mới hơn. Nếu tên tệp có năm ("${fileName || ''}"), ưu tiên ngày khớp năm đó trừ khi nội dung ghi rõ khác.
@@ -302,9 +310,9 @@ Trả về DUY NHẤT một JSON object hợp lệ khớp chặt chẽ với JSO
 
 export function buildWholeDocumentOcrPrompt(memberName: string, totalPages: number): string {
   if (totalPages <= 1) {
-    return `Đọc toàn bộ tài liệu này (tham khảo hồ sơ ${memberName}). Thực hiện Bước 1 trích xuất thô toàn diện: lấy đủ "patient_info", "lab_metadata" (thời gian lấy/nhận/trả mẫu, thiết bị máy xét nghiệm), "vitals" (đặt null từng trường nếu tài liệu không đo huyết áp/chiều cao/cân nặng), TẤT CẢ từng dòng trong bảng xét nghiệm vào "tests" (tách riêng eAG với Glucose lúc đói, NRBC với RBC, PDW/MPV với PLT, MCH/MCHC với HGB, các dòng bạch cầu %/# với WBC; giữ category chính xác, value gốc có dấu >/<, secondary_value & secondary_unit chỉ cho quy đổi cùng chỉ số, reference_range nguyên văn, interpretation_note), "diagnoses", "medications", "imagingResults", và toàn bộ lời dặn/lịch theo dõi cuối trang vào "recommendations" + "advice". Ngoài ra điền "pageTexts": mảng gồm đúng 1 phần tử văn bản đọc được trên trang (ghi "[Trang không có văn bản]" nếu trống). Trả về DUY NHẤT JSON chuẩn.`;
+    return `Đọc toàn bộ tài liệu này (tham khảo hồ sơ ${memberName}). Thực hiện Bước 1 trích xuất thô toàn diện: lấy đủ "patient_info", "lab_metadata" (thời gian lấy/nhận/trả mẫu, thiết bị máy xét nghiệm), "vitals" (huyết áp, chiều cao, cân nặng, mạch, BMI, nhiệt độ, SpO2, nhịp thở; trường không có thì null), TẤT CẢ từng dòng trong bảng xét nghiệm vào "tests" (tách riêng eAG với Glucose lúc đói, NRBC với RBC, PDW/MPV với PLT, MCH/MCHC với HGB, các dòng bạch cầu %/# với WBC; giữ category chính xác, value gốc có dấu >/<, secondary_value & secondary_unit chỉ cho quy đổi cùng chỉ số, reference_range nguyên văn, interpretation_note), "diagnoses", "medications", "imagingResults", và toàn bộ lời dặn/lịch theo dõi cuối trang vào "recommendations" + "advice". Phân biệt ngày tái khám "nextFollowUp" với ngày dự kiến trả kết quả "expectedResultDate". Ngoài ra điền "pageTexts": mảng gồm đúng 1 phần tử văn bản đọc được trên trang (ghi "[Trang không có văn bản]" nếu trống). Trả về DUY NHẤT JSON chuẩn.`;
   }
-  return `Đọc TOÀN BỘ tài liệu gồm ${totalPages} trang từ đầu đến cuối, KHÔNG bỏ sót bất kỳ bảng hay dòng xét nghiệm nào ở các trang sau (Huyết học, Sinh hóa, Miễn dịch, Tuyến giáp, Nước tiểu, ghi chú cuối trang). Tham khảo hồ sơ ${memberName}: trích xuất đầy đủ "patient_info" (gồm file_id/mã hồ sơ), "lab_metadata" (thời gian đăng ký/lấy mẫu/nhận mẫu/trả kết quả, analyzer_devices), "vitals" (mặc định null nếu không đo), TẤT CẢ từng dòng kết quả vào "tests" (tách riêng eAG với Glucose lúc đói, NRBC với RBC, PDW/MPV với PLT, MCH/MCHC với HGB, NEU/LYM/MONO/EOS/BASO/IG với WBC; giữ dấu >/<, đơn vị quy đổi secondary_value/secondary_unit cùng chỉ số, reference_range đầy đủ, category rõ ràng), "diagnoses", "medications", "imagingResults", và toàn bộ khuyến nghị cuối trang vào "recommendations". Điền "pageTexts": mảng chuỗi gồm ĐÚNG ${totalPages} phần tử từ trang 1 đến ${totalPages} (ghi "[Trang bìa/ảnh]" nếu trang không có chữ). Trả về DUY NHẤT JSON chuẩn.`;
+  return `Đọc TOÀN BỘ tài liệu gồm ${totalPages} trang từ đầu đến cuối, KHÔNG bỏ sót bất kỳ bảng hay dòng xét nghiệm nào ở các trang sau (Huyết học, Sinh hóa, Miễn dịch, Tuyến giáp, Nước tiểu, ghi chú cuối trang). Tham khảo hồ sơ ${memberName}: trích xuất đầy đủ "patient_info" (gồm file_id/mã hồ sơ), "lab_metadata" (thời gian đăng ký/lấy mẫu/nhận mẫu/trả kết quả, analyzer_devices), "vitals" (huyết áp, chiều cao, cân nặng, mạch, BMI, nhiệt độ, SpO2, nhịp thở; trường không đo thì null), TẤT CẢ từng dòng kết quả vào "tests" (tách riêng eAG với Glucose lúc đói, NRBC với RBC, PDW/MPV với PLT, MCH/MCHC với HGB, NEU/LYM/MONO/EOS/BASO/IG với WBC; giữ dấu >/<, đơn vị quy đổi secondary_value/secondary_unit cùng chỉ số, reference_range đầy đủ, category rõ ràng), "diagnoses", "medications", "imagingResults", và toàn bộ khuyến nghị cuối trang vào "recommendations". Tách riêng ngày tái khám "nextFollowUp" và ngày dự kiến trả kết quả "expectedResultDate". Điền "pageTexts": mảng chuỗi gồm ĐÚNG ${totalPages} phần tử từ trang 1 đến ${totalPages} (ghi "[Trang bìa/ảnh]" nếu trang không có chữ). Trả về DUY NHẤT JSON chuẩn.`;
 }
 
 export function buildBatchOcrPrompt(
@@ -314,7 +322,7 @@ export function buildBatchOcrPrompt(
   totalPages: number,
 ): string {
   const expectedCount = lastPage - firstPage + 1;
-  return `Đọc kỹ các trang ${firstPage}-${lastPage} (trên tổng ${totalPages} trang) của tài liệu này (tham khảo ${memberName}). Trích xuất ĐẦY ĐỦ TẤT CẢ mọi dòng xét nghiệm xuất hiện trên các trang ${firstPage}-${lastPage} vào "tests" (không rút gọn, không bỏ sót chỉ số phụ hay bảng nước tiểu; tách riêng hoàn toàn eAG với Glucose lúc đói, NRBC với RBC, PDW/MPV với PLT, MCH/MCHC với HGB, công thức bạch cầu %/# với WBC; giữ nguyên dấu >/<, lấy secondary_value & secondary_unit chỉ khi là quy đổi của cùng chỉ số, giữ nguyên reference_range và category), kèm "patient_info", "lab_metadata" (thời gian lấy/nhận/trả kết quả, thiết bị xét nghiệm nếu có trên các trang này), "vitals" (mặc định null nếu không đo trên các trang này), "diagnoses", "medications", "imagingResults", và toàn bộ khuyến nghị cuối mục/trang vào "recommendations". Điền "pageTexts": mảng chuỗi gồm ĐÚNG ${expectedCount} phần tử tương ứng từ trang ${firstPage} đến ${lastPage} (ghi "[Trang bìa/ảnh]" nếu trang trống). Trả về DUY NHẤT JSON chuẩn.`;
+  return `Đọc kỹ các trang ${firstPage}-${lastPage} (trên tổng ${totalPages} trang) của tài liệu này (tham khảo ${memberName}). Trích xuất ĐẦY ĐỦ TẤT CẢ mọi dòng xét nghiệm xuất hiện trên các trang ${firstPage}-${lastPage} vào "tests" (không rút gọn, không bỏ sót chỉ số phụ hay bảng nước tiểu; tách riêng hoàn toàn eAG với Glucose lúc đói, NRBC với RBC, PDW/MPV với PLT, MCH/MCHC với HGB, công thức bạch cầu %/# với WBC; giữ nguyên dấu >/<, lấy secondary_value & secondary_unit chỉ khi là quy đổi của cùng chỉ số, giữ nguyên reference_range và category), kèm "patient_info", "lab_metadata" (thời gian lấy/nhận/trả kết quả, thiết bị xét nghiệm nếu có trên các trang này), "vitals" (huyết áp, chiều cao, cân nặng, mạch, BMI, nhiệt độ, SpO2, nhịp thở; không có thì null), "diagnoses", "medications", "imagingResults", và toàn bộ khuyến nghị cuối mục/trang vào "recommendations". Tách riêng ngày tái khám "nextFollowUp" và ngày dự kiến trả kết quả "expectedResultDate". Điền "pageTexts": mảng chuỗi gồm ĐÚNG ${expectedCount} phần tử tương ứng từ trang ${firstPage} đến ${lastPage} (ghi "[Trang bìa/ảnh]" nếu trang trống). Trả về DUY NHẤT JSON chuẩn.`;
 }
 
 export function buildRefinePrompt(memberName: string, events: unknown[]): string {
@@ -341,18 +349,14 @@ export const SUMMARIZE_RESPONSE_SCHEMA = {
 };
 
 export function buildSummarizePrompt(memberName: string, member: unknown, profile: unknown): string {
-  const pruned = prepareDataForDeepDive(member, profile);
-  return `Bạn là bác sĩ gia đình AI và chuyên gia y tế cao cấp.
-Nhiệm vụ: Đưa ra bản ĐÁNH GIÁ TÓM TẮT tình hình sức khỏe cho thành viên ${memberName} dựa trên hồ sơ matrix đính kèm.
+  const pruned = prepareNarrativeSummaryInput(member, profile);
+  return `Bạn là trợ lý tổng hợp hồ sơ sức khỏe cho thành viên ${memberName}.
+Tóm tắt ngắn, dựa duy nhất trên dữ liệu có cấu trúc đã chuẩn hóa. Không dùng hoặc nhắc lại summary AI cũ:
 
 HỒ SƠ MATRIX (Đã tối ưu):
 ${JSON.stringify(pruned, null, 2)}
 
-YÊU CẦU:
-1. Đánh giá tổng quan hiện trạng sức khỏe.
-2. Phân tích xu hướng các chỉ số xét nghiệm quan trọng.
-3. Lời khuyên cụ thể về dinh dưỡng, vận động và lịch tái khám.
-Trình bày bằng tiếng Việt rõ ràng, ân cần.`;
+Chỉ nêu chẩn đoán, kết quả, diễn tiến, lịch hẹn và mục chờ có trong dữ liệu. Ưu tiên tình trạng đang theo dõi, kết quả bất thường có ngày/giá trị, diễn tiến có đủ phép đo và mục chờ; không biến bất thường đơn lẻ cần rà soát thành chẩn đoán. Không tự chẩn đoán, kê thuốc, tạo lịch hẹn hay gán gợi ý cho bác sĩ. Không coi thiếu dữ liệu là bình thường. Viết tiếng Việt trong 3-5 câu, cô đọng, không lặp danh sách.`;
 }
 
 export const COMPREHENSIVE_ANALYSIS_RESPONSE_SCHEMA = {
@@ -439,19 +443,21 @@ Nhiệm vụ: Phân tích 4 lớp y khoa chuyên sâu cho thành viên ${memberN
 
 DỮ LIỆU HỒ SƠ SỨC KHỎE (100% dòng thời gian đã cô đọng chống trùng lặp & chuẩn hóa lâm sàng):
 ${JSON.stringify(pruned, null, 2)}
-(Chú thích: p=patient, n=name, g=gender, b=birthDate, h=medicalHistory, totalEvents=tổng số mốc khám, period=toàn bộ khoảng thời gian hồ sơ, focusWindow=khung 3 năm gần nhất để phân tích chuyên sâu, inFocus3Y=mốc thuộc 3 năm gần nhất, cycles=chu kỳ kinh nguyệt gần nhất nếu có, summary.clinicalPendingItems=các hạng mục lâm sàng đang chờ kết quả hoặc thiếu đối chiếu, dataReviewAlerts=cảnh báo dữ liệu sai lệch hành chính/sinh hiệu/đột biến đơn lẻ cần kiểm tra lại, tm=toàn bộ timeline theo thứ tự thời gian, d=date, t=title, diag=diagnoses đã khử trùng, meds=medications đã gộp trùng [dos=liều, freq=tần suất, dur=thời gian, inst=hướng dẫn], metrics=chỉ số đã quy đổi về 1 đơn vị chuẩn và 1 khoảng tham chiếu chính [st=normal/warning_high/warning_low/critical_high/critical_low/abnormal, val=value, ref=primaryRefRange, needsReview/reviewNote=cờ cần đối chiếu nếu có], img=kết quả hình ảnh đã gộp trùng giữ đủ finding+conclusion, ext=dữ liệu giải phẫu bệnh & chuyên môn đã lọc nhiễu hành chính, phys=physicalExam, bp=bloodPressure, hosp=hospitalization, vacc=vaccinations [target=phòng bệnh, lot=số lô], adv=advice, rec=recommendations, followUp=lịch tái khám)
+(Chú thích: p=patient, n=name, g=gender, b=birthDate, h=medicalHistory, totalEvents=tổng số mốc khám, period=toàn bộ khoảng thời gian hồ sơ, focusWindow=khung 3 năm gần nhất để phân tích chuyên sâu, inFocus3Y=mốc thuộc 3 năm gần nhất, cycles=chu kỳ kinh nguyệt gần nhất nếu có, summary.narrative=bản tóm tắt hồ sơ đã lưu gần nhất và narrativeUpdatedAt=thời điểm tạo bản tóm tắt (dùng làm ngữ cảnh tổng hợp, không thay thế dữ kiện chi tiết trong timeline), summary.clinicalPendingItems=các hạng mục lâm sàng đang chờ kết quả hoặc thiếu đối chiếu, dataReviewAlerts=cảnh báo dữ liệu sai lệch hành chính/sinh hiệu/đột biến đơn lẻ cần kiểm tra lại, tm=toàn bộ timeline theo thứ tự thời gian, d=date, t=title, diag=diagnoses đã khử trùng, meds=medications đã gộp trùng [dos=liều, freq=tần suất, dur=thời gian, inst=hướng dẫn], metrics=chỉ số đã quy đổi về 1 đơn vị chuẩn và 1 khoảng tham chiếu chính [st=normal/warning_high/warning_low/critical_high/critical_low/abnormal, val=value, ref=primaryRefRange, needsReview/reviewNote=cờ cần đối chiếu nếu có], img=kết quả hình ảnh đã gộp trùng giữ đủ finding+conclusion, ext=dữ liệu giải phẫu bệnh & chuyên môn đã lọc nhiễu hành chính, phys=physicalExam, bp=bloodPressure, resultExpected=ngày và hạng mục dự kiến trả kết quả (không phải lịch tái khám), hosp=hospitalization, vacc=vaccinations [target=phòng bệnh, lot=số lô], adv=advice, rec=recommendations, followUp=lịch tái khám)
 
 YÊU CẦU PHÂN TÍCH (BẮT BUỘC):
-1. ĐÁNH GIÁ TỔNG QUAN & ĐIỂM SỨC KHỎE (overallAssessment, healthScore): Khái quát bức tranh tổng thể dựa trên 100% lịch sử khám chữa bệnh, sau đó đi sâu đánh giá thực trạng sức khỏe hiện tại dựa trên dữ liệu 3 năm gần nhất.
+Trước khi tạo JSON, tự kiểm tra lần lượt: (1) dữ kiện nguồn và cờ cần rà soát; (2) các phép đo có cùng standardKey, đơn vị và phương pháp; (3) độ đầy đủ theo thời gian; (4) mức độ ưu tiên dựa trên bằng chứng. Không trình bày chuỗi suy luận nội bộ; chỉ trả kết luận ngắn gọn, có bằng chứng kiểm tra được.
+1. ĐÁNH GIÁ TỔNG QUAN & ĐIỂM SỨC KHỎE (overallAssessment, healthScore): Khái quát bức tranh tổng thể dựa trên 100% lịch sử khám chữa bệnh, sau đó đi sâu đánh giá thực trạng sức khỏe hiện tại dựa trên dữ liệu 3 năm gần nhất. healthScore chỉ là điểm tổng hợp tham khảo của ứng dụng, không phải thang điểm y khoa đã thẩm định hay tiên lượng; không chấm cao chỉ vì thiếu dữ liệu và không thay thế diễn giải mức độ chắc chắn.
 2. LỚP 1 - Tương quan chéo (crossCorrelations): Tập trung đối chiếu sâu các chỉ số xét nghiệm, hình ảnh, thể lực và thuốc điều trị trong 3 năm gần nhất, đặt trên nền tiền sử dài hạn; nếu thiếu dữ liệu, nêu rõ chưa đủ thông tin.
 3. LỚP 2 - Biến động lịch sử (velocityTrends): Tham chiếu nền cũ (nếu có) nhưng tập trung phân tích tốc độ tăng/giảm và độ ổn định của các chỉ số trong 3 năm gần nhất; chỉ kết luận xu hướng khi có từ 2 phép đo trở lên theo thời gian. Với các giá trị có "needsReview": true (như tăng vọt đơn lẻ hoặc sai lệch cân nặng), nêu rõ cần xác minh khả năng sai số đo/OCR trước khi kết luận bệnh lý.
 4. LỚP 3 - Giám sát mạn tính (chronicSurveillance): So sánh diễn tiến từ lúc khởi phát (nền lịch sử) đến tình trạng kiểm soát trong 3 năm gần nhất (khỏi, ổn định, cần giám sát hay tiến triển).
-5. LỚP 4 - Lộ trình hành động & Lời khuyên chuyên gia (roadmap): BẮT BUỘC đưa toàn bộ hạng mục trong "summary.clinicalPendingItems" (chờ giải phẫu bệnh/sinh thiết, đơn thuốc chưa có danh sách thuốc, xét nghiệm/tiêm nhắc chưa có dữ liệu lặp lại) và "dataReviewAlerts" quan trọng vào "criticalAlerts" và "timeBoundPlan.next3Months" phù hợp với bối cảnh lâm sàng 3 năm gần đây.
+5. LỚP 4 - Lộ trình hành động (roadmap): Không làm mất bất kỳ mục nào trong "summary.clinicalPendingItems" hoặc "dataReviewAlerts"; đặt vào mốc phù hợp dựa trên thời hạn ghi trong hồ sơ. Chỉ đưa vào "criticalAlerts" khi dữ kiện cho thấy cần xử trí khẩn/cấp thiết; mục chờ thường quy hoặc cần xác minh phải ghi đúng mức độ, không gắn nhãn nghiêm trọng. Chỉ đề xuất chuyên khoa khi có dữ kiện hồ sơ hỗ trợ; không biến gợi ý chung thành chỉ định của bác sĩ. Nếu nguồn không ghi thời hạn, không tự đặt ngày cụ thể; nêu rõ cần xác nhận với cơ sở y tế/bác sĩ.
 
 QUY TẮC BẢO TOÀN ĐỊNH LƯỢNG (BẮT BUỘC):
 - Đọc cả finding và conclusion của từng kết quả hình ảnh; không coi conclusion là phần thay thế finding.
 - Khi hồ sơ có số đo tổn thương/cơ quan (ví dụ kích thước polyp, nang, sỏi, nhân giáp), phải giữ đúng con số, đơn vị và ngày khám khi nêu trong overallAssessment, crossCorrelations hoặc chronicSurveillance. Tuyệt đối không viết “chưa rõ/chưa ghi nhận kích thước” nếu finding/conclusion có số đo.
 - Với xét nghiệm và dấu hiệu sinh tồn, khi nhận xét bất thường hoặc xu hướng phải nêu giá trị, đơn vị, ngày đo và khoảng tham chiếu nếu hồ sơ có; chỉ so sánh cùng chỉ số, đơn vị và phương pháp tương thích.
+- Với mọi nhận định quan trọng, nêu tên mốc khám/ngày và dữ kiện hỗ trợ; phân biệt rõ dữ kiện nguồn, suy luận có căn cứ và thông tin chưa đủ để kết luận. Không khẳng định tương quan nhân quả chỉ vì hai chỉ số cùng bất thường.
 - Nếu số đo không có hoặc không đọc được, mới nêu thiếu dữ liệu; không tự suy diễn kích thước, tốc độ tăng trưởng, nguy cơ hay chỉ định can thiệp.
 LƯU Ý: Nếu 3 năm gần nhất có ít dữ liệu, nêu rõ khoảng trống dữ liệu trong 3 năm gần đây thay vì suy diễn. Hồ sơ có thể thiếu dữ liệu do tài liệu chưa tải lên hoặc chưa được số hóa; không có dữ liệu KHÔNG đồng nghĩa với bình thường. Không tự suy diễn kết quả, chẩn đoán hay khuyến nghị. Trả về dữ liệu chính xác theo schema, ngôn ngữ tiếng Việt chuyên nghiệp.`;
 }
@@ -461,88 +467,93 @@ export function normalizeComprehensiveAnalysisPayload(
   memberName: string,
 ) {
   const parsed = isRecord(parsedInput.result) ? parsedInput.result : parsedInput;
+  const invalid = (field: string): never => {
+    throw new Error(`Gemini trả về phân tích không hợp lệ cho ${memberName}: thiếu hoặc sai trường "${field}".`);
+  };
+  const requiredString = (value: unknown, field: string): string => {
+    if (typeof value !== 'string' || !value.trim()) return invalid(field);
+    return value.trim();
+  };
+  const requiredStringArray = (value: unknown, field: string): string[] => {
+    if (!Array.isArray(value) || value.some((item) => typeof item !== 'string' || !item.trim())) {
+      return invalid(field);
+    }
+    return value.map((item) => item.trim());
+  };
+  const requiredObjectArray = (value: unknown, field: string): Record<string, unknown>[] => {
+    if (!Array.isArray(value) || value.some((item) => !isRecord(item))) return invalid(field);
+    return value as Record<string, unknown>[];
+  };
 
-  const rawScore = Number(parsed.healthScore);
-  const healthScore = Number.isFinite(rawScore)
-    ? Math.min(100, Math.max(0, Math.round(rawScore)))
-    : 80;
+  if (typeof parsed.healthScore !== 'number' || !Number.isFinite(parsed.healthScore)) {
+    return invalid('healthScore');
+  }
+  if (parsed.healthScore < 0 || parsed.healthScore > 100) return invalid('healthScore');
+  const healthScore = Math.min(100, Math.max(0, Math.round(parsed.healthScore)));
+  const overallAssessment = requiredString(parsed.overallAssessment, 'overallAssessment');
 
-  const overallAssessment = typeof parsed.overallAssessment === 'string' && parsed.overallAssessment.trim()
-    ? parsed.overallAssessment.trim()
-    : `Dựa trên hồ sơ y tế hiện tại của ${memberName}, hệ thống đã tổng hợp và phân tích thông tin sức khỏe.`;
+  const crossCorrelations = requiredObjectArray(parsed.crossCorrelations, 'crossCorrelations')
+    .map((item, index) => {
+      const severity = requiredString(item.severity, `crossCorrelations[${index}].severity`);
+      if (!['critical', 'warning', 'info'].includes(severity)) {
+        return invalid(`crossCorrelations[${index}].severity`);
+      }
+      if (!Array.isArray(item.parameters) || item.parameters.some((value) => typeof value !== 'string')) {
+        return invalid(`crossCorrelations[${index}].parameters`);
+      }
+      if (item.parameters.length < 2) return invalid(`crossCorrelations[${index}].parameters`);
+      return {
+        parameters: (item.parameters as string[]).map((value) => value.trim()).filter(Boolean),
+        findings: requiredString(item.findings, `crossCorrelations[${index}].findings`),
+        severity: severity as 'critical' | 'warning' | 'info',
+      };
+    });
 
-  const crossRaw = Array.isArray(parsed.crossCorrelations) ? parsed.crossCorrelations : [];
-  const crossCorrelations = crossRaw.map((item: any) => {
-    const rawSev = String(item?.severity || '').toLowerCase();
-    let severity: 'critical' | 'warning' | 'info' = 'info';
-    if (/critical|danger|high|red|khẩn|nghiêm trọng/i.test(rawSev)) severity = 'critical';
-    else if (/warning|medium|cảnh báo|chú ý/i.test(rawSev)) severity = 'warning';
+  const velocityTrends = requiredObjectArray(parsed.velocityTrends, 'velocityTrends')
+    .map((item, index) => {
+      const trendDirection = requiredString(item.trendDirection, `velocityTrends[${index}].trendDirection`);
+      if (!['increasing', 'decreasing', 'stable', 'fluctuating'].includes(trendDirection)) {
+        return invalid(`velocityTrends[${index}].trendDirection`);
+      }
+      return {
+        metricName: requiredString(item.metricName, `velocityTrends[${index}].metricName`),
+        trendDirection: trendDirection as 'increasing' | 'decreasing' | 'stable' | 'fluctuating',
+        velocityDescription: requiredString(item.velocityDescription, `velocityTrends[${index}].velocityDescription`),
+        riskProjection: requiredString(item.riskProjection, `velocityTrends[${index}].riskProjection`),
+      };
+    });
 
-    const parameters = Array.isArray(item?.parameters)
-      ? item.parameters.map(String).filter(Boolean)
-      : [];
+  const chronicSurveillance = requiredObjectArray(parsed.chronicSurveillance, 'chronicSurveillance')
+    .map((item, index) => {
+      const status = requiredString(item.status, `chronicSurveillance[${index}].status`);
+      if (!['stable_benign', 'monitored', 'progressing', 'resolved'].includes(status)) {
+        return invalid(`chronicSurveillance[${index}].status`);
+      }
+      return {
+        conditionName: requiredString(item.conditionName, `chronicSurveillance[${index}].conditionName`),
+        status: status as 'stable_benign' | 'monitored' | 'progressing' | 'resolved',
+        comparisonOverTime: requiredString(item.comparisonOverTime, `chronicSurveillance[${index}].comparisonOverTime`),
+        recommendation: requiredString(item.recommendation, `chronicSurveillance[${index}].recommendation`),
+      };
+    });
 
-    return {
-      parameters,
-      findings: typeof item?.findings === 'string' ? item.findings : 'Chưa phát hiện bất thường tương quan.',
-      severity,
-    };
-  });
-
-  const velocityRaw = Array.isArray(parsed.velocityTrends) ? parsed.velocityTrends : [];
-  const velocityTrends = velocityRaw.map((item: any) => {
-    const rawTrend = String(item?.trendDirection || '').toLowerCase();
-    let trendDirection: 'increasing' | 'decreasing' | 'stable' | 'fluctuating' = 'stable';
-    if (/increasing|up|tăng/i.test(rawTrend)) trendDirection = 'increasing';
-    else if (/decreasing|down|giảm/i.test(rawTrend)) trendDirection = 'decreasing';
-    else if (/fluctuating|dao động/i.test(rawTrend)) trendDirection = 'fluctuating';
-
-    return {
-      metricName: typeof item?.metricName === 'string' ? item.metricName : 'Chỉ số sinh tồn',
-      trendDirection,
-      velocityDescription: typeof item?.velocityDescription === 'string' ? item.velocityDescription : 'Dữ liệu ổn định trong khoảng theo dõi.',
-      riskProjection: typeof item?.riskProjection === 'string' ? item.riskProjection : 'Tiếp tục duy trì lịch theo dõi định kỳ.',
-    };
-  });
-
-  const chronicRaw = Array.isArray(parsed.chronicSurveillance) ? parsed.chronicSurveillance : [];
-  const chronicSurveillance = chronicRaw.map((item: any) => {
-    const rawStatus = String(item?.status || '').toLowerCase();
-    let status: 'stable_benign' | 'monitored' | 'progressing' | 'resolved' = 'stable_benign';
-    if (/progressing|worsening|tiến triển/i.test(rawStatus)) status = 'progressing';
-    else if (/monitored|theo dõi/i.test(rawStatus)) status = 'monitored';
-    else if (/resolved|khỏi|xử lý/i.test(rawStatus)) status = 'resolved';
-
-    return {
-      conditionName: typeof item?.conditionName === 'string' ? item.conditionName : 'Tình trạng sức khỏe',
-      status,
-      comparisonOverTime: typeof item?.comparisonOverTime === 'string' ? item.comparisonOverTime : 'Không có dấu hiệu chuyển biến xấu.',
-      recommendation: typeof item?.recommendation === 'string' ? item.recommendation : 'Tái khám định kỳ theo chỉ định của bác sĩ.',
-    };
-  });
-
-  const roadmapRaw = isRecord(parsed.roadmap) ? parsed.roadmap : {};
-  const timeBoundPlanRaw = isRecord(roadmapRaw.timeBoundPlan) ? roadmapRaw.timeBoundPlan : {};
-
+  if (!isRecord(parsed.roadmap) || !isRecord(parsed.roadmap.timeBoundPlan)) return invalid('roadmap');
+  const roadmapRaw = parsed.roadmap;
+  const timeBoundPlanRaw = roadmapRaw.timeBoundPlan as Record<string, unknown>;
   const criticalAlerts = Array.from(
-    new Set(
-      (Array.isArray(roadmapRaw.criticalAlerts) ? roadmapRaw.criticalAlerts : [])
-        .map((item) => String(item).trim())
-        .filter(Boolean),
-    ),
+    new Set(requiredStringArray(roadmapRaw.criticalAlerts, 'roadmap.criticalAlerts')),
   );
-
-  const specialistReferrals = Array.isArray(roadmapRaw.specialistReferrals)
-    ? roadmapRaw.specialistReferrals.map((item: any) => ({
-        specialty: String(item?.specialty || 'Nội khoa tổng quát'),
-        reason: String(item?.reason || 'Khám sức khỏe định kỳ'),
-      }))
-    : [];
-
+  const specialistReferrals = requiredObjectArray(
+    roadmapRaw.specialistReferrals,
+    'roadmap.specialistReferrals',
+  ).map((item, index) => ({
+    specialty: requiredString(item.specialty, `roadmap.specialistReferrals[${index}].specialty`),
+    reason: requiredString(item.reason, `roadmap.specialistReferrals[${index}].reason`),
+  }));
   const timeBoundPlan = {
-    next3Months: Array.isArray(timeBoundPlanRaw.next3Months) ? timeBoundPlanRaw.next3Months.map(String).filter(Boolean) : [],
-    next6Months: Array.isArray(timeBoundPlanRaw.next6Months) ? timeBoundPlanRaw.next6Months.map(String).filter(Boolean) : [],
-    next12Months: Array.isArray(timeBoundPlanRaw.next12Months) ? timeBoundPlanRaw.next12Months.map(String).filter(Boolean) : [],
+    next3Months: requiredStringArray(timeBoundPlanRaw.next3Months, 'roadmap.timeBoundPlan.next3Months'),
+    next6Months: requiredStringArray(timeBoundPlanRaw.next6Months, 'roadmap.timeBoundPlan.next6Months'),
+    next12Months: requiredStringArray(timeBoundPlanRaw.next12Months, 'roadmap.timeBoundPlan.next12Months'),
   };
 
   const roadmap = {

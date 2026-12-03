@@ -445,7 +445,7 @@ describe('Gemini unified executor', () => {
     expect(generateContentMock).toHaveBeenCalledTimes(2);
   });
 
-  it('falls back to secondary candidate model when preferred model fails with transient error and applies ThinkingLevel.LOW', async () => {
+  it('uses high thinking for analysis when falling back to a supported reasoning model', async () => {
     const transientError = Object.assign(
       new Error('{"error":{"code":503,"message":"Model overloaded","status":"UNAVAILABLE"}}'),
       { name: 'ApiError', status: 503 },
@@ -473,9 +473,11 @@ describe('Gemini unified executor', () => {
     expect(result.modelUsed).toBe('gemini-3.8-flash');
     expect(generateContentMock).toHaveBeenCalledTimes(2);
 
-    // Verify thinkingLevel was set to LOW for gemini-4-hydrogen
+    // Verify the clinical analysis task requests the strongest supported reasoning level.
     const firstCallConfig = generateContentMock.mock.calls[0][0].config;
-    expect(firstCallConfig.thinkingConfig).toEqual({ thinkingLevel: 'LOW' });
+    expect(firstCallConfig.thinkingConfig).toEqual({ thinkingLevel: 'HIGH' });
+    const fallbackCallConfig = generateContentMock.mock.calls[1][0].config;
+    expect(fallbackCallConfig.thinkingConfig).toEqual({ thinkingLevel: 'HIGH' });
   });
 });
 

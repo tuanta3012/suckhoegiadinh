@@ -660,9 +660,7 @@ describe('Deduplication Service', () => {
       expect(merged.medications).toHaveLength(2);
       expect(merged.metrics).toHaveLength(2);
       expect(merged.nextFollowUp).toBe('2026-05-09');
-      expect(merged.additionalSources?.map((s) => s.driveFileId)).toEqual(
-        expect.arrayContaining(['file_rx_0902', 'file_lab_0902']),
-      );
+      expect(merged.additionalSources?.map((s) => s.driveFileId)).toEqual(['file_lab_0902']);
     });
 
     it('merges same-day lab result and prescription with identical metrics and ICD-10 variant diagnoses', () => {
@@ -773,10 +771,7 @@ describe('Deduplication Service', () => {
       expect(merged.doctorName).toBe('BS. Nguyễn Văn An; BS. Trần Thị Bình');
       expect(merged.diagnoses).toHaveLength(2);
       expect(merged.medications).toHaveLength(2);
-      expect(merged.additionalSources?.map((s) => s.driveFileId)).toEqual([
-        'file_cardio',
-        'file_derm',
-      ]);
+      expect(merged.additionalSources?.map((s) => s.driveFileId)).toEqual(['file_derm']);
     });
 
     it('merges same-day specialist prescription into comprehensive checkup at the same clinic while preserving both doctors', () => {
@@ -836,9 +831,7 @@ describe('Deduplication Service', () => {
       expect(merged.doctorName).toBe('BSCKI Trần Hữu Lợi; BS.CKI. Phạm Lê Hoàng Anh');
       expect(merged.medications).toHaveLength(3);
       expect(merged.diagnoses.some((d) => d.includes('H10.5'))).toBe(true);
-      expect(merged.additionalSources?.map((s) => s.driveFileId)).toEqual(
-        expect.arrayContaining(['file_checkup_0806', 'file_eye_0806']),
-      );
+      expect(merged.additionalSources?.map((s) => s.driveFileId)).toEqual(['file_eye_0806']);
     });
 
     it('does not merge same-day visits at different hospitals with different doctors and diagnoses', () => {

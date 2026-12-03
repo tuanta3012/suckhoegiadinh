@@ -56,6 +56,10 @@ const CANONICAL_SYNONYM_MAP: Record<string, string> = {
   VS_2H: 'ESR_2H',
   // Nước tiểu - Tế bào & Trụ
   TE_BAO_BIEU_MO: 'URINE_EPITHELIAL',
+  TE_BAO_BIEU_MO_VAY: 'URINE_SQUAMOUS',
+  TE_BAO_BIEU_MO_KHONG_VAY: 'URINE_NON_SQUAMOUS',
+  TE_BAO_BIEU_MO_CHUYEN_TIEP: 'URINE_TRANSITIONAL',
+  TE_BAO_BIEU_MO_ONG_THAN: 'URINE_RENAL_TUBULAR',
   TE_BAO_THUONG_BI: 'URINE_EPITHELIAL',
   EPITHELIAL: 'URINE_EPITHELIAL',
   EPITHELIAL_CELLS: 'URINE_EPITHELIAL',
@@ -122,6 +126,24 @@ export function normalizeClinicalStandardKey(
     return 'URINE_PH';
   }
 
+  const urineSpecificKeys = new Set([
+    'URINE_BLOOD',
+    'URINE_RBC_SED',
+    'URINE_EPITHELIAL',
+    'URINE_SQUAMOUS',
+    'URINE_NON_SQUAMOUS',
+    'URINE_TRANSITIONAL',
+    'URINE_RENAL_TUBULAR',
+    'URINE_CASTS',
+    'URINE_CASTS_HYALINE',
+    'URINE_CASTS_GRANULAR',
+    'URINE_PATHOLOGICAL_CASTS',
+    'URINE_CRYSTALS',
+    'URINE_YEAST',
+    'URINE_MUCUS',
+  ]);
+  if (urineSpecificKeys.has(trimmed)) return trimmed;
+
   // Tế bào biểu mô & Trụ niệu trong ngữ cảnh nước tiểu
   const nameNorm = removeVietnameseAccents(String(metricName || '').toLowerCase());
   const catNorm = removeVietnameseAccents(String(category || '').toLowerCase());
@@ -133,6 +155,18 @@ export function normalizeClinicalStandardKey(
     nameNorm.includes('nuoc tieu');
 
   if (isUrine) {
+    if (nameNorm.includes('bieu mo vay') || nameNorm.includes('squamous epithelial')) {
+      return 'URINE_SQUAMOUS';
+    }
+    if (nameNorm.includes('bieu mo khong vay') || nameNorm.includes('non squamous epithelial')) {
+      return 'URINE_NON_SQUAMOUS';
+    }
+    if (nameNorm.includes('bieu mo chuyen tiep') || nameNorm.includes('transitional epithelial')) {
+      return 'URINE_TRANSITIONAL';
+    }
+    if (nameNorm.includes('bieu mo ong than') || nameNorm.includes('renal tubular epithelial')) {
+      return 'URINE_RENAL_TUBULAR';
+    }
     if (nameNorm.includes('bieu mo') || nameNorm.includes('thuong bi') || nameNorm.includes('epithelial')) {
       return 'URINE_EPITHELIAL';
     }
@@ -145,7 +179,13 @@ export function normalizeClinicalStandardKey(
     if (nameNorm.includes('tru') || nameNorm.includes('cast')) {
       return 'URINE_CASTS';
     }
-    if (nameNorm.includes('hong cau lang can') || nameNorm.includes('rbc sed')) {
+    if (
+      trimmed === 'URINE_RBC_SED' ||
+      nameNorm.includes('hong cau lang can') ||
+      nameNorm.includes('hong cau lang') ||
+      nameNorm.includes('rbc sed') ||
+      (nameNorm.trim() === 'hong cau' && /(?:\/|per)(?:u?l|hpf)/i.test(unit || ''))
+    ) {
       return 'URINE_RBC_SED';
     }
     if (nameNorm === 'mau' || nameNorm.includes('hong cau') || nameNorm.includes('blood') || nameNorm.includes('ery')) {
@@ -488,6 +528,8 @@ export function syncProfileSummary(
     nextFollowUp: existingSummary?.nextFollowUp,
     clinicalPendingItems: existingSummary?.clinicalPendingItems,
     narrative: existingSummary?.narrative,
+    narrativeUpdatedAt: existingSummary?.narrativeUpdatedAt,
+    narrativeSourceFingerprint: existingSummary?.narrativeSourceFingerprint,
     menstrualCycleSummary: existingSummary?.menstrualCycleSummary,
     ...(existingSummary?.latestExtractedData ? { latestExtractedData: existingSummary.latestExtractedData } : {}),
   };

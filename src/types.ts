@@ -22,6 +22,9 @@ export interface PhysicalExam {
   bmi?: number;
   bp_mmHg?: string;
   pulse_bpm?: number;
+  temperature_c?: number;
+  spo2_percent?: number;
+  respiratory_rate_per_min?: number;
   classification?: string;
   needsReview?: boolean;
   reviewNote?: string;
@@ -50,6 +53,11 @@ export interface VitalsSnapshot {
   bloodPressure: string | null;
   heightCm: number | null;
   weightKg: number | null;
+  pulseBpm?: number | null;
+  bmi?: number | null;
+  temperatureC?: number | null;
+  spo2Percent?: number | null;
+  respiratoryRatePerMin?: number | null;
 }
 
 export interface HealthMetric {
@@ -128,6 +136,8 @@ export interface HealthEvent {
   recommendations?: string[];
   advice?: string;
   nextFollowUp?: string;
+  expectedResultDate?: string;
+  expectedResultDescription?: string;
   notes?: string;
   patientName?: string;
   patientBirthDate?: string;
@@ -196,6 +206,8 @@ export interface HealthSummary {
   nextFollowUp?: string;
   clinicalPendingItems?: string[];
   narrative?: string;
+  narrativeUpdatedAt?: string;
+  narrativeSourceFingerprint?: string;
   menstrualCycleSummary?: MenstrualCycleSummary;
 }
 

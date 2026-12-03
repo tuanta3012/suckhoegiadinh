@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { FamilyMember, HealthProfile } from '../types';
-import { prepareDataForDeepDive } from './deepDiveDataPrep';
+import { prepareDataForDeepDive, prepareNarrativeSummaryInput } from './deepDiveDataPrep';
 
 const femaleMember: FamilyMember = {
   id: 'm-female',
@@ -124,6 +124,8 @@ describe('prepareDataForDeepDive', () => {
           recommendations: ['Nội soi kiểm tra lại sau 3 năm'],
           notes: 'Nang vú phải (BI-RADS 2).',
           nextFollowUp: '2026-12-20',
+          expectedResultDate: '2026-12-04',
+          expectedResultDescription: 'Kết quả giải phẫu bệnh',
           recordedAt: '2026-11-20T09:00:00.000Z',
         },
       ],
@@ -140,6 +142,8 @@ describe('prepareDataForDeepDive', () => {
       summary: {
         latestDiagnoses: ['Polyp đại tràng sigma'],
         latestMetrics: {},
+        narrative: 'Tóm tắt được tạo sau lần số hóa gần nhất.',
+        narrativeUpdatedAt: '2026-11-20T10:00:00.000Z',
       },
       createdAt: '2021-04-10T00:00:00.000Z',
       updatedAt: '2026-11-20T09:00:00.000Z',
@@ -150,6 +154,13 @@ describe('prepareDataForDeepDive', () => {
 
     // 100% raw JSON remains completely untouched
     expect(JSON.stringify(profile)).toBe(rawSnapshot);
+    expect(prepared.summary).toMatchObject({
+      narrative: 'Tóm tắt được tạo sau lần số hóa gần nhất.',
+      narrativeUpdatedAt: '2026-11-20T10:00:00.000Z',
+    });
+    expect(prepareNarrativeSummaryInput(femaleMember, profile).summary).not.toHaveProperty('narrative');
+    expect(prepareNarrativeSummaryInput(femaleMember, profile).summary)
+      .not.toHaveProperty('narrativeUpdatedAt');
 
     // Pre-3Y event keeps only truly abnormal Vitamin D (drops falsely flagged ESR_2H & Epithelial cells)
     expect(prepared.tm[0].inFocus3Y).toBe(false);
@@ -160,6 +171,10 @@ describe('prepareDataForDeepDive', () => {
     // Recent event distills duplicates, reclassifies metrics, strips admin extractedData, preserves full advice/pathology/imaging
     const recent = prepared.tm[1];
     expect(recent.inFocus3Y).toBe(true);
+    expect(recent.resultExpected).toEqual({
+      date: '2026-12-04',
+      item: 'Kết quả giải phẫu bệnh',
+    });
     expect(recent.diag).toEqual(['Polyp đại tràng sigma (D12.5)']);
     expect(recent.meds).toHaveLength(1);
     expect(recent.meds?.[0]).toMatchObject({
@@ -268,5 +283,37 @@ describe('prepareDataForDeepDive', () => {
       lot: 'AHBVC123',
       dose: 1,
     });
+  });
+
+  it('uses the normalized summary for deep-dive instead of stale JSON diagnoses', () => {
+    const profile: HealthProfile = {
+      schemaVersion: 2,
+      member: femaleMember,
+      timeline: [
+        {
+          id: 'latest',
+          sourceFileId: 'source-latest',
+          sourceFileName: 'ket-qua.pdf',
+          type: 'test_result',
+          title: 'Xét nghiệm men gan',
+          date: '2026-03-10',
+          diagnoses: ['Tăng AST (GOT) đơn độc nhẹ', 'Tăng hoạt độ AST (GOT)'],
+          medications: [],
+          metrics: [],
+          recordedAt: '2026-03-10T09:00:00.000Z',
+        },
+      ],
+      sources: [],
+      summary: {
+        latestDiagnoses: ['Chẩn đoán cũ không còn mới nhất'],
+        latestMetrics: {},
+      },
+      createdAt: '2026-03-10T00:00:00.000Z',
+      updatedAt: '2026-03-10T09:00:00.000Z',
+    };
+
+    const prepared = prepareDataForDeepDive(femaleMember, profile);
+    expect(prepared.summary?.latestDiagnoses).not.toContain('Chẩn đoán cũ không còn mới nhất');
+    expect(prepared.summary?.latestDiagnoses).toHaveLength(1);
   });
 });

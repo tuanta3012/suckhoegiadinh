@@ -13,10 +13,12 @@ import {
   mergeHealthProfiles,
   normalizeProfileSources,
   parseHealthProfile,
+  isNarrativeSummaryCurrent,
   summarizeTimeline,
   updateTimelineEventInProfile,
 } from './healthProfile';
 import { extractEventReviewAlerts } from '../components/TimelineEventEditModal';
+import { createNarrativeSummarySourceFingerprint } from './deepDiveDataPrep';
 
 const member: FamilyMember = {
   id: 'member-1',
@@ -115,6 +117,20 @@ describe('health profile', () => {
     const assignedProfile = digitizeHealthSource(profile, event, '2026-03-10T09:05:00.000Z');
     expect(assignedProfile.sources[0].subjectStatus).toBeUndefined();
     expect(assignedProfile.sources[0].status).toBe('processed');
+  });
+
+  it('preserves the narrative summary timestamp when loading a profile JSON', () => {
+    const profile = parseHealthProfile({
+      timeline: [event],
+      summary: {
+        latestDiagnoses: [],
+        latestMetrics: {},
+        narrative: 'Summary from the latest OCR batch',
+        narrativeUpdatedAt: '2026-03-10T10:00:00.000Z',
+      },
+    }, member);
+
+    expect(profile.summary.narrativeUpdatedAt).toBe('2026-03-10T10:00:00.000Z');
   });
 
   it('merges unresolved-subject state from another device', () => {
@@ -402,6 +418,84 @@ describe('health profile', () => {
     expect(merged.aiAnalysisInvalidatedAt).toBeUndefined();
   });
 
+  it('marks narrative summaries stale after timeline changes and keeps the newest timestamped narrative on merge', () => {
+    const currentWithoutFingerprint = {
+      ...createHealthProfile(member, '2026-03-10T09:00:00.000Z'),
+      timeline: [event],
+      timelineUpdatedAt: '2026-03-10T09:00:00.000Z',
+      summary: {
+        ...summarizeTimeline([event]),
+        narrative: 'Tóm tắt mới nhất',
+        narrativeUpdatedAt: '2026-03-10T10:00:00.000Z',
+      },
+    };
+    const current = {
+      ...currentWithoutFingerprint,
+      summary: {
+        ...currentWithoutFingerprint.summary,
+        narrativeSourceFingerprint: createNarrativeSummarySourceFingerprint(
+          member,
+          currentWithoutFingerprint,
+        ),
+      },
+    };
+    const staleIncoming = {
+      ...current,
+      summary: {
+        ...current.summary,
+        narrative: 'Tóm tắt cũ',
+        narrativeUpdatedAt: '2026-03-10T09:30:00.000Z',
+      },
+    };
+
+    expect(isNarrativeSummaryCurrent(current)).toBe(true);
+    expect(isNarrativeSummaryCurrent({
+      ...current,
+      timelineUpdatedAt: '2026-03-10T11:00:00.000Z',
+    })).toBe(false);
+    expect(mergeHealthProfiles(current, staleIncoming).summary).toMatchObject({
+      narrative: 'Tóm tắt mới nhất',
+      narrativeUpdatedAt: '2026-03-10T10:00:00.000Z',
+      narrativeSourceFingerprint: current.summary.narrativeSourceFingerprint,
+    });
+  });
+
+  it('invalidates narrative summaries when medical history, cycle entries, or member identity changes', () => {
+    const femaleMember = { ...member, gender: 'female' as const };
+    const base = createHealthProfile(femaleMember, '2026-03-10T09:00:00.000Z');
+    const current = {
+      ...base,
+      summary: {
+        ...base.summary,
+        narrative: 'Tóm tắt mới.',
+        narrativeUpdatedAt: '2026-03-10T10:00:00.000Z',
+      },
+    };
+    current.summary.narrativeSourceFingerprint = createNarrativeSummarySourceFingerprint(femaleMember, current);
+
+    expect(isNarrativeSummaryCurrent(current)).toBe(true);
+    expect(isNarrativeSummaryCurrent({
+      ...current,
+      medicalHistory: {
+        surgeries: [{ procedure: 'Phẫu thuật', year: '2020' }],
+        chronicConditions: [],
+      },
+    })).toBe(false);
+    expect(isNarrativeSummaryCurrent({
+      ...current,
+      cycles: [{
+        id: 'cycle-1',
+        startDate: '2026-03-01',
+        updatedAt: '2026-03-10T11:00:00.000Z',
+      }],
+    })).toBe(false);
+    expect(isNarrativeSummaryCurrent(current, { ...femaleMember, name: 'Tên đã sửa' })).toBe(false);
+    expect(isNarrativeSummaryCurrent({
+      ...current,
+      summary: { ...current.summary, narrativeSourceFingerprint: undefined },
+    })).toBe(false);
+  });
+
   it('invalidates aiDeepAnalysis and sets aiAnalysisInvalidatedAt when timeline updates are newer', () => {
     const analyzedProfile = {
       ...createHealthProfile(member, '2026-01-01T00:00:00.000Z'),
@@ -666,7 +760,7 @@ describe('health profile', () => {
       medications: [{ name: 'Amlodipine', dosage: '5mg' }],
       metrics: [{ name: 'Glucose', value: 6.2, unit: 'mmol/L' }],
       advice: 'Uống thuốc đúng giờ',
-      nextFollowUp: '2026-06-01',
+      nextFollowUp: '2099-06-01',
       recordedAt: '2026-05-01T08:00:00.000Z',
     };
     const profile: HealthProfile = {
@@ -696,7 +790,7 @@ describe('health profile', () => {
         diagnoses: ['Đái tháo đường', 'Tăng huyết áp'],
         medications: [{ name: 'Metformin', dosage: '500mg', frequency: '2 lần/ngày' }],
         metrics: [{ name: 'Glucose', value: 7.4, unit: 'mmol/L' }],
-        nextFollowUp: '2026-06-15',
+        nextFollowUp: '2099-06-15',
       },
       '2026-05-10T10:00:00.000Z',
     );
@@ -706,7 +800,7 @@ describe('health profile', () => {
     expect(edited.timeline[0].recordedAt).toBe('2026-05-10T10:00:00.000Z');
     expect(edited.timeline[0].diagnoses).toEqual(['Đái tháo đường', 'Tăng huyết áp']);
     expect(edited.timeline[0].medications[0].name).toBe('Metformin');
-    expect(edited.summary.nextFollowUp).toBe('2026-06-15');
+    expect(edited.summary.nextFollowUp).toBe('2099-06-15');
     expect(edited.summary.latestDiagnoses).toEqual(['Đái tháo đường', 'Tăng huyết áp']);
     expect(edited.aiDeepAnalysis).toBeUndefined();
     expect(edited.aiAnalysis).toBeUndefined();
@@ -904,6 +998,137 @@ describe('health profile', () => {
     expect(audited[1].metrics[0].needsReview).toBe(true);
   });
 
+  it('flags a unit-converted uric-acid spike that returns to normal within 90 days', () => {
+    const audited = auditProfileAnomalies(
+      [
+        {
+          ...event,
+          id: 'uric-high',
+          date: '2025-01-01',
+          metrics: [{
+            name: 'Acid Uric',
+            standardKey: 'ACID_URIC',
+            value: 933.88,
+            unit: 'µmol/L',
+            refRange: '202 - 416',
+          }],
+        },
+        {
+          ...event,
+          id: 'uric-normal',
+          date: '2025-03-02',
+          metrics: [{
+            name: 'Acid Uric',
+            standardKey: 'ACID_URIC',
+            value: 0.317,
+            unit: 'mmol/L',
+            refRange: '0.22 - 0.45',
+          }],
+        },
+      ],
+      { ...member, gender: 'male' },
+    );
+
+    expect(audited[0].metrics[0].value).toBe(933.88);
+    expect(audited[0].metrics[0].needsReview).toBe(true);
+    expect(audited[0].reviewNote).toContain('tăng vọt đơn lẻ');
+  });
+
+  it('recovers missing vitals and separates an appointment from a pending result date in linked OCR sources', () => {
+    const parsed = parseHealthProfile(
+      {
+        schemaVersion: 2,
+        member,
+        timeline: [{
+          ...event,
+          sourceFileId: 'pdf-main',
+          sourceFileName: 'phieu-kham.pdf',
+          additionalSources: [{ driveFileId: 'vitals-image', fileName: 'sinh-hieu.jpg' }],
+          date: '2026-11-27',
+          nextFollowUp: '2026-12-04',
+          physicalExam: undefined,
+          vitals: undefined,
+          metrics: [],
+        }],
+        sources: [
+          {
+            driveFileId: 'pdf-main',
+            fileName: 'phieu-kham.pdf',
+            mimeType: 'application/pdf',
+            uploadedAt: '2026-11-27T08:00:00.000Z',
+            status: 'processed',
+            contentIndexPages: [],
+          },
+          {
+            driveFileId: 'vitals-image',
+            fileName: 'sinh-hieu.jpg',
+            mimeType: 'image/jpeg',
+            uploadedAt: '2026-11-27T08:01:00.000Z',
+            status: 'processed',
+            totalPages: 2,
+            processedPages: 1,
+            mergedIntoFileId: 'pdf-main',
+            contentIndexComplete: false,
+            contentIndexPages: [
+              'Tái khám: 03/12/2026. Kết quả giải phẫu bệnh dự kiến có từ ngày 04/12/2026. Huyết áp: 115/75 mmHg; Mạch: 72 bpm; Nhiệt độ: 36.5°C; SpO2: 98%; Nhịp thở: 16 lần/phút; Chiều cao: 158 cm; Cân nặng: 66.6 kg; BMI: 26.7.',
+            ],
+          },
+          {
+            driveFileId: 'pending-source',
+            fileName: 'chua-xu-ly.pdf',
+            mimeType: 'application/pdf',
+            uploadedAt: '2026-11-27T08:02:00.000Z',
+            status: 'pending',
+            totalPages: 2,
+            processedPages: 0,
+            contentIndexPages: ['Tái khám: 01/01/2027. Mạch: 120 bpm.'],
+          },
+        ],
+        summary: {
+          latestDiagnoses: [],
+          latestMetrics: {},
+          narrative: 'Summary cũ.',
+          narrativeUpdatedAt: '2020-01-01T00:00:00.000Z',
+        },
+      },
+      member,
+    );
+
+    expect(parsed.timeline[0]).toMatchObject({
+      nextFollowUp: '2026-12-03',
+      expectedResultDate: '2026-12-04',
+      expectedResultDescription: 'Kết quả giải phẫu bệnh',
+      needsReview: true,
+      physicalExam: {
+        bp_mmHg: '115/75',
+        pulse_bpm: 72,
+        temperature_c: 36.5,
+        spo2_percent: 98,
+        respiratory_rate_per_min: 16,
+        height_cm: 158,
+        weight_kg: 66.6,
+        bmi: 26.7,
+      },
+      vitals: {
+        bloodPressure: '115/75',
+        pulseBpm: 72,
+        heightCm: 158,
+        weightKg: 66.6,
+      },
+    });
+    expect(parsed.summary.nextFollowUp).toBe('2026-12-03');
+    expect(parsed.summary.clinicalPendingItems).toContain('Kết quả giải phẫu bệnh dự kiến 04/12/2026.');
+    expect(parsed.summary.narrative).not.toContain('Summary cũ.');
+    expect(parsed.summary.narrativeUpdatedAt).toBeUndefined();
+    expect(parsed.sources.find((source) => source.driveFileId === 'vitals-image')).toMatchObject({
+      status: 'processed',
+      totalPages: 2,
+      processedPages: 1,
+    });
+    expect(parsed.sources.find((source) => source.driveFileId === 'pending-source')?.status).toBe('pending');
+    expect(isNarrativeSummaryCurrent(parsed)).toBe(false);
+  });
+
   it('drops superseded nextFollowUp dates and extracts pending biopsy, empty prescription, and overdue repeat recommendations', () => {
     const summary = summarizeTimeline(
       [
@@ -965,6 +1190,20 @@ describe('health profile', () => {
       member,
     );
     expect(refreshed.narrative?.match(/Mục cần theo dõi:/g)).toHaveLength(1);
+  });
+
+  it('does not present an elapsed appointment as the next follow-up', () => {
+    const summary = summarizeTimeline(
+      [{
+        ...event,
+        date: '2020-01-01',
+        nextFollowUp: '2020-02-01',
+      }],
+      undefined,
+      member,
+    );
+
+    expect(summary.nextFollowUp).toBeUndefined();
   });
 
   it('surfaces conflicting GLUCOSE values as a profile-level review item after preferring the fasting row', () => {

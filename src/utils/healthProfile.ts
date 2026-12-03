@@ -14,6 +14,7 @@ import {
   cleanAndDeduplicateEventData,
   consolidateTimelineEvents,
   mergeHealthEvents,
+  removeVietnameseAccents,
 } from './deduplicationService';
 import { formatDateVN } from './formatters';
 import {
@@ -23,6 +24,7 @@ import {
 } from './healthEventType';
 import {
   classifyHealthMetricForDisplay,
+  formatUnifiedMetricForDisplay,
   getHealthMetricStandardKey,
   parseMetricNumericWithOperator,
 } from './healthMetricService';
@@ -32,6 +34,7 @@ import {
   standardizeMetricKey,
 } from './healthRecordService';
 import { normalizeClinicalStandardKey } from './clinicalProfileNormalizer';
+import { createNarrativeSummarySourceFingerprint } from './deepDiveDataPrep';
 import { buildCycleSummaryForAi, mergeCycleEntries } from './menstrualCycleService';
 import { sanitizeOcrPatientName } from './ocrSubjectRouting';
 
@@ -99,7 +102,19 @@ function isHealthEvent(value: unknown): value is HealthEvent {
       (value.vitals === undefined || isJsonRecord(value.vitals)) &&
       (value.recommendations === undefined || (Array.isArray(value.recommendations) && value.recommendations.every((item) => typeof item === 'string'))) &&
       isNonEmptyString(value.recordedAt) &&
-      ['facility', 'advice', 'nextFollowUp', 'notes', 'patientName', 'patientBirthDate', 'patientGender', 'reviewNote', 'reviewedAt'].every(
+      [
+        'facility',
+        'advice',
+        'nextFollowUp',
+        'expectedResultDate',
+        'expectedResultDescription',
+        'notes',
+        'patientName',
+        'patientBirthDate',
+        'patientGender',
+        'reviewNote',
+        'reviewedAt',
+      ].every(
         (key) => value[key] === undefined || typeof value[key] === 'string',
       ) &&
       (value.needsReview === undefined || typeof value.needsReview === 'boolean') &&
@@ -674,9 +689,42 @@ export function mergeHealthProfiles(
   const resolvedMember = incoming.member || current.member;
   const auditedTimeline = auditProfileAnomalies(timeline, resolvedMember);
   const cycleSummary = mergedCycles.length > 0 ? buildCycleSummaryForAi(mergedCycles, nextCycleSettings) : undefined;
+  const incomingNarrativeUpdatedAt =
+    incoming.summary.narrativeUpdatedAt &&
+    Number.isFinite(Date.parse(incoming.summary.narrativeUpdatedAt))
+      ? incoming.summary.narrativeUpdatedAt
+      : undefined;
+  const incomingNarrativeSourceFingerprint =
+    typeof incoming.summary.narrativeSourceFingerprint === 'string'
+      ? incoming.summary.narrativeSourceFingerprint
+      : undefined;
+  const currentNarrativeUpdatedAt =
+    current.summary.narrativeUpdatedAt &&
+    Number.isFinite(Date.parse(current.summary.narrativeUpdatedAt))
+      ? current.summary.narrativeUpdatedAt
+      : undefined;
+  const currentNarrativeSourceFingerprint =
+    typeof current.summary.narrativeSourceFingerprint === 'string'
+      ? current.summary.narrativeSourceFingerprint
+      : undefined;
+  const incomingNarrativeIsNewer = incomingNarrativeUpdatedAt
+    ? !isTimestampStrictlyAfter(
+        currentNarrativeUpdatedAt,
+        incomingNarrativeUpdatedAt,
+      )
+    : !currentNarrativeUpdatedAt;
+  const narrative = incomingNarrativeIsNewer
+    ? incoming.summary.narrative || current.summary.narrative
+    : current.summary.narrative || incoming.summary.narrative;
+  const narrativeUpdatedAt = incomingNarrativeIsNewer
+    ? incomingNarrativeUpdatedAt || currentNarrativeUpdatedAt
+    : currentNarrativeUpdatedAt || incomingNarrativeUpdatedAt;
+  const narrativeSourceFingerprint = incomingNarrativeIsNewer
+    ? incomingNarrativeSourceFingerprint
+    : currentNarrativeSourceFingerprint;
   const baseSummary = summarizeTimeline(
     auditedTimeline,
-    incoming.summary.narrative || current.summary.narrative,
+    narrative,
     resolvedMember,
   );
 
@@ -691,6 +739,8 @@ export function mergeHealthProfiles(
     ...(mergedDeletedCycles.length > 0 ? { deletedCycles: mergedDeletedCycles } : {}),
     summary: {
       ...baseSummary,
+      ...(narrativeUpdatedAt ? { narrativeUpdatedAt } : {}),
+      ...(narrativeSourceFingerprint ? { narrativeSourceFingerprint } : {}),
       ...(cycleSummary ? { menstrualCycleSummary: cycleSummary } : {}),
     },
     ...(mergedCycles.length > 0 ? { cycles: mergedCycles } : {}),
@@ -1097,6 +1147,7 @@ export function auditProfileAnomalies(
     metricIdx: number;
     date: string;
     numeric?: number;
+    unit: string;
     isAbnormal: boolean;
   }
   const metricSeries = new Map<string, MetricSeriesItem[]>();
@@ -1107,13 +1158,16 @@ export function auditProfileAnomalies(
       const key = getHealthMetricStandardKey(m);
       if (!key) return;
       const parsedNum = parseMetricNumericWithOperator(m.value)?.num;
+      const unifiedMetric = formatUnifiedMetricForDisplay(m, memberGender);
+      const unifiedNumeric = parseMetricNumericWithOperator(unifiedMetric.valueText)?.num;
       const { isAbnormal } = classifyHealthMetricForDisplay(m, memberGender);
       const list = metricSeries.get(key) || [];
       list.push({
         eventIdx: chronoIdx,
         metricIdx,
         date: evt.date || '',
-        numeric: parsedNum,
+        numeric: unifiedNumeric ?? parsedNum,
+        unit: normalizeMetricUnitToken(unifiedMetric.unitText || m.unit || ''),
         isAbnormal,
       });
       metricSeries.set(key, list);
@@ -1131,17 +1185,21 @@ export function auditProfileAnomalies(
       if (!next || next.isAbnormal) continue;
 
       const daysToNext = getIsoDaysBetween(curr.date, next.date);
-      const isShortReturnNormal = daysToNext !== null && daysToNext <= 30;
+      const isShortReturnNormal = daysToNext !== null && daysToNext <= 90;
       const isFlankedNormalReturn =
         Boolean(prev && !prev.isAbnormal) &&
         daysToNext !== null &&
         daysToNext <= 180;
 
+      const nextMetric = series[i + 1];
+      const comparableUnits =
+        curr.unit === nextMetric.unit || (!curr.unit && !nextMetric.unit);
       const sharpNumericDrop =
+        comparableUnits &&
         curr.numeric !== undefined &&
-        next.numeric !== undefined &&
-        next.numeric > 0 &&
-        curr.numeric / next.numeric >= 1.5;
+        nextMetric.numeric !== undefined &&
+        nextMetric.numeric > 0 &&
+        curr.numeric / nextMetric.numeric >= 1.5;
 
       const highSpikeBetweenNormal =
         (isShortReturnNormal && (sharpNumericDrop || curr.numeric === undefined)) ||
@@ -1169,7 +1227,13 @@ export function auditProfileAnomalies(
       ? sanitizeOcrPatientName(rawPatientName) || rawPatientName.trim()
       : undefined;
 
-    if (typeof evt.reviewedAt === 'string' && evt.reviewedAt.trim()) {
+    const hasNewSourceReview =
+      evt.needsReview === true &&
+      typeof evt.reviewNote === 'string' &&
+      /(?:nguồn OCR|nextFollowUp hiện có|ngày dự kiến trả kết quả OCR|trước đây lưu trong nextFollowUp|sinh hiệu .+ khác giá trị đã trích xuất)/i.test(
+        evt.reviewNote,
+      );
+    if (typeof evt.reviewedAt === 'string' && evt.reviewedAt.trim() && !hasNewSourceReview) {
       const strippedPhysicalExam = evt.physicalExam
         ? (() => {
             const { needsReview: _nr, reviewNote: _rn, ...rest } = evt.physicalExam;
@@ -1471,8 +1535,14 @@ function collectClinicalPendingItems(chronologicalTimeline: HealthEvent[]): stri
   const seen = new Set<string>();
   const pushUnique = (text: string) => {
     const clean = text.replace(/\s+/g, ' ').trim();
-    if (!clean || seen.has(clean.toLowerCase())) return;
-    seen.add(clean.toLowerCase());
+    const key = removeVietnameseAccents(clean)
+      .toLowerCase()
+      .replace(/^theo doi tu \d{1,2}[/-]\d{1,2}[/-]\d{4}:\s*/, '')
+      .replace(/[.,;:!?()[\]{}"']/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!clean || !key || seen.has(key)) return;
+    seen.add(key);
     items.push(clean);
   };
 
@@ -1494,21 +1564,35 @@ function collectClinicalPendingItems(chronologicalTimeline: HealthEvent[]): stri
       .filter(Boolean)
       .join(' ');
 
-    if (/chờ\s*(?:kết\s*quả|kq)\s*(?:giải\s*phẫu\s*bệnh|sinh\s*thiết|tế\s*bào|hpv|mô\s*bệnh\s*học|xét\s*nghiệm)|chưa\s*có\s*kết\s*quả\s*(?:giải\s*phẫu\s*bệnh|sinh\s*thiết)/i.test(combinedClinicalText)) {
-      const hasFollowUpPathology = laterEvents.some((later) => {
-        const laterText = [
-          later.title,
-          later.notes,
-          ...(later.diagnoses || []),
-          ...(later.extractedData ? Object.values(later.extractedData).map((v) => String(v ?? '')) : []),
-        ]
-          .filter(Boolean)
-          .join(' ');
-        return (
-          /(?:giải\s*phẫu\s*bệnh|sinh\s*thiết|mô\s*bệnh\s*học)/i.test(laterText) &&
-          !/chờ\s*(?:kết\s*quả|kq)|chưa\s*có\s*kết\s*quả/i.test(laterText)
-        );
-      });
+    const hasFollowUpPathology = laterEvents.some((later) => {
+      const laterText = [
+        later.title,
+        later.notes,
+        ...(later.diagnoses || []),
+        ...(later.extractedData ? Object.values(later.extractedData).map((v) => String(v ?? '')) : []),
+      ]
+        .filter(Boolean)
+        .join(' ');
+      return (
+        /(?:giải\s*phẫu\s*bệnh|sinh\s*thiết|mô\s*bệnh\s*học)/i.test(laterText) &&
+        !/chờ\s*(?:kết\s*quả|kq)|chưa\s*có\s*kết\s*quả/i.test(laterText)
+      );
+    });
+
+    if (
+      evt.expectedResultDate &&
+      !hasFollowUpPathology
+    ) {
+      const description = evt.expectedResultDescription || 'Kết quả cần theo dõi';
+      pushUnique(`${description} dự kiến ${formatDateVN(evt.expectedResultDate)}.`);
+    }
+
+    if (
+      !evt.expectedResultDate &&
+      /chờ\s*(?:kết\s*quả|kq)\s*(?:giải\s*phẫu\s*bệnh|sinh\s*thiết|tế\s*bào|hpv|mô\s*bệnh\s*học|xét\s*nghiệm)|chưa\s*có\s*kết\s*quả\s*(?:giải\s*phẫu\s*bệnh|sinh\s*thiết)/i.test(
+        combinedClinicalText,
+      )
+    ) {
       if (!hasFollowUpPathology) {
         pushUnique(`Chờ đối chiếu kết quả giải phẫu bệnh/sinh thiết từ sự kiện ngày ${dateLabel} (${evt.title}).`);
       }
@@ -1540,6 +1624,7 @@ function collectClinicalPendingItems(chronologicalTimeline: HealthEvent[]): stri
 
       const mentionsHba1c = /hba1c/i.test(sentence);
       const mentionsHbsab = /hbsab|viêm\s*gan\s*b/i.test(sentence);
+      if (!mentionsHba1c && !mentionsHbsab) continue;
       const fulfilledLater = laterEvents.some((later) => {
         if (mentionsHba1c) {
           return (later.metrics || []).some((m) => getHealthMetricStandardKey(m) === 'HBA1C');
@@ -1553,7 +1638,7 @@ function collectClinicalPendingItems(chronologicalTimeline: HealthEvent[]): stri
         return false;
       });
 
-      if (!fulfilledLater && (mentionsHba1c || mentionsHbsab || laterEvents.length === 0)) {
+      if (!fulfilledLater) {
         pushUnique(`Theo dõi từ ${dateLabel}: ${sentence}`);
       }
     }
@@ -1708,6 +1793,7 @@ export function summarizeTimeline(
 
   // Chọn lịch tái khám hợp lệ theo trình tự thời gian (không giữ lịch cũ đã có các đợt khám sau vượt qua)
   const latestEventDateIso = latest?.date || '';
+  const todayIso = new Date().toISOString().slice(0, 10);
   const followUp = [...chronologicalTimeline]
     .reverse()
     .map((event) => ({
@@ -1718,12 +1804,14 @@ export function summarizeTimeline(
       if (!candidate.nextFollowUp) return false;
       const parsedFollowUp = parseFlexibleDateParts(candidate.nextFollowUp);
       if (parsedFollowUp.iso && latestEventDateIso) {
+        if (parsedFollowUp.iso < todayIso) return false;
         // Nếu đã có sự kiện khám xảy ra sau ngày hẹn (và sau ngày đặt hẹn), mốc hẹn cũ đã qua thời hiệu
         if (latestEventDateIso > parsedFollowUp.iso && latestEventDateIso > candidate.eventDate) {
           return false;
         }
         return true;
       }
+      if (parsedFollowUp.iso && parsedFollowUp.iso < todayIso) return false;
       // Chuỗi tương đối (VD "Sau 3 tháng") chỉ hợp lệ nếu đến từ lần khám mới nhất
       return !latestEventDateIso || !candidate.eventDate || candidate.eventDate >= latestEventDateIso;
     })?.nextFollowUp;
@@ -1777,6 +1865,12 @@ function sanitizeTimelineEvent(raw: any): HealthEvent | null {
           ? raw.physicalExam.bp_mmHg.trim()
           : undefined,
         pulse_bpm: typeof raw.physicalExam.pulse_bpm === 'number' ? raw.physicalExam.pulse_bpm : undefined,
+        temperature_c: typeof raw.physicalExam.temperature_c === 'number' ? raw.physicalExam.temperature_c : undefined,
+        spo2_percent: typeof raw.physicalExam.spo2_percent === 'number' ? raw.physicalExam.spo2_percent : undefined,
+        respiratory_rate_per_min:
+          typeof raw.physicalExam.respiratory_rate_per_min === 'number'
+            ? raw.physicalExam.respiratory_rate_per_min
+            : undefined,
         classification: typeof raw.physicalExam.classification === 'string' && raw.physicalExam.classification.trim()
           ? raw.physicalExam.classification.trim()
           : undefined,
@@ -1811,6 +1905,7 @@ function sanitizeTimelineEvent(raw: any): HealthEvent | null {
   const additionalSources = Array.isArray(raw.additionalSources)
     ? raw.additionalSources.flatMap((item: any) => {
         if (!isJsonRecord(item) || !isNonEmptyString(item.driveFileId)) return [];
+        if (String(item.driveFileId) === String(raw.sourceFileId || 'legacy_source')) return [];
         return [{
           driveFileId: String(item.driveFileId),
           fileName:
@@ -1836,6 +1931,22 @@ function sanitizeTimelineEvent(raw: any): HealthEvent | null {
         bloodPressure: typeof raw.vitals.bloodPressure === 'string' && raw.vitals.bloodPressure.trim() ? raw.vitals.bloodPressure.trim() : null,
         heightCm: typeof raw.vitals.heightCm === 'number' && Number.isFinite(raw.vitals.heightCm) ? raw.vitals.heightCm : null,
         weightKg: typeof raw.vitals.weightKg === 'number' && Number.isFinite(raw.vitals.weightKg) ? raw.vitals.weightKg : null,
+        ...(typeof raw.vitals.pulseBpm === 'number' && Number.isFinite(raw.vitals.pulseBpm)
+          ? { pulseBpm: raw.vitals.pulseBpm }
+          : {}),
+        ...(typeof raw.vitals.bmi === 'number' && Number.isFinite(raw.vitals.bmi)
+          ? { bmi: raw.vitals.bmi }
+          : {}),
+        ...(typeof raw.vitals.temperatureC === 'number' && Number.isFinite(raw.vitals.temperatureC)
+          ? { temperatureC: raw.vitals.temperatureC }
+          : {}),
+        ...(typeof raw.vitals.spo2Percent === 'number' && Number.isFinite(raw.vitals.spo2Percent)
+          ? { spo2Percent: raw.vitals.spo2Percent }
+          : {}),
+        ...(typeof raw.vitals.respiratoryRatePerMin === 'number' &&
+        Number.isFinite(raw.vitals.respiratoryRatePerMin)
+          ? { respiratoryRatePerMin: raw.vitals.respiratoryRatePerMin }
+          : {}),
       }
     : undefined;
   const recommendations = Array.isArray(raw.recommendations)
@@ -1869,6 +1980,10 @@ function sanitizeTimelineEvent(raw: any): HealthEvent | null {
     ...(recommendations && recommendations.length > 0 ? { recommendations } : {}),
     advice: raw.advice ? String(raw.advice) : undefined,
     nextFollowUp: raw.nextFollowUp ? String(raw.nextFollowUp) : undefined,
+    expectedResultDate: raw.expectedResultDate ? String(raw.expectedResultDate) : undefined,
+    expectedResultDescription: raw.expectedResultDescription
+      ? String(raw.expectedResultDescription).trim()
+      : undefined,
     notes: raw.notes ? String(raw.notes) : undefined,
     patientName: cleanedPatientName,
     patientBirthDate: raw.patientBirthDate ? String(raw.patientBirthDate) : undefined,
@@ -1953,6 +2068,334 @@ function sanitizeHealthSource(raw: any): HealthSource | null {
   };
 }
 
+interface RecoveredVitals {
+  bloodPressure?: string;
+  heightCm?: number;
+  weightKg?: number;
+  pulseBpm?: number;
+  bmi?: number;
+  temperatureC?: number;
+  spo2Percent?: number;
+  respiratoryRatePerMin?: number;
+}
+
+function extractLabeledNumber(
+  text: string,
+  labelPattern: string,
+  valuePattern = '\\d{1,3}(?:[.,]\\d+)?',
+): number | undefined {
+  const match = text.match(new RegExp(`(?:^|[^a-z])(?:${labelPattern})\\s*[:=\\-]?\\s*(${valuePattern})`, 'i'));
+  if (!match) return undefined;
+  const value = Number(match[1].replace(',', '.'));
+  return Number.isFinite(value) ? value : undefined;
+}
+
+function extractSourceVitals(text: string): RecoveredVitals {
+  const normalized = removeVietnameseAccents(text).toLowerCase().replace(/\r/g, '\n');
+  const result: RecoveredVitals = {};
+  const bpMatch = normalized.match(
+    /(?:^|[^a-z])(?:huyet ap|blood pressure|bp)\s*[:=]?\s*(\d{2,3})\s*[/-]\s*(\d{2,3})/i,
+  );
+  if (bpMatch) result.bloodPressure = `${bpMatch[1]}/${bpMatch[2]}`;
+
+  const heightCm = extractLabeledNumber(normalized, 'chieu cao|height');
+  if (heightCm !== undefined && heightCm >= 50 && heightCm <= 250) result.heightCm = heightCm;
+  const weightKg = extractLabeledNumber(normalized, 'can nang|weight');
+  if (weightKg !== undefined && weightKg >= 2 && weightKg <= 300) result.weightKg = weightKg;
+  const pulseBpm = extractLabeledNumber(normalized, 'mach|pulse');
+  if (pulseBpm !== undefined && pulseBpm >= 25 && pulseBpm <= 250) result.pulseBpm = pulseBpm;
+  const bmi = extractLabeledNumber(normalized, 'bmi|chi so khoi co the');
+  if (bmi !== undefined && bmi >= 5 && bmi <= 100) result.bmi = bmi;
+  const temperatureC = extractLabeledNumber(normalized, 'nhiet do|temperature');
+  if (temperatureC !== undefined && temperatureC >= 30 && temperatureC <= 45) {
+    result.temperatureC = temperatureC;
+  }
+  const spo2Percent = extractLabeledNumber(normalized, 'spo\\s*2|do bao hoa oxy|oxygen saturation');
+  if (spo2Percent !== undefined && spo2Percent >= 50 && spo2Percent <= 100) {
+    result.spo2Percent = spo2Percent;
+  }
+  const respiratoryRatePerMin = extractLabeledNumber(normalized, 'nhip tho|respiratory rate');
+  if (respiratoryRatePerMin !== undefined && respiratoryRatePerMin >= 4 && respiratoryRatePerMin <= 80) {
+    result.respiratoryRatePerMin = respiratoryRatePerMin;
+  }
+  return result;
+}
+
+function normalizeSourceDate(rawDate: string): string | undefined {
+  return parseFlexibleDateParts(rawDate).iso;
+}
+
+function reconcileTimelineWithSourceIndexes(
+  timeline: HealthEvent[],
+  sources: HealthSource[],
+  memberId: string,
+): { timeline: HealthEvent[]; changed: boolean } {
+  let changed = false;
+  const reconciledTimeline = timeline.map((event) => {
+    const linkedIds = new Set([
+      event.sourceFileId,
+      ...(event.additionalSources || []).map((source) => source.driveFileId),
+      ...sources.flatMap((source) =>
+        source.sourceContributions
+          ?.filter((contribution) => contribution.mergedIntoEventId === event.id)
+          .map((contribution) => contribution.sourceDriveFileId || '') || [],
+      ),
+    ]);
+    const relatedSources = sources.filter(
+      (source) =>
+        (!source.relocatedToMemberId || source.relocatedToMemberId === memberId) &&
+        (linkedIds.has(source.driveFileId) ||
+          Boolean(source.mergedIntoFileId && linkedIds.has(source.mergedIntoFileId))),
+    );
+    if (relatedSources.length === 0) return event;
+
+    const sourceTexts = relatedSources
+      .filter((source) => source.status === 'processed')
+      .flatMap((source) => source.contentIndexPages || []);
+    const sourceText = sourceTexts.join('\n');
+    const recoveredByField: Partial<Record<keyof RecoveredVitals, Array<{ value: string | number; source: string }>>> = {};
+    for (const source of relatedSources) {
+      if (source.status !== 'processed') continue;
+      const vitals = extractSourceVitals((source.contentIndexPages || []).join('\n'));
+      for (const [field, value] of Object.entries(vitals) as Array<[keyof RecoveredVitals, string | number]>) {
+        const values = recoveredByField[field] || [];
+        values.push({ value, source: source.fileName });
+        recoveredByField[field] = values;
+      }
+    }
+
+    const appointmentDates = new Set<string>();
+    const resultDates = new Map<string, Set<string>>();
+    const normalizedSourceText = removeVietnameseAccents(sourceText).toLowerCase();
+    const appointmentPattern =
+      /(?:tai kham|hen kham|hen tai kham|revisit appointment)[^0-9]{0,50}(\d{1,2}[/-]\d{1,2}[/-]\d{4})/g;
+    let dateMatch: RegExpExecArray | null;
+    while ((dateMatch = appointmentPattern.exec(normalizedSourceText))) {
+      const date = normalizeSourceDate(dateMatch[1]);
+      if (date) appointmentDates.add(date);
+    }
+    const resultPattern =
+      /(?:ket qua\s+)?(giai phau benh|sinh thiet|mo benh hoc|te bao hoc)[\s\S]{0,100}?(?:du kien|expected)[\s\S]{0,60}?(\d{1,2}[/-]\d{1,2}[/-]\d{4})/g;
+    while ((dateMatch = resultPattern.exec(normalizedSourceText))) {
+      const date = normalizeSourceDate(dateMatch[2]);
+      if (!date) continue;
+      const label = /sinh thiet/.test(dateMatch[1])
+        ? 'Kết quả sinh thiết'
+        : /te bao hoc/.test(dateMatch[1])
+          ? 'Kết quả tế bào học'
+          : 'Kết quả giải phẫu bệnh';
+      const labels = resultDates.get(date) || new Set<string>();
+      labels.add(label);
+      resultDates.set(date, labels);
+    }
+
+    const nextVitals = event.vitals
+      ? { ...event.vitals }
+      : { bloodPressure: null, heightCm: null, weightKg: null };
+    const nextPhysicalExam = event.physicalExam ? { ...event.physicalExam } : {};
+    const reviewNotes: string[] = [];
+    const numericTolerance: Partial<Record<keyof RecoveredVitals, number>> = {
+      heightCm: 1,
+      weightKg: 1,
+      pulseBpm: 5,
+      bmi: 1,
+      temperatureC: 0.3,
+      spo2Percent: 2,
+      respiratoryRatePerMin: 2,
+    };
+    for (const [field, candidates] of Object.entries(recoveredByField) as Array<
+      [keyof RecoveredVitals, Array<{ value: string | number; source: string }>]
+    >) {
+      const uniqueValues = new Map<string, { value: string | number; source: string }>();
+      for (const candidate of candidates) uniqueValues.set(String(candidate.value), candidate);
+      if (uniqueValues.size > 1) {
+        reviewNotes.push(
+          `Nguồn OCR bổ sung ghi nhận nhiều giá trị khác nhau cho sinh hiệu ${field} (${[...uniqueValues.values()]
+            .map((item) => `${item.value} – ${item.source}`)
+            .join('; ')}); cần đối chiếu.`,
+        );
+        continue;
+      }
+      const candidate = [...uniqueValues.values()][0];
+      if (!candidate) continue;
+
+      const physicalValue =
+        field === 'bloodPressure'
+          ? nextPhysicalExam.bp_mmHg
+          : field === 'heightCm'
+            ? nextPhysicalExam.height_cm
+            : field === 'weightKg'
+              ? nextPhysicalExam.weight_kg
+              : field === 'pulseBpm'
+                ? nextPhysicalExam.pulse_bpm
+                : field === 'bmi'
+                  ? nextPhysicalExam.bmi
+                  : field === 'temperatureC'
+                    ? nextPhysicalExam.temperature_c
+                    : field === 'spo2Percent'
+                      ? nextPhysicalExam.spo2_percent
+                      : nextPhysicalExam.respiratory_rate_per_min;
+      const snapshotValue =
+        field === 'bloodPressure'
+          ? nextVitals.bloodPressure
+          : field === 'heightCm'
+            ? nextVitals.heightCm
+            : field === 'weightKg'
+              ? nextVitals.weightKg
+              : field === 'pulseBpm'
+                ? nextVitals.pulseBpm
+                : field === 'bmi'
+                  ? nextVitals.bmi
+                  : field === 'temperatureC'
+                    ? nextVitals.temperatureC
+                    : field === 'spo2Percent'
+                      ? nextVitals.spo2Percent
+                      : nextVitals.respiratoryRatePerMin;
+      const existingValue = physicalValue ?? snapshotValue;
+      const differs =
+        existingValue !== undefined &&
+        existingValue !== null &&
+        (field === 'bloodPressure'
+          ? String(existingValue).replace(/\s/g, '') !== String(candidate.value).replace(/\s/g, '')
+          : Math.abs(Number(existingValue) - Number(candidate.value)) >
+            (numericTolerance[field] || 0));
+      if (differs) {
+        reviewNotes.push(
+          `Sinh hiệu ${field} trong nguồn ${candidate.source} (${candidate.value}) khác giá trị đã trích xuất (${existingValue}); cần đối chiếu.`,
+        );
+        continue;
+      }
+
+      if (field === 'bloodPressure') {
+        if (!nextPhysicalExam.bp_mmHg) nextPhysicalExam.bp_mmHg = String(candidate.value);
+        if (!nextVitals.bloodPressure) nextVitals.bloodPressure = String(candidate.value);
+      } else {
+        const numericValue = Number(candidate.value);
+        if (field === 'heightCm') {
+          if (nextPhysicalExam.height_cm === undefined) nextPhysicalExam.height_cm = numericValue;
+          if (nextVitals.heightCm === null) nextVitals.heightCm = numericValue;
+        } else if (field === 'weightKg') {
+          if (nextPhysicalExam.weight_kg === undefined) nextPhysicalExam.weight_kg = numericValue;
+          if (nextVitals.weightKg === null) nextVitals.weightKg = numericValue;
+        } else if (field === 'pulseBpm') {
+          if (nextPhysicalExam.pulse_bpm === undefined) nextPhysicalExam.pulse_bpm = numericValue;
+          if (nextVitals.pulseBpm == null) nextVitals.pulseBpm = numericValue;
+        } else if (field === 'bmi') {
+          if (nextPhysicalExam.bmi === undefined) nextPhysicalExam.bmi = numericValue;
+          if (nextVitals.bmi == null) nextVitals.bmi = numericValue;
+        } else if (field === 'temperatureC') {
+          if (nextPhysicalExam.temperature_c === undefined) nextPhysicalExam.temperature_c = numericValue;
+          if (nextVitals.temperatureC == null) nextVitals.temperatureC = numericValue;
+        } else if (field === 'spo2Percent') {
+          if (nextPhysicalExam.spo2_percent === undefined) nextPhysicalExam.spo2_percent = numericValue;
+          if (nextVitals.spo2Percent == null) nextVitals.spo2Percent = numericValue;
+        } else {
+          if (nextPhysicalExam.respiratory_rate_per_min === undefined) {
+            nextPhysicalExam.respiratory_rate_per_min = numericValue;
+          }
+          if (nextVitals.respiratoryRatePerMin == null) {
+            nextVitals.respiratoryRatePerMin = numericValue;
+          }
+        }
+      }
+    }
+
+    const originalNextFollowUp = event.nextFollowUp;
+    let nextFollowUp = event.nextFollowUp;
+    if (appointmentDates.size === 1) {
+      const explicitAppointment = [...appointmentDates][0];
+      if (nextFollowUp !== explicitAppointment) {
+        if (nextFollowUp) {
+          reviewNotes.push(
+            `Mốc nextFollowUp hiện có (${nextFollowUp}) khác ngày được gắn nhãn "Tái khám" trên nguồn (${explicitAppointment}); đã ưu tiên ngày có nhãn rõ.`,
+          );
+        }
+        nextFollowUp = explicitAppointment;
+      }
+    } else if (appointmentDates.size > 1) {
+      reviewNotes.push(
+        `Nguồn OCR có nhiều ngày tái khám khác nhau (${[...appointmentDates].join(', ')}); cần đối chiếu.`,
+      );
+    }
+
+    let expectedResultDate = event.expectedResultDate;
+    let expectedResultDescription = event.expectedResultDescription;
+    if (resultDates.size === 1) {
+      const [date, labels] = [...resultDates.entries()][0];
+      if (expectedResultDate && expectedResultDate !== date) {
+        reviewNotes.push(
+          `Ngày dự kiến trả kết quả OCR (${expectedResultDate}) khác ngày được ghi rõ trên nguồn (${date}); đã ưu tiên ngày trên nguồn.`,
+        );
+      }
+      expectedResultDate = date;
+      expectedResultDescription = [...labels].join(' và ');
+    } else if (resultDates.size > 1) {
+      reviewNotes.push(
+        `Nguồn OCR ghi nhiều ngày dự kiến trả kết quả (${[...resultDates.keys()].join(', ')}); cần đối chiếu.`,
+      );
+    }
+
+    if (nextFollowUp && expectedResultDate && nextFollowUp === expectedResultDate) {
+      const isExplicitAppointment =
+        appointmentDates.size === 1 && [...appointmentDates][0] === nextFollowUp;
+      if (!isExplicitAppointment) {
+        reviewNotes.push(
+          `Ngày ${nextFollowUp} được ghi riêng là ngày dự kiến trả ${expectedResultDescription || 'kết quả'}, không phải ngày tái khám.`,
+        );
+        nextFollowUp = appointmentDates.size === 1 ? [...appointmentDates][0] : undefined;
+      }
+    }
+    if (
+      originalNextFollowUp &&
+      expectedResultDate &&
+      normalizeSourceDate(originalNextFollowUp) === expectedResultDate &&
+      appointmentDates.size === 1 &&
+      originalNextFollowUp !== nextFollowUp
+    ) {
+      reviewNotes.push(
+        `Mốc ${originalNextFollowUp} trước đây lưu trong nextFollowUp khớp ngày dự kiến trả ${expectedResultDescription || 'kết quả'}; đã tách thành ngày kết quả, không phải ngày tái khám.`,
+      );
+    }
+
+    const recoveredAny =
+      JSON.stringify(nextVitals) !== JSON.stringify(event.vitals || { bloodPressure: null, heightCm: null, weightKg: null }) ||
+      JSON.stringify(nextPhysicalExam) !== JSON.stringify(event.physicalExam || {}) ||
+      nextFollowUp !== event.nextFollowUp ||
+      expectedResultDate !== event.expectedResultDate ||
+      expectedResultDescription !== event.expectedResultDescription;
+    if (!recoveredAny && reviewNotes.length === 0) return event;
+
+    changed = true;
+    const linkedSources = new Map(
+      (event.additionalSources || []).map((source) => [source.driveFileId, source]),
+    );
+    for (const source of relatedSources) {
+      if (source.driveFileId !== event.sourceFileId) {
+        linkedSources.set(source.driveFileId, {
+          driveFileId: source.driveFileId,
+          fileName: source.fileName,
+        });
+      }
+    }
+    const reviewNote = [...new Set([event.reviewNote, ...reviewNotes].filter(Boolean))].join(' ');
+    return {
+      ...event,
+      ...(Object.keys(nextPhysicalExam).length > 0 ? { physicalExam: nextPhysicalExam } : {}),
+      ...(Object.values(nextVitals).some((value) => value !== null && value !== undefined)
+        ? { vitals: nextVitals }
+        : event.vitals
+          ? { vitals: nextVitals }
+          : {}),
+      ...(linkedSources.size > 0 ? { additionalSources: [...linkedSources.values()] } : {}),
+      ...(nextFollowUp ? { nextFollowUp } : {}),
+      ...(expectedResultDate ? { expectedResultDate } : {}),
+      ...(expectedResultDescription ? { expectedResultDescription } : {}),
+      ...(reviewNotes.length > 0 ? { needsReview: true, reviewNote } : {}),
+    };
+  });
+  return { timeline: reconciledTimeline, changed };
+}
+
 export function parseHealthProfile(value: unknown, member: FamilyMember): HealthProfile {
   if (!value || typeof value !== 'object') throw new Error('Tệp hồ sơ trên Drive không phải JSON hợp lệ.');
   const data = value as any;
@@ -2004,7 +2447,8 @@ export function parseHealthProfile(value: unknown, member: FamilyMember): Health
   );
 
   const normalizedMember: FamilyMember = { ...(data.member || member), ...member };
-  const auditedTimeline = auditProfileAnomalies(timeline, normalizedMember);
+  const reconciledTimeline = reconcileTimelineWithSourceIndexes(timeline, sources, normalizedMember.id);
+  const auditedTimeline = auditProfileAnomalies(reconciledTimeline.timeline, normalizedMember);
   const normalizedSourcesResult = normalizeProfileSources(
     sources,
     normalizedMember.id,
@@ -2021,7 +2465,11 @@ export function parseHealthProfile(value: unknown, member: FamilyMember): Health
     schemaVersion: 2,
     member: normalizedMember,
     timeline: auditedTimeline,
-    ...(typeof data.timelineUpdatedAt === 'string' ? { timelineUpdatedAt: data.timelineUpdatedAt } : {}),
+    ...(reconciledTimeline.changed
+      ? { timelineUpdatedAt: new Date().toISOString() }
+      : typeof data.timelineUpdatedAt === 'string'
+        ? { timelineUpdatedAt: data.timelineUpdatedAt }
+        : {}),
     sources: normalizedSourcesResult.sources,
     ...(deletedEvents.length > 0 ? { deletedEvents } : {}),
     ...(normalizedSourcesResult.deletedSources.length > 0
@@ -2049,7 +2497,18 @@ export function parseHealthProfile(value: unknown, member: FamilyMember): Health
   return {
     ...normalized,
     summary: {
-      ...summarizeTimeline(normalized.timeline, normalized.summary?.narrative, normalizedMember),
+      ...summarizeTimeline(
+        normalized.timeline,
+        reconciledTimeline.changed ? undefined : normalized.summary?.narrative,
+        normalizedMember,
+      ),
+      ...(!reconciledTimeline.changed && typeof normalized.summary?.narrativeUpdatedAt === 'string'
+        ? { narrativeUpdatedAt: normalized.summary.narrativeUpdatedAt }
+        : {}),
+      ...(!reconciledTimeline.changed &&
+      typeof normalized.summary?.narrativeSourceFingerprint === 'string'
+        ? { narrativeSourceFingerprint: normalized.summary.narrativeSourceFingerprint }
+        : {}),
       ...(cycleSummary ? { menstrualCycleSummary: cycleSummary } : {}),
     },
   };
@@ -2057,6 +2516,37 @@ export function parseHealthProfile(value: unknown, member: FamilyMember): Health
 
 export function isJsonRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+export function isNarrativeSummaryCurrent(
+  profile: Pick<HealthProfile, 'member' | 'summary' | 'timeline' | 'timelineUpdatedAt' | 'medicalHistory' | 'cycles'>,
+  member: FamilyMember = profile.member,
+): boolean {
+  const narrative = profile.summary?.narrative?.trim();
+  const narrativeUpdatedAt = profile.summary?.narrativeUpdatedAt;
+  if (!narrative || !narrativeUpdatedAt || !Number.isFinite(Date.parse(narrativeUpdatedAt))) {
+    return false;
+  }
+  const sourceFingerprint = profile.summary?.narrativeSourceFingerprint;
+  if (
+    !sourceFingerprint ||
+    sourceFingerprint !== createNarrativeSummarySourceFingerprint(member, profile)
+  ) {
+    return false;
+  }
+
+  const latestTimelineUpdate = profile.timeline.reduce((latest, event) => {
+    const recordedAt = Date.parse(event.recordedAt);
+    return Number.isFinite(recordedAt) ? Math.max(latest, recordedAt) : latest;
+  }, 0);
+  const explicitTimelineUpdate = profile.timelineUpdatedAt
+    ? Date.parse(profile.timelineUpdatedAt)
+    : Number.NaN;
+  const latestDataUpdate = Number.isFinite(explicitTimelineUpdate)
+    ? Math.max(latestTimelineUpdate, explicitTimelineUpdate)
+    : latestTimelineUpdate;
+
+  return Date.parse(narrativeUpdatedAt) >= latestDataUpdate;
 }
 
 export function mergeDuplicateMemberProfiles(

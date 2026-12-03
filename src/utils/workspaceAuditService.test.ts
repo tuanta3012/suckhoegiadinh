@@ -70,6 +70,51 @@ describe('cleanupWorkspaceDuplicates', () => {
     expect(deleteFile).not.toHaveBeenCalled();
   });
 
+  it('retains a supplementary vitals image when document and structured containment are unknown', async () => {
+    const rawFiles: DriveFile[] = [
+      { id: 'file-1', name: 'checkup.pdf', mimeType: 'application/pdf', createdTime: '2026-03-10', size: '100', md5Checksum: 'a'.repeat(32) },
+      { id: 'file-2', name: 'vitals.jpg', mimeType: 'image/jpeg', createdTime: '2026-03-10', size: '80', md5Checksum: 'b'.repeat(32) },
+    ];
+    const profile = createProfile([
+      {
+        ...makeSource('file-1'),
+        fileName: 'checkup.pdf',
+        contentIndexComplete: true,
+        contentIndexPages: ['Hồ sơ khám sức khỏe tổng quát. Xét nghiệm glucose và cholesterol trong giới hạn tham chiếu.'],
+      },
+      {
+        ...makeSource('file-2'),
+        fileName: 'vitals.jpg',
+        mimeType: 'image/jpeg',
+        contentIndexComplete: true,
+        contentIndexPages: ['Đo sinh hiệu: huyết áp 115/75, mạch 72 lần/phút, SpO2 98%.'],
+      },
+    ]);
+    profile.timeline[0].sourceFileName = 'checkup.pdf';
+    profile.timeline[0].metrics = [{ name: 'Glucose', standardKey: 'GLUCOSE', value: 5.2, unit: 'mmol/L' }];
+    profile.timeline[0].additionalSources = [{ driveFileId: 'file-2', fileName: 'vitals.jpg' }];
+    profile.timeline.push({
+      ...profile.timeline[0],
+      id: 'event-vitals',
+      sourceFileId: 'file-2',
+      sourceFileName: 'vitals.jpg',
+      additionalSources: undefined,
+      metrics: [],
+      physicalExam: { bp_mmHg: '115/75', pulse_bpm: 72, spo2_percent: 98 },
+    });
+    const deleteFile = vi.fn();
+
+    await cleanupWorkspaceDuplicates(
+      workspace,
+      async () => profile,
+      async (_fileId, value) => value,
+      async () => rawFiles,
+      deleteFile,
+    );
+
+    expect(deleteFile).not.toHaveBeenCalled();
+  });
+
   it('trashes exact checksum duplicates only after the canonical OCR result is saved', async () => {
     const rawFiles: DriveFile[] = [
       { id: 'file-1', name: 'report.pdf', mimeType: 'application/pdf', createdTime: '2026-03-10', size: '100', md5Checksum: 'a'.repeat(32) },
@@ -230,9 +275,7 @@ describe('cleanupWorkspaceDuplicates', () => {
     expect(savedProfile.timeline[0].type).toBe('comprehensive_exam');
     expect(savedProfile.timeline[0].title).toBe('Hồ sơ sức khỏe định kỳ năm 2026');
     expect(savedProfile.timeline[0].date).toBe('2026-06-11');
-    expect(savedProfile.timeline[0].additionalSources?.map((s) => s.driveFileId)).toEqual(
-      expect.arrayContaining(['file-checkup', 'file-lab']),
-    );
+    expect(savedProfile.timeline[0].additionalSources?.map((s) => s.driveFileId)).toEqual(['file-lab']);
     expect(savedProfile.sources.find((s) => s.driveFileId === 'file-lab')?.rawDeletedAt).toBeTruthy();
   });
 

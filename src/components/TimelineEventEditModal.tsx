@@ -376,6 +376,15 @@ export function TimelineEventEditModal({
       ...(nextBmi !== undefined ? { bmi: nextBmi } : {}),
       ...(nextBp ? { bp_mmHg: nextBp } : {}),
       ...(nextPulseBpm !== undefined ? { pulse_bpm: nextPulseBpm } : {}),
+      ...(event.physicalExam?.temperature_c !== undefined
+        ? { temperature_c: event.physicalExam.temperature_c }
+        : {}),
+      ...(event.physicalExam?.spo2_percent !== undefined
+        ? { spo2_percent: event.physicalExam.spo2_percent }
+        : {}),
+      ...(event.physicalExam?.respiratory_rate_per_min !== undefined
+        ? { respiratory_rate_per_min: event.physicalExam.respiratory_rate_per_min }
+        : {}),
       ...(event.physicalExam?.classification
         ? { classification: event.physicalExam.classification }
         : {}),
@@ -383,12 +392,28 @@ export function TimelineEventEditModal({
     const nextPhysicalExam =
       Object.keys(nextPhysicalExamCandidate).length > 0 ? nextPhysicalExamCandidate : undefined;
 
-    const hasAnyVital = Boolean(nextBp || nextHeightCm !== undefined || nextWeightKg !== undefined);
+    const hasAnyVital = Boolean(
+      nextBp ||
+        nextHeightCm !== undefined ||
+        nextWeightKg !== undefined ||
+        event.vitals?.pulseBpm != null ||
+        event.vitals?.bmi != null ||
+        event.vitals?.temperatureC != null ||
+        event.vitals?.spo2Percent != null ||
+        event.vitals?.respiratoryRatePerMin != null,
+    );
     const nextVitals: VitalsSnapshot | undefined = hasAnyVital
       ? {
           bloodPressure: nextBp ?? null,
           heightCm: nextHeightCm ?? null,
           weightKg: nextWeightKg ?? null,
+          ...(event.vitals?.pulseBpm != null ? { pulseBpm: event.vitals.pulseBpm } : {}),
+          ...(event.vitals?.bmi != null ? { bmi: event.vitals.bmi } : {}),
+          ...(event.vitals?.temperatureC != null ? { temperatureC: event.vitals.temperatureC } : {}),
+          ...(event.vitals?.spo2Percent != null ? { spo2Percent: event.vitals.spo2Percent } : {}),
+          ...(event.vitals?.respiratoryRatePerMin != null
+            ? { respiratoryRatePerMin: event.vitals.respiratoryRatePerMin }
+            : {}),
         }
       : undefined;
 

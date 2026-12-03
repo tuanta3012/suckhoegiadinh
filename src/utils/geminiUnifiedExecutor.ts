@@ -492,7 +492,7 @@ async function callGeminiSingleAttempt(
     }
     if (!config.thinkingConfig && (targetSdkModel.includes('gemini-4') || targetSdkModel.includes('gemini-3.8'))) {
       config.thinkingConfig = {
-        thinkingLevel: ThinkingLevel.LOW,
+        thinkingLevel: options.task === 'analysis' ? ThinkingLevel.HIGH : ThinkingLevel.LOW,
       };
     }
 
@@ -938,7 +938,7 @@ export async function executeGeminiStreamWithPool(
         if (options.systemInstruction) config.systemInstruction = options.systemInstruction;
         if (!config.thinkingConfig && (targetSdkModel.includes('gemini-4') || targetSdkModel.includes('gemini-3.8'))) {
           config.thinkingConfig = {
-            thinkingLevel: ThinkingLevel.LOW,
+            thinkingLevel: options.task === 'analysis' ? ThinkingLevel.HIGH : ThinkingLevel.LOW,
           };
         }
 

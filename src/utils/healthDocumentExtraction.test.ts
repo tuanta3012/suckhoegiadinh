@@ -332,6 +332,7 @@ describe('mergeExtractedBatches', () => {
       name: 'Trương Anh Tuấn',
       fileId: '26020379765',
     });
+
     expect(merged.labMetadata).toMatchObject({
       facility: 'Medical Diag Center',
       samplingTime: '2026-02-03 07:35',
@@ -387,6 +388,46 @@ describe('mergeExtractedBatches', () => {
     expect(byKey.get('VITAMIN_D')).toMatchObject({
       value: 26,
       needsAttention: true,
+    });
+  });
+
+  it('merges extended vitals and keeps result dates separate from appointment dates', () => {
+    const merged = mergeExtractedBatches([
+      {
+        firstPage: 1,
+        lastPage: 1,
+        extracted: {
+          nextFollowUp: '2026-12-03',
+          expectedResultDate: '2026-12-04',
+          expectedResultDescription: 'Kết quả giải phẫu bệnh',
+          vitals: {
+            blood_pressure: '115/75 mmHg',
+            height_cm: 158,
+            weight_kg: 66.6,
+            pulse_bpm: 72,
+            bmi: 26.7,
+            temperature_c: 36.5,
+            spo2_percent: 98,
+            respiratory_rate_per_min: 16,
+          },
+        },
+      },
+    ]);
+
+    expect(merged).toMatchObject({
+      nextFollowUp: '2026-12-03',
+      expectedResultDate: '2026-12-04',
+      expectedResultDescription: 'Kết quả giải phẫu bệnh',
+      physicalExam: {
+        bp_mmHg: '115/75 mmHg',
+        height_cm: 158,
+        weight_kg: 66.6,
+        pulse_bpm: 72,
+        bmi: 26.7,
+        temperature_c: 36.5,
+        spo2_percent: 98,
+        respiratory_rate_per_min: 16,
+      },
     });
   });
 

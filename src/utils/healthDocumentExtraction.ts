@@ -243,10 +243,22 @@ function normalizeVitalsSnapshot(raw: unknown): VitalsSnapshot | undefined {
   const bloodPressure = cleanOptionalString(raw.blood_pressure ?? raw.bloodPressure) || null;
   const heightCm = cleanOptionalNumber(raw.height_cm ?? raw.heightCm);
   const weightKg = cleanOptionalNumber(raw.weight_kg ?? raw.weightKg);
+  const pulseBpm = cleanOptionalNumber(raw.pulse_bpm ?? raw.pulseBpm);
+  const bmi = cleanOptionalNumber(raw.bmi);
+  const temperatureC = cleanOptionalNumber(raw.temperature_c ?? raw.temperatureC);
+  const spo2Percent = cleanOptionalNumber(raw.spo2_percent ?? raw.spo2Percent);
+  const respiratoryRatePerMin = cleanOptionalNumber(
+    raw.respiratory_rate_per_min ?? raw.respiratoryRatePerMin,
+  );
   return {
     bloodPressure,
     heightCm,
     weightKg,
+    ...(pulseBpm !== null ? { pulseBpm } : {}),
+    ...(bmi !== null ? { bmi } : {}),
+    ...(temperatureC !== null ? { temperatureC } : {}),
+    ...(spo2Percent !== null ? { spo2Percent } : {}),
+    ...(respiratoryRatePerMin !== null ? { respiratoryRatePerMin } : {}),
   };
 }
 
@@ -269,6 +281,14 @@ function cleanRecommendationsList(raw: unknown): string[] | undefined {
 export function cleanExtractedJson(value: unknown): JsonRecord {
   if (!isRecord(value)) throw new Error('Phản hồi Gemini không phải một JSON object.');
   const result = { ...value };
+  const expectedResultDate = cleanOptionalString(result.expectedResultDate ?? result.expected_result_date);
+  const expectedResultDescription = cleanOptionalString(
+    result.expectedResultDescription ?? result.expected_result_description,
+  );
+  delete result.expected_result_date;
+  delete result.expected_result_description;
+  if (expectedResultDate) result.expectedResultDate = expectedResultDate;
+  if (expectedResultDescription) result.expectedResultDescription = expectedResultDescription;
 
   if (Array.isArray(result.diagnoses)) {
     result.diagnoses = cleanAndDeduplicateDiagnoses(result.diagnoses.map(String));
@@ -340,13 +360,28 @@ export function cleanExtractedJson(value: unknown): JsonRecord {
     const hasNonNullVitals =
       normalizedVitals.bloodPressure !== null ||
       normalizedVitals.heightCm !== null ||
-      normalizedVitals.weightKg !== null;
-    if (hasNonNullVitals && (!isRecord(result.physicalExam) || Object.keys(result.physicalExam).length === 0)) {
-      result.physicalExam = {
-        ...(normalizedVitals.heightCm !== null ? { height_cm: normalizedVitals.heightCm } : {}),
-        ...(normalizedVitals.weightKg !== null ? { weight_kg: normalizedVitals.weightKg } : {}),
-        ...(normalizedVitals.bloodPressure !== null ? { bp_mmHg: normalizedVitals.bloodPressure } : {}),
-      };
+      normalizedVitals.weightKg !== null ||
+      normalizedVitals.pulseBpm != null ||
+      normalizedVitals.bmi != null ||
+      normalizedVitals.temperatureC != null ||
+      normalizedVitals.spo2Percent != null ||
+      normalizedVitals.respiratoryRatePerMin != null;
+    if (hasNonNullVitals) {
+      const exam = isRecord(result.physicalExam) ? { ...result.physicalExam } : {};
+      if (exam.height_cm === undefined && normalizedVitals.heightCm !== null) exam.height_cm = normalizedVitals.heightCm;
+      if (exam.weight_kg === undefined && normalizedVitals.weightKg !== null) exam.weight_kg = normalizedVitals.weightKg;
+      if (exam.bp_mmHg === undefined && normalizedVitals.bloodPressure !== null) exam.bp_mmHg = normalizedVitals.bloodPressure;
+      if (exam.pulse_bpm === undefined && normalizedVitals.pulseBpm != null) exam.pulse_bpm = normalizedVitals.pulseBpm;
+      if (exam.bmi === undefined && normalizedVitals.bmi != null) exam.bmi = normalizedVitals.bmi;
+      if (exam.temperature_c === undefined && normalizedVitals.temperatureC != null) exam.temperature_c = normalizedVitals.temperatureC;
+      if (exam.spo2_percent === undefined && normalizedVitals.spo2Percent != null) exam.spo2_percent = normalizedVitals.spo2Percent;
+      if (
+        exam.respiratory_rate_per_min === undefined &&
+        normalizedVitals.respiratoryRatePerMin != null
+      ) {
+        exam.respiratory_rate_per_min = normalizedVitals.respiratoryRatePerMin;
+      }
+      result.physicalExam = exam;
     }
   }
 
@@ -670,6 +705,15 @@ export function cleanExtractedJson(value: unknown): JsonRecord {
           ? result.physicalExam.bp_mmHg.trim()
           : undefined,
       pulse_bpm: typeof result.physicalExam.pulse_bpm === 'number' ? result.physicalExam.pulse_bpm : undefined,
+      temperature_c: typeof result.physicalExam.temperature_c === 'number'
+        ? result.physicalExam.temperature_c
+        : undefined,
+      spo2_percent: typeof result.physicalExam.spo2_percent === 'number'
+        ? result.physicalExam.spo2_percent
+        : undefined,
+      respiratory_rate_per_min: typeof result.physicalExam.respiratory_rate_per_min === 'number'
+        ? result.physicalExam.respiratory_rate_per_min
+        : undefined,
       classification:
         typeof result.physicalExam.classification === 'string' && result.physicalExam.classification.trim()
           ? result.physicalExam.classification.trim()
@@ -996,6 +1040,24 @@ function mergeVitalsAcrossBatches(values: JsonRecord[]): VitalsSnapshot | undefi
     bloodPressure: vitalsList.find((v) => v.bloodPressure !== null)?.bloodPressure ?? null,
     heightCm: vitalsList.find((v) => v.heightCm !== null)?.heightCm ?? null,
     weightKg: vitalsList.find((v) => v.weightKg !== null)?.weightKg ?? null,
+    ...(vitalsList.find((v) => v.pulseBpm != null)?.pulseBpm != null
+      ? { pulseBpm: vitalsList.find((v) => v.pulseBpm != null)?.pulseBpm }
+      : {}),
+    ...(vitalsList.find((v) => v.bmi != null)?.bmi != null
+      ? { bmi: vitalsList.find((v) => v.bmi != null)?.bmi }
+      : {}),
+    ...(vitalsList.find((v) => v.temperatureC != null)?.temperatureC != null
+      ? { temperatureC: vitalsList.find((v) => v.temperatureC != null)?.temperatureC }
+      : {}),
+    ...(vitalsList.find((v) => v.spo2Percent != null)?.spo2Percent != null
+      ? { spo2Percent: vitalsList.find((v) => v.spo2Percent != null)?.spo2Percent }
+      : {}),
+    ...(vitalsList.find((v) => v.respiratoryRatePerMin != null)?.respiratoryRatePerMin != null
+      ? {
+          respiratoryRatePerMin: vitalsList.find((v) => v.respiratoryRatePerMin != null)
+            ?.respiratoryRatePerMin,
+        }
+      : {}),
   };
 }
 
@@ -1038,6 +1100,8 @@ export function mergeExtractedBatches(
     'doctorName',
     'customCategory',
     'nextFollowUp',
+    'expectedResultDate',
+    'expectedResultDescription',
   ]) {
     const entry = values.find((value) => !isPlaceholderFieldValue(value[key]));
     if (entry) merged[key] = entry[key];
@@ -1080,8 +1144,27 @@ export function mergeExtractedBatches(
     if (fallbackDateEntry) merged.date = fallbackDateEntry.date;
   }
 
-  const physEntry = values.find((value) => isRecord(value.physicalExam) && Object.keys(value.physicalExam).length > 0);
-  if (physEntry) merged.physicalExam = physEntry.physicalExam;
+  const physicalExamEntries = values
+    .map((value) => value.physicalExam)
+    .filter((value): value is JsonRecord => isRecord(value));
+  if (physicalExamEntries.length > 0) {
+    const physicalExam: JsonRecord = {};
+    for (const key of [
+      'height_cm',
+      'weight_kg',
+      'bmi',
+      'bp_mmHg',
+      'pulse_bpm',
+      'temperature_c',
+      'spo2_percent',
+      'respiratory_rate_per_min',
+      'classification',
+    ]) {
+      const entry = physicalExamEntries.find((item) => !isPlaceholderFieldValue(item[key]));
+      if (entry) physicalExam[key] = entry[key];
+    }
+    if (Object.keys(physicalExam).length > 0) merged.physicalExam = physicalExam;
+  }
 
   const hospEntry = values.find((value) => isRecord(value.hospitalization) && Object.keys(value.hospitalization).length > 0);
   if (hospEntry) merged.hospitalization = hospEntry.hospitalization;

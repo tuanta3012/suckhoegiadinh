@@ -21,7 +21,7 @@ import {
   cleanHospitalizationRecord,
 } from './healthEventType';
 import { parseRobustJson, sanitizeMetricCrossColumnLeak, sleep } from './healthRecordService';
-import { auditProfileAnomalies, summarizeTimeline } from './healthProfile';
+import { auditProfileAnomalies, isNarrativeSummaryCurrent, summarizeTimeline } from './healthProfile';
 import { sanitizeOcrPatientName } from './ocrSubjectRouting';
 import { getFirebaseIdToken } from './googleDriveService';
 import { createApiRequestId } from './apiRequestId';
@@ -148,6 +148,7 @@ function compactProfileForDeepDive(profile: HealthProfile): HealthProfile {
     schemaVersion: profile?.schemaVersion || 2,
     member: profile?.member,
     medicalHistory: profile?.medicalHistory,
+    cycles: profile?.cycles,
     timeline: auditedTimeline,
     sources: [],
     summary: {
@@ -167,6 +168,10 @@ function compactProfileForDeepDive(profile: HealthProfile): HealthProfile {
         : profile?.summary?.clinicalPendingItems?.length
           ? { clinicalPendingItems: profile.summary.clinicalPendingItems }
           : {}),
+      ...(profile?.summary?.narrative ? { narrative: profile.summary.narrative } : {}),
+      ...(profile?.summary?.narrativeUpdatedAt
+        ? { narrativeUpdatedAt: profile.summary.narrativeUpdatedAt }
+        : {}),
       nextFollowUp: computedSummary?.nextFollowUp ?? profile?.summary?.nextFollowUp,
     },
     createdAt: profile?.createdAt || '',
@@ -1503,6 +1508,10 @@ export async function analyzeComprehensiveHealth(
   profile: HealthProfile,
   model: string = getPreferredAnalysisModel?.() || 'gemini-4-hydrogen',
 ): Promise<{ result: AiDeepAnalysisResult; aiAnalysis: AiAnalysisBlock; modelUsed?: string }> {
+  if (!isNarrativeSummaryCurrent(profile, member)) {
+    throw new Error('Bản tóm tắt hồ sơ đã cũ hoặc chưa được lưu. Hãy cập nhật tóm tắt trước khi phân tích 4 lớp.');
+  }
+
   const getDuration = digitizationLogger.startTimer();
   digitizationLogger.log(
     'info',
@@ -1525,50 +1534,20 @@ export async function analyzeComprehensiveHealth(
       stream: true,
     });
 
-    const rawResult = isRecord(data?.result) ? (data.result as Record<string, any>) : {};
-    const rawRoadmap = isRecord(rawResult.roadmap) ? (rawResult.roadmap as Record<string, any>) : {};
-    const rawTimePlan = isRecord(rawRoadmap.timeBoundPlan) ? (rawRoadmap.timeBoundPlan as Record<string, any>) : {};
-
+    const rawResult: Record<string, unknown> = isRecord(data?.result) ? data.result : {};
+    const normalized = normalizeComprehensiveAnalysisPayload({ result: rawResult }, member.name);
     const finalModel = data.modelUsed || model;
-
     const result: AiDeepAnalysisResult = {
-      analyzedAt: typeof rawResult.analyzedAt === 'string' ? rawResult.analyzedAt : new Date().toISOString(),
+      ...normalized.result,
+      analyzedAt:
+        typeof rawResult.analyzedAt === 'string' && Number.isFinite(Date.parse(rawResult.analyzedAt))
+          ? rawResult.analyzedAt
+          : new Date().toISOString(),
       modelUsed: finalModel,
-      healthScore: typeof rawResult.healthScore === 'number' && Number.isFinite(rawResult.healthScore) ? rawResult.healthScore : 80,
-      overallAssessment: typeof rawResult.overallAssessment === 'string' && rawResult.overallAssessment.trim()
-        ? rawResult.overallAssessment
-        : `Dựa trên hồ sơ y tế của ${member.name}, hệ thống đã ghi nhận và phân tích dữ liệu sức khỏe.`,
-      crossCorrelations: Array.isArray(rawResult.crossCorrelations) ? rawResult.crossCorrelations : [],
-      velocityTrends: Array.isArray(rawResult.velocityTrends) ? rawResult.velocityTrends : [],
-      chronicSurveillance: Array.isArray(rawResult.chronicSurveillance) ? rawResult.chronicSurveillance : [],
-      roadmap: {
-        criticalAlerts: Array.isArray(rawRoadmap.criticalAlerts) ? rawRoadmap.criticalAlerts : [],
-        specialistReferrals: Array.isArray(rawRoadmap.specialistReferrals) ? rawRoadmap.specialistReferrals : [],
-        timeBoundPlan: {
-          next3Months: Array.isArray(rawTimePlan.next3Months) ? rawTimePlan.next3Months : [],
-          next6Months: Array.isArray(rawTimePlan.next6Months) ? rawTimePlan.next6Months : [],
-          next12Months: Array.isArray(rawTimePlan.next12Months) ? rawTimePlan.next12Months : [],
-        },
-      },
     };
-
-    const aiAnalysisFallback: AiAnalysisBlock = {
-      lastAnalyzedDate: new Date().toISOString().slice(0, 10),
+    const aiAnalysis: AiAnalysisBlock = {
+      ...normalized.aiAnalysis,
       modelUsed: finalModel,
-      overviewSummary: result.overallAssessment,
-      criticalAlerts: result.roadmap.criticalAlerts,
-      chronicConditionsTracking: result.chronicSurveillance.map(
-        (c) => `${c.conditionName}: ${c.comparisonOverTime || c.recommendation}`,
-      ),
-      actionRoadmap: {
-        specialistConsultation: result.roadmap.specialistReferrals.map((s) => s.specialty),
-        dietaryModifications: result.roadmap.timeBoundPlan.next3Months.filter((i) =>
-          /chế độ ăn|kiêng|purin|rượu|nước|dinh dưỡng/i.test(i),
-        ),
-        followUpSchedule: result.roadmap.timeBoundPlan.next3Months.find((i) =>
-          /tái khám|kiểm tra lại|xét nghiệm/i.test(i),
-        ) || 'Tái khám kiểm tra lại sau 3 tháng.',
-      },
     };
 
     const durationMs = getDuration();
@@ -1586,16 +1565,9 @@ export async function analyzeComprehensiveHealth(
       durationMs,
     );
 
-    const resolvedAiAnalysis: AiAnalysisBlock = data.aiAnalysis
-      ? {
-          ...data.aiAnalysis,
-          modelUsed: data.aiAnalysis.modelUsed || finalModel,
-        }
-      : aiAnalysisFallback;
-
     return {
       result,
-      aiAnalysis: resolvedAiAnalysis,
+      aiAnalysis,
       modelUsed: finalModel,
     };
   } catch (error) {
@@ -1752,6 +1724,15 @@ function normalizeExtractedEvent(value: Record<string, unknown>, fileName?: stri
         bmi: typeof value.physicalExam.bmi === 'number' ? value.physicalExam.bmi : undefined,
         bp_mmHg: optionalString(value.physicalExam.bp_mmHg),
         pulse_bpm: typeof value.physicalExam.pulse_bpm === 'number' ? value.physicalExam.pulse_bpm : undefined,
+        temperature_c: typeof value.physicalExam.temperature_c === 'number'
+          ? value.physicalExam.temperature_c
+          : undefined,
+        spo2_percent: typeof value.physicalExam.spo2_percent === 'number'
+          ? value.physicalExam.spo2_percent
+          : undefined,
+        respiratory_rate_per_min: typeof value.physicalExam.respiratory_rate_per_min === 'number'
+          ? value.physicalExam.respiratory_rate_per_min
+          : undefined,
         classification: optionalString(value.physicalExam.classification),
       }
     : undefined;
@@ -1798,6 +1779,22 @@ function normalizeExtractedEvent(value: Record<string, unknown>, fileName?: stri
         bloodPressure: optionalString(value.vitals.bloodPressure) || null,
         heightCm: typeof value.vitals.heightCm === 'number' && Number.isFinite(value.vitals.heightCm) ? value.vitals.heightCm : null,
         weightKg: typeof value.vitals.weightKg === 'number' && Number.isFinite(value.vitals.weightKg) ? value.vitals.weightKg : null,
+        ...(typeof value.vitals.pulseBpm === 'number' && Number.isFinite(value.vitals.pulseBpm)
+          ? { pulseBpm: value.vitals.pulseBpm }
+          : {}),
+        ...(typeof value.vitals.bmi === 'number' && Number.isFinite(value.vitals.bmi)
+          ? { bmi: value.vitals.bmi }
+          : {}),
+        ...(typeof value.vitals.temperatureC === 'number' && Number.isFinite(value.vitals.temperatureC)
+          ? { temperatureC: value.vitals.temperatureC }
+          : {}),
+        ...(typeof value.vitals.spo2Percent === 'number' && Number.isFinite(value.vitals.spo2Percent)
+          ? { spo2Percent: value.vitals.spo2Percent }
+          : {}),
+        ...(typeof value.vitals.respiratoryRatePerMin === 'number' &&
+        Number.isFinite(value.vitals.respiratoryRatePerMin)
+          ? { respiratoryRatePerMin: value.vitals.respiratoryRatePerMin }
+          : {}),
       }
     : undefined;
 
@@ -1831,6 +1828,8 @@ function normalizeExtractedEvent(value: Record<string, unknown>, fileName?: stri
     ...(recommendations && recommendations.length > 0 ? { recommendations } : {}),
     advice: optionalString(value.advice),
     nextFollowUp: isIsoDate(value.nextFollowUp) ? value.nextFollowUp : undefined,
+    expectedResultDate: optionalString(value.expectedResultDate),
+    expectedResultDescription: optionalString(value.expectedResultDescription),
     notes: optionalString(value.notes),
     patientName: optionalString(value.patientName),
     patientBirthDate: optionalString(value.patientBirthDate),

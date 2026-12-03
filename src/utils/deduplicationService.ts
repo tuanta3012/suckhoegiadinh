@@ -999,6 +999,21 @@ function mergeVitalsPair(primary?: VitalsSnapshot, secondary?: VitalsSnapshot): 
     bloodPressure: primary?.bloodPressure ?? secondary?.bloodPressure ?? null,
     heightCm: primary?.heightCm ?? secondary?.heightCm ?? null,
     weightKg: primary?.weightKg ?? secondary?.weightKg ?? null,
+    ...(primary?.pulseBpm != null || secondary?.pulseBpm != null
+      ? { pulseBpm: primary?.pulseBpm ?? secondary?.pulseBpm }
+      : {}),
+    ...(primary?.bmi != null || secondary?.bmi != null
+      ? { bmi: primary?.bmi ?? secondary?.bmi }
+      : {}),
+    ...(primary?.temperatureC != null || secondary?.temperatureC != null
+      ? { temperatureC: primary?.temperatureC ?? secondary?.temperatureC }
+      : {}),
+    ...(primary?.spo2Percent != null || secondary?.spo2Percent != null
+      ? { spo2Percent: primary?.spo2Percent ?? secondary?.spo2Percent }
+      : {}),
+    ...(primary?.respiratoryRatePerMin != null || secondary?.respiratoryRatePerMin != null
+      ? { respiratoryRatePerMin: primary?.respiratoryRatePerMin ?? secondary?.respiratoryRatePerMin }
+      : {}),
   };
 }
 
@@ -1184,11 +1199,30 @@ export function cleanAndDeduplicateEventData<T extends Partial<HealthEvent>>(eve
           : {}),
       }
     : event.patientInfo;
+  const cleanedAdditionalSources = Array.isArray(event.additionalSources)
+    ? Array.from(
+        new Map(
+          event.additionalSources
+            .filter(
+              (source) =>
+                source &&
+                typeof source.driveFileId === 'string' &&
+                source.driveFileId.trim() &&
+                source.driveFileId !== event.sourceFileId,
+            )
+            .map((source) => [
+              source.driveFileId,
+              { driveFileId: source.driveFileId, fileName: source.fileName?.trim() || 'Tài liệu y tế' },
+            ]),
+        ).values(),
+      )
+    : undefined;
 
   return {
     ...event,
     ...(cleanedPatientName !== undefined ? { patientName: cleanedPatientName } : {}),
     ...(cleanedPatientInfo !== undefined ? { patientInfo: cleanedPatientInfo } : {}),
+    ...(cleanedAdditionalSources?.length ? { additionalSources: cleanedAdditionalSources } : { additionalSources: undefined }),
     diagnoses: cleanedDiagnoses ?? event.diagnoses,
     medications: cleanedMedications ?? event.medications,
     metrics: cleanedMetrics ?? event.metrics,
@@ -1827,6 +1861,11 @@ export function mergeHealthEvents(
         bmi: primary.physicalExam?.bmi ?? secondary.physicalExam?.bmi,
         bp_mmHg: primary.physicalExam?.bp_mmHg || secondary.physicalExam?.bp_mmHg,
         pulse_bpm: primary.physicalExam?.pulse_bpm ?? secondary.physicalExam?.pulse_bpm,
+        temperature_c: primary.physicalExam?.temperature_c ?? secondary.physicalExam?.temperature_c,
+        spo2_percent: primary.physicalExam?.spo2_percent ?? secondary.physicalExam?.spo2_percent,
+        respiratory_rate_per_min:
+          primary.physicalExam?.respiratory_rate_per_min ??
+          secondary.physicalExam?.respiratory_rate_per_min,
         classification: primary.physicalExam?.classification || secondary.physicalExam?.classification,
         ...(primary.physicalExam?.needsReview || secondary.physicalExam?.needsReview
           ? {
@@ -1860,7 +1899,9 @@ export function mergeHealthEvents(
       sourcesMap.set(s.driveFileId, { driveFileId: s.driveFileId, fileName: s.fileName || '' });
     }
   }
-  const mergedSources = Array.from(sourcesMap.values());
+  const mergedSources = Array.from(sourcesMap.values()).filter(
+    (source) => source.driveFileId !== primary.sourceFileId,
+  );
 
   const pickBetterFacility = (a?: string, b?: string): string | undefined => {
     const first = a?.trim();
@@ -1975,7 +2016,7 @@ export function mergeHealthEvents(
     ...(mergedPatientInfo ? { patientInfo: mergedPatientInfo } : {}),
     ...(mergedLabMetadata ? { labMetadata: mergedLabMetadata } : {}),
     ...(mergedVitals ? { vitals: mergedVitals } : {}),
-    additionalSources: mergedSources.length > 1 ? mergedSources : primary.additionalSources,
+    additionalSources: mergedSources.length > 0 ? mergedSources : undefined,
     physicalExam: finalPhysicalExam,
     diagnoses: mergedDiagnoses,
     medications: mergedMedications,
@@ -1992,6 +2033,10 @@ export function mergeHealthEvents(
     advice: mergedAdvice,
     notes: mergedNotes,
     nextFollowUp: pickBetterNextFollowUp(primary.nextFollowUp, secondary.nextFollowUp),
+    expectedResultDate: primary.expectedResultDate || secondary.expectedResultDate,
+    expectedResultDescription: Array.from(
+      new Set([primary.expectedResultDescription, secondary.expectedResultDescription].filter(Boolean)),
+    ).join(' và ') || undefined,
     patientName: primary.patientName || secondary.patientName,
     patientBirthDate: primary.patientBirthDate || secondary.patientBirthDate,
     patientGender: primary.patientGender || secondary.patientGender,
@@ -2278,6 +2323,13 @@ export function preserveOrganizedEventClinicalData(
           bmi: original.physicalExam?.bmi ?? organized.physicalExam?.bmi,
           bp_mmHg: original.physicalExam?.bp_mmHg || organized.physicalExam?.bp_mmHg,
           pulse_bpm: original.physicalExam?.pulse_bpm ?? organized.physicalExam?.pulse_bpm,
+          temperature_c:
+            original.physicalExam?.temperature_c ?? organized.physicalExam?.temperature_c,
+          spo2_percent:
+            original.physicalExam?.spo2_percent ?? organized.physicalExam?.spo2_percent,
+          respiratory_rate_per_min:
+            original.physicalExam?.respiratory_rate_per_min ??
+            organized.physicalExam?.respiratory_rate_per_min,
           classification:
             organized.physicalExam?.classification || original.physicalExam?.classification,
         }
@@ -2330,6 +2382,9 @@ export function preserveOrganizedEventClinicalData(
     patientName: original.patientName || organized.patientName,
     patientBirthDate: original.patientBirthDate || organized.patientBirthDate,
     patientGender: original.patientGender || organized.patientGender,
+    expectedResultDate: original.expectedResultDate || organized.expectedResultDate,
+    expectedResultDescription:
+      original.expectedResultDescription || organized.expectedResultDescription,
     ...(original.reviewedAt ? { reviewedAt: original.reviewedAt } : {}),
   });
 }

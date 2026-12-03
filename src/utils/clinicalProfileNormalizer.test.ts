@@ -63,6 +63,14 @@ describe('ClinicalProfileNormalizer', () => {
           unit: 'tế bào/HPF',
           refRange: '< 5',
         },
+        {
+          name: 'Hồng cầu cặn lắng',
+          category: 'Tổng phân tích nước tiểu',
+          standardKey: 'URINE_RBC_SED',
+          value: 5.1,
+          unit: '/µL',
+          refRange: '0 - 10',
+        },
       ];
 
       const cleaned = cleanEventMetrics(rawMetrics);
@@ -70,12 +78,45 @@ describe('ClinicalProfileNormalizer', () => {
 
       expect(standardKeys.filter((k) => k === 'URINE_BLOOD')).toHaveLength(1);
       expect(standardKeys.filter((k) => k === 'URINE_EPITHELIAL')).toHaveLength(1);
+      expect(standardKeys.filter((k) => k === 'URINE_RBC_SED')).toHaveLength(1);
 
       const urineBlood = cleaned.find((m) => m.standardKey === 'URINE_BLOOD');
       expect(urineBlood?.refRange).toBeDefined();
 
       const epithelial = cleaned.find((m) => m.standardKey === 'URINE_EPITHELIAL');
       expect(epithelial?.refRange).toBe('< 5');
+    });
+
+    it('keeps urine epithelial subtypes as distinct clinical measurements', () => {
+      const cleaned = cleanEventMetrics([
+        {
+          name: 'Tế bào biểu mô vảy',
+          category: 'Tổng phân tích nước tiểu',
+          standardKey: 'URINE_SQUAMOUS',
+          value: '2-3',
+          unit: 'tế bào/HPF',
+        },
+        {
+          name: 'Tế bào biểu mô chuyển tiếp',
+          category: 'Tổng phân tích nước tiểu',
+          standardKey: 'URINE_TRANSITIONAL',
+          value: '0-1',
+          unit: 'tế bào/HPF',
+        },
+        {
+          name: 'Tế bào biểu mô ống thận',
+          category: 'Tổng phân tích nước tiểu',
+          standardKey: 'URINE_RENAL_TUBULAR',
+          value: '0',
+          unit: 'tế bào/HPF',
+        },
+      ]);
+
+      expect(cleaned.map((metric) => metric.standardKey)).toEqual([
+        'URINE_SQUAMOUS',
+        'URINE_TRANSITIONAL',
+        'URINE_RENAL_TUBULAR',
+      ]);
     });
 
     it('records each standardKey once in summary.latestMetrics with its specific latest measurement date', () => {

@@ -1,4 +1,4 @@
-import type { HealthEvent, HealthMetric, HealthProfile, JsonValue } from '../types';
+import type { FamilyMember, HealthEvent, HealthMetric, HealthProfile, JsonValue } from '../types';
 import {
   classifyHealthMetricForDisplay,
   formatUnifiedMetricForDisplay,
@@ -114,6 +114,7 @@ export function prepareDataForDeepDive(member: any, profile: any) {
               : {}),
           };
         }
+
         return null;
       })
       .filter((m): m is NonNullable<typeof m> => m !== null);
@@ -179,18 +180,45 @@ export function prepareDataForDeepDive(member: any, profile: any) {
         [...distilled.diagnoses, distilled.advice || ''].filter(Boolean).join(' '),
       );
 
-    const phys = evt.physicalExam
+    const physicalExam = evt.physicalExam;
+    const phys = physicalExam || evt.vitals
       ? {
-          ...(evt.physicalExam.height_cm !== undefined ? { h: evt.physicalExam.height_cm } : {}),
-          ...(evt.physicalExam.weight_kg !== undefined ? { w: evt.physicalExam.weight_kg } : {}),
-          ...(evt.physicalExam.bp_mmHg ? { bp: evt.physicalExam.bp_mmHg } : {}),
-          ...(evt.physicalExam.bmi !== undefined ? { bmi: evt.physicalExam.bmi } : {}),
-          ...(evt.physicalExam.pulse_bpm !== undefined ? { pulse: evt.physicalExam.pulse_bpm } : {}),
-          ...(evt.physicalExam.classification ? { cls: evt.physicalExam.classification } : {}),
-          ...(evt.physicalExam.needsReview
+          ...((physicalExam?.height_cm ?? evt.vitals?.heightCm) !== undefined &&
+          (physicalExam?.height_cm ?? evt.vitals?.heightCm) !== null
+            ? { h: physicalExam?.height_cm ?? evt.vitals?.heightCm }
+            : {}),
+          ...((physicalExam?.weight_kg ?? evt.vitals?.weightKg) !== undefined &&
+          (physicalExam?.weight_kg ?? evt.vitals?.weightKg) !== null
+            ? { w: physicalExam?.weight_kg ?? evt.vitals?.weightKg }
+            : {}),
+          ...((physicalExam?.bp_mmHg || evt.vitals?.bloodPressure)
+            ? { bp: physicalExam?.bp_mmHg || evt.vitals?.bloodPressure }
+            : {}),
+          ...((physicalExam?.bmi ?? evt.vitals?.bmi) !== undefined &&
+          (physicalExam?.bmi ?? evt.vitals?.bmi) !== null
+            ? { bmi: physicalExam?.bmi ?? evt.vitals?.bmi }
+            : {}),
+          ...((physicalExam?.pulse_bpm ?? evt.vitals?.pulseBpm) !== undefined &&
+          (physicalExam?.pulse_bpm ?? evt.vitals?.pulseBpm) !== null
+            ? { pulse: physicalExam?.pulse_bpm ?? evt.vitals?.pulseBpm }
+            : {}),
+          ...((physicalExam?.temperature_c ?? evt.vitals?.temperatureC) !== undefined &&
+          (physicalExam?.temperature_c ?? evt.vitals?.temperatureC) !== null
+            ? { tempC: physicalExam?.temperature_c ?? evt.vitals?.temperatureC }
+            : {}),
+          ...((physicalExam?.spo2_percent ?? evt.vitals?.spo2Percent) !== undefined &&
+          (physicalExam?.spo2_percent ?? evt.vitals?.spo2Percent) !== null
+            ? { spo2: physicalExam?.spo2_percent ?? evt.vitals?.spo2Percent }
+            : {}),
+          ...((physicalExam?.respiratory_rate_per_min ?? evt.vitals?.respiratoryRatePerMin) !== undefined &&
+          (physicalExam?.respiratory_rate_per_min ?? evt.vitals?.respiratoryRatePerMin) !== null
+            ? { respRate: physicalExam?.respiratory_rate_per_min ?? evt.vitals?.respiratoryRatePerMin }
+            : {}),
+          ...(physicalExam?.classification ? { cls: physicalExam.classification } : {}),
+          ...(physicalExam?.needsReview
             ? {
                 needsReview: true,
-                ...(evt.physicalExam.reviewNote ? { reviewNote: evt.physicalExam.reviewNote } : {}),
+                ...(physicalExam.reviewNote ? { reviewNote: physicalExam.reviewNote } : {}),
               }
             : {}),
         }
@@ -213,6 +241,14 @@ export function prepareDataForDeepDive(member: any, profile: any) {
       ...(distilled.recommendations.length > 0 ? { rec: distilled.recommendations } : {}),
       ...(distilled.notes ? { notes: distilled.notes } : {}),
       ...(distilled.followUpText ? { followUp: distilled.followUpText } : {}),
+      ...(evt.expectedResultDate || evt.expectedResultDescription
+        ? {
+            resultExpected: {
+              ...(evt.expectedResultDate ? { date: evt.expectedResultDate } : {}),
+              ...(evt.expectedResultDescription ? { item: evt.expectedResultDescription } : {}),
+            },
+          }
+        : {}),
       ...(phys && Object.keys(phys).length > 0 ? { phys } : {}),
       ...(evt.needsReview
         ? {
@@ -261,18 +297,22 @@ export function prepareDataForDeepDive(member: any, profile: any) {
       historicalBefore3YearsCount,
     },
     ...(recentCycles.length > 0 ? { cycles: recentCycles } : {}),
-    ...(profile?.summary
+    ...(normalizedProfile?.summary
       ? {
           summary: {
-            latestEventDate: profile.summary.latestEventDate,
-            latestDiagnoses: Array.isArray(profile.summary.latestDiagnoses)
-              ? profile.summary.latestDiagnoses.slice(0, 15)
+            latestEventDate: normalizedProfile.summary.latestEventDate,
+            latestDiagnoses: Array.isArray(normalizedProfile.summary.latestDiagnoses)
+              ? normalizedProfile.summary.latestDiagnoses.slice(0, 15)
               : [],
-            ...(profile.summary.bloodType ? { bloodType: profile.summary.bloodType } : {}),
-            nextFollowUp: profile.summary.nextFollowUp,
-            ...(Array.isArray(profile.summary.clinicalPendingItems) &&
-            profile.summary.clinicalPendingItems.length > 0
-              ? { clinicalPendingItems: profile.summary.clinicalPendingItems }
+            ...(normalizedProfile.summary.bloodType ? { bloodType: normalizedProfile.summary.bloodType } : {}),
+            nextFollowUp: normalizedProfile.summary.nextFollowUp,
+            ...(Array.isArray(normalizedProfile.summary.clinicalPendingItems) &&
+            normalizedProfile.summary.clinicalPendingItems.length > 0
+              ? { clinicalPendingItems: normalizedProfile.summary.clinicalPendingItems }
+              : {}),
+            ...(normalizedProfile.summary.narrative ? { narrative: normalizedProfile.summary.narrative } : {}),
+            ...(normalizedProfile.summary.narrativeUpdatedAt
+              ? { narrativeUpdatedAt: normalizedProfile.summary.narrativeUpdatedAt }
               : {}),
           },
         }
@@ -280,4 +320,32 @@ export function prepareDataForDeepDive(member: any, profile: any) {
     ...(reviewAlerts.length > 0 ? { dataReviewAlerts: reviewAlerts } : {}),
     tm: prunedEvents,
   };
+}
+
+export function prepareNarrativeSummaryInput(member: unknown, profile: unknown) {
+  const prepared = prepareDataForDeepDive(member, profile);
+  if (!prepared.summary) return prepared;
+
+  const summary = { ...prepared.summary };
+  delete summary.narrative;
+  delete summary.narrativeUpdatedAt;
+  return { ...prepared, summary };
+}
+
+export function createNarrativeSummarySourceFingerprint(
+  member: FamilyMember,
+  profile: Pick<
+    HealthProfile,
+    'member' | 'summary' | 'timeline' | 'timelineUpdatedAt' | 'medicalHistory' | 'cycles'
+  >,
+): string {
+  const input = JSON.stringify(prepareNarrativeSummaryInput(member, profile));
+  let first = 0x811c9dc5;
+  let second = 0x9e3779b9;
+  for (let index = 0; index < input.length; index++) {
+    const code = input.charCodeAt(index);
+    first = Math.imul(first ^ code, 0x01000193);
+    second = Math.imul(second ^ code, 0x85ebca6b);
+  }
+  return `v1-${(first >>> 0).toString(16)}${(second >>> 0).toString(16)}`;
 }
