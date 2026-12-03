@@ -29,7 +29,7 @@ import { getPreferredAnalysisModel, getSharedGeminiKeysForRequest } from './gemi
 import { buildApiUrl, hasConfiguredBackendUrl } from './apiConfig';
 import { readApiJson } from './apiResponse';
 import { cleanErrorMessage, isRequestCancelledError } from './geminiErrorMessages';
-import { normalizeAnalysisModelId, TASK_MODELS } from './geminiModels';
+import { normalizeAnalysisModelId, normalizeModelName, TASK_MODELS } from './geminiModels';
 import {
   buildComprehensiveAnalysisPrompt,
   buildRefinePrompt,
@@ -344,13 +344,14 @@ async function runDirectGeminiFallback<T>(
   } else if (endpoint === 'analyze-comprehensive') {
     const member = body.member as FamilyMember;
     const profile = body.profile as HealthProfile;
-    const model = normalizeAnalysisModelId(body.model) || TASK_MODELS.analysis[0];
+    const model = normalizeModelName(body.model, TASK_MODELS.analysis[0]);
     const { text, modelUsed } = await executeGeminiWithPool({
       task: 'analysis',
       contents: [{ text: buildComprehensiveAnalysisPrompt(member.name, member, profile) }],
       responseMimeType: 'application/json',
       responseSchema: COMPREHENSIVE_ANALYSIS_RESPONSE_SCHEMA,
       preferredModel: model,
+      fallbackModels: ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite'],
       requestContext,
       requestId,
     });

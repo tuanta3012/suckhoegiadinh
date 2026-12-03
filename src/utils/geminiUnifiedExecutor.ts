@@ -1,4 +1,4 @@
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import { digitizationLogger } from './digitizationLogger';
 import {
   GeminiQuotaScheduler,
@@ -17,7 +17,7 @@ import {
 } from './healthAiPrompts';
 import { createMedicalSearchQuery, type HealthAssistantHistoryMessage } from './healthAssistantContext';
 import { isRequestCancelledError } from './geminiErrorMessages';
-import { normalizeAnalysisModelId, TASK_MODELS } from './geminiModels';
+import { normalizeAnalysisModelId, normalizeModelName, TASK_MODELS } from './geminiModels';
 import { sleep } from './healthRecordService';
 
 export { TASK_MODELS } from './geminiModels';
@@ -99,9 +99,7 @@ const MODEL_RPM_QUOTAS: Record<string, number> = {
 };
 
 export function getModelQuota(model: string): GeminiQuota {
-  const normalized =
-    normalizeAnalysisModelId(model) ??
-    model.trim().replace(/^models\//i, '').toLowerCase();
+  const normalized = normalizeModelName(model);
   const rpm = MODEL_RPM_QUOTAS[normalized] ?? 15;
   return { rpm };
 }
@@ -438,6 +436,7 @@ export interface UnifiedExecuteOptions {
   signal?: AbortSignal;
   preferredProjectId?: string;
   preferredModel?: string;
+  fallbackModels?: string[];
   responseSchema?: unknown;
   generationConfig?: Record<string, unknown>;
   clientGeminiKeys?: string[];
@@ -479,6 +478,7 @@ async function callGeminiSingleAttempt(
   );
 
   try {
+    const targetSdkModel = normalizeModelName(model);
     const ai = createGeminiSdkClient(apiKey, calculatedTimeoutMs);
     const config: Record<string, unknown> = {
       ...options.generationConfig,
@@ -487,12 +487,17 @@ async function callGeminiSingleAttempt(
     if (options.systemInstruction) config.systemInstruction = options.systemInstruction;
     if (options.responseMimeType) config.responseMimeType = options.responseMimeType;
     if (options.responseSchema) config.responseSchema = options.responseSchema;
-    if (model.includes('flash-lite') && typeof options.temperature === 'number') {
+    if (targetSdkModel.includes('flash-lite') && typeof options.temperature === 'number') {
       config.temperature = options.temperature;
+    }
+    if (!config.thinkingConfig && (targetSdkModel.includes('gemini-4') || targetSdkModel.includes('gemini-3.8'))) {
+      config.thinkingConfig = {
+        thinkingLevel: ThinkingLevel.LOW,
+      };
     }
 
     const response = await ai.models.generateContent({
-      model,
+      model: targetSdkModel,
       contents: options.contents as any,
       config,
     });
@@ -521,9 +526,20 @@ export async function executeGeminiWithPool(
   const { projects, scheduler } = options.requestContext
     || getOrCreateSharedGeminiRequestContext(options.clientGeminiKeys);
 
-  const candidateModels = options.preferredModel
-    ? [options.preferredModel]
-    : [...(TASK_MODELS[options.task]?.length ? TASK_MODELS[options.task] : ['gemini-3.5-flash-lite'])];
+  const rawPreferred = options.preferredModel
+    ? normalizeModelName(options.preferredModel)
+    : undefined;
+  const defaultTaskModels = (TASK_MODELS[options.task]?.length ? TASK_MODELS[options.task] : ['gemini-3.5-flash-lite']);
+  const candidateModels = options.fallbackModels && options.fallbackModels.length > 0
+    ? [
+        rawPreferred || defaultTaskModels[0],
+        ...options.fallbackModels
+          .map((m) => normalizeModelName(m))
+          .filter((m) => m !== (rawPreferred || defaultTaskModels[0])),
+      ]
+    : options.preferredModel
+    ? [rawPreferred!]
+    : [...defaultTaskModels];
   const primaryModel = candidateModels[0];
   const totalBudgetMs = options.timeoutMs
     || (options.task === 'digitization' ? GEMINI_TIMEOUTS.ocrTotalMs : GEMINI_TIMEOUTS.analysisTotalMs);
@@ -818,7 +834,10 @@ export async function executeGeminiStreamWithPool(
   const { projects, scheduler } = options.requestContext
     || getOrCreateSharedGeminiRequestContext(options.clientGeminiKeys);
 
-  const targetModel = options.preferredModel
+  const rawPreferred = options.preferredModel
+    ? normalizeModelName(options.preferredModel)
+    : undefined;
+  const targetModel = rawPreferred
     || (TASK_MODELS[options.task] ? TASK_MODELS[options.task][0] : 'gemini-3.5-flash-lite');
   const quota = getModelQuota(targetModel);
   const totalBudgetMs = options.timeoutMs || GEMINI_TIMEOUTS.analysisTotalMs;
@@ -910,15 +929,21 @@ export async function executeGeminiStreamWithPool(
       let refundRpm = false;
 
       try {
+        const targetSdkModel = normalizeModelName(targetModel);
         const ai = createGeminiSdkClient(lease.project.apiKey, calculatedTimeoutMs);
         const config: Record<string, unknown> = {
           ...options.generationConfig,
           abortSignal: attemptController.signal,
         };
         if (options.systemInstruction) config.systemInstruction = options.systemInstruction;
+        if (!config.thinkingConfig && (targetSdkModel.includes('gemini-4') || targetSdkModel.includes('gemini-3.8'))) {
+          config.thinkingConfig = {
+            thinkingLevel: ThinkingLevel.LOW,
+          };
+        }
 
         const streamResult = await ai.models.generateContentStream({
-          model: targetModel,
+          model: targetSdkModel,
           contents: options.contents as any,
           config,
         });

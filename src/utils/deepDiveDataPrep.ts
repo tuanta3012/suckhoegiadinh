@@ -5,6 +5,7 @@ import {
   getHealthMetricStandardKey,
 } from './healthMetricService';
 import { sanitizeMetricName } from './healthRecordService';
+import { cleanAndNormalizeHealthProfile } from './clinicalProfileNormalizer';
 import {
   distillHealthEventForDisplay,
   distillMedicalExtractedDataForDeepDive,
@@ -35,19 +36,25 @@ function resolveMemberGender(member: any, profile: any): 'male' | 'female' | 'ot
 
 /**
  * Tiền xử lý dữ liệu trước khi gửi cho Phân tích Chuyên sâu 4 lớp (AI Deep-Dive):
+ * - Áp dụng Clinical JSON Cleaner & Normalizer làm sạch, khử trùng lặp và đồng bộ cờ cảnh báo.
  * - Đọc từ JSON thành viên nguyên bản nhưng KHÔNG làm thay đổi dữ liệu gốc.
  * - Tái sử dụng cơ chế cô đọng chống trùng lặp (chẩn đoán, thuốc, hình ảnh, xét nghiệm, lời dặn).
  * - Tính lại trạng thái bất thường theo chuẩn lâm sàng mới (giới tính, đơn vị tương đương, kết quả định tính).
  * - Loại bỏ nhiễu hành chính nhưng bảo toàn đầy đủ mô tả hình ảnh, giải phẫu bệnh, khuyến nghị và lời dặn y khoa.
  */
 export function prepareDataForDeepDive(member: any, profile: any) {
-  const memberName = member?.name || profile?.member?.name || 'Thành viên';
-  const resolvedGender = resolveMemberGender(member, profile);
-  const gender = resolvedGender || 'N/A';
-  const birthDate = member?.birthDate || profile?.member?.birthDate || 'N/A';
-  const medicalHistory = profile?.medicalHistory || { surgeries: [], chronicConditions: [] };
+  const normalizedProfile =
+    profile && typeof profile === 'object'
+      ? cleanAndNormalizeHealthProfile(profile)
+      : profile;
 
-  const timeline: HealthEvent[] = Array.isArray(profile?.timeline) ? profile.timeline : [];
+  const memberName = member?.name || normalizedProfile?.member?.name || 'Thành viên';
+  const resolvedGender = resolveMemberGender(member, normalizedProfile);
+  const gender = resolvedGender || 'N/A';
+  const birthDate = member?.birthDate || normalizedProfile?.member?.birthDate || 'N/A';
+  const medicalHistory = normalizedProfile?.medicalHistory || { surgeries: [], chronicConditions: [] };
+
+  const timeline: HealthEvent[] = Array.isArray(normalizedProfile?.timeline) ? normalizedProfile.timeline : [];
   const sortedEvents = [...timeline].sort(
     (a, b) =>
       new Date(a.date || a.recordedAt).getTime() -

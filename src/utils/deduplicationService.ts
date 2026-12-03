@@ -493,10 +493,33 @@ export function cleanAndDeduplicateDiagnoses(diagnoses: string[]): string[] {
 
   return resultItems.map((item) => item.cleaned);
 }
+/**
+ * Các mẫu câu khuyến cáo chung hoặc rác hệ thống của phòng xét nghiệm / bệnh viện
+ */
+export const SYSTEM_LAB_BOILERPLATE_REGEXES: RegExp[] = [
+  /(?:vui\s*l[oò]ng|qu[yý]\s*kh[aá]ch)\s*(?:đ[oổ]i|thay\s*đ[oổ]i)\s*m[aậ]t\s*kh[aẩ]u/i,
+  /k[eế]t\s*qu[aả]\s*(?:ch[iỉ]\s*c[oó]\s*gi[aá]\s*tr[iị]|ph[uụ]\s*thu[oộ]c\s*v[aà]o\s*m[aẫ]u|n[aà]y\s*ch[iỉ]\s*c[oó]\s*gi[aá]\s*tr[iị]\s*(?:t[aạ]i\s*th[oờ]i\s*đi[eể]m|ph[aá]p\s*l[yý]))/i,
+  /tra\s*c[uứ]u\s*k[eế]t\s*qu[aả].*(?:website|web|tr[uự]c\s*tuy[eế]n|c[oổng]\s*th[oô]ng\s*tin|app|qr)/i,
+  /m[oọ]i\s*th[aắ]c\s*m[aắ]c.*(?:t[oổ]ng\s*đ[aà]i|li[eê]n\s*h[eệ]|hotline|ch[aăm]\s*s[oó]c\s*kh[aá]ch\s*h[aà]ng)/i,
+  /k[eế]t\s*qu[aả]\s*x[eé]t\s*nghi[eệ]m\s*c[aầ]n\s*(?:k[eế]t\s*h[oợ]p|đ[oố]i\s*chi[eế]u)\s*v[oớ]i\s*l[aâ]m\s*s[aà]ng/i,
+  /phi[eế]u\s*k[eế]t\s*qu[aả]\s*(?:n[aà]y\s*)?(?:ch[iỉ]\s*c[oó]\s*gi[aá]\s*tr[iị]|kh[oô]ng\s*c[oó]\s*gi[aá]\s*tr[iị]\s*ph[aá]p\s*l[yý])/i,
+  /b[aá]c\s*s[iĩ]\s*ch[iỉ]\s*đ[iị]nh\s*ch[iị]u\s*tr[aá]ch\s*nhi[eệ]m/i,
+  /m[aẫ]u\s*b[eệ]nh\s*ph[aẩ]m\s*(?:đ[aã]|s[eẽ])\s*(?:h[uủ]y|l[uư]u)/i,
+  /qu[yý]\s*kh[aá]ch\s*(?:vui\s*l[oò]ng\s*)?ki[eể]m\s*tra\s*(?:l[aạ]i\s*)?th[oô]ng\s*tin/i,
+  /khi\s*c[aầ]n\s*h[oỗ]\s*tr[oợ],?\s*xin\s*vui\s*l[oò]ng/i,
+  /h[aạ]n\s*l[uư]u\s*m[aẫ]u\s*b[eệ]nh\s*ph[aẩ]m/i,
+];
+
+export function isSystemOrLabBoilerplateAdvice(sentence: string): boolean {
+  if (!sentence || typeof sentence !== 'string') return false;
+  const trimmed = sentence.trim();
+  if (trimmed.length < 5) return true;
+  return SYSTEM_LAB_BOILERPLATE_REGEXES.some((re) => re.test(trimmed));
+}
 
 /**
  * Khử trùng lặp nội dung Lời dặn / Ghi chú của bác sĩ ở cấp độ câu và mệnh đề
- * Loại bỏ các đoạn văn bị dán nối tiếp nhiều lần (do OCR nhiều trang hoặc gộp đơn)
+ * Đồng thời loại bỏ các khuyến cáo chung / rác hệ thống của phòng xét nghiệm/bệnh viện.
  */
 export function deduplicateAdviceText(text?: string): string | undefined {
   if (!text || typeof text !== 'string') return undefined;
@@ -507,10 +530,13 @@ export function deduplicateAdviceText(text?: string): string | undefined {
   const rawSegments = trimmed
     .split(/\n+|(?<=[.!?;])\s+/)
     .map((s) => s.trim().replace(/^[-*•+]\s*/, '').replace(/^\d+[\.\/\)]\s*/, ''))
-    .filter((s) => s.length > 0);
+    .filter((s) => s.length > 0 && !isSystemOrLabBoilerplateAdvice(s));
 
   if (rawSegments.length <= 1) {
-    return trimmed;
+    if (rawSegments.length === 0) return undefined;
+    const single = rawSegments[0];
+    if (isSystemOrLabBoilerplateAdvice(single)) return undefined;
+    return single;
   }
 
   const acceptedSegments: string[] = [];
@@ -518,7 +544,7 @@ export function deduplicateAdviceText(text?: string): string | undefined {
 
   for (const seg of rawSegments) {
     const cleanSeg = seg.trim().replace(/[.,;]$/, '');
-    if (cleanSeg.length < 3) continue;
+    if (cleanSeg.length < 3 || isSystemOrLabBoilerplateAdvice(cleanSeg)) continue;
 
     const norm = removeVietnameseAccents(cleanSeg.toLowerCase())
       .replace(/[^a-z0-9]/g, ' ')
@@ -820,11 +846,23 @@ export function areDistinctClinicalTests(
   if (!normNameA || !normNameB) return false;
   if (normNameA === normNameB) return false;
 
+  const normCategoryA = normalizeMedicalText(removeVietnameseAccents(existing.category || ''));
+  const normCategoryB = normalizeMedicalText(removeVietnameseAccents(incoming.category || ''));
+  const isUrineA =
+    /\b(nuoc\s*tieu|urine|nieu|urinalysis)\b/i.test(normCategoryA) ||
+    /\b(nuoc\s*tieu|urine|nieu)\b/i.test(normNameA) ||
+    String(existing.standardKey || '').startsWith('URINE_');
+  const isUrineB =
+    /\b(nuoc\s*tieu|urine|nieu|urinalysis)\b/i.test(normCategoryB) ||
+    /\b(nuoc\s*tieu|urine|nieu)\b/i.test(normNameB) ||
+    String(incoming.standardKey || '').startsWith('URINE_');
+  const bothInUrine = isUrineA && isUrineB;
+
   const distinctiveTokens = [
     { a: /\b(luc\s*doi|fasting|0h)\b/, b: /\b(sau\s*an|postprandial|2h|1h)\b/ },
     { a: /\b(toan\s*phan|total|tp)\b/, b: /\b(truc\s*tiep|direct|tt|gian\s*tiep|indirect|gt)\b/ },
     { a: /\b(toan\s*phan|total)\b/, b: /\b(ion|ca2|ca\+\+|canxi\+\+|tu\s*do|free)\b/ },
-    { a: /\b(nuoc\s*tieu|urine|nieu)\b/, b: /\b(mau|blood|serum|huyet\s*thanh|huyet\s*tuong)\b/ },
+    ...(!bothInUrine ? [{ a: /\b(nuoc\s*tieu|urine|nieu)\b/, b: /\b(mau|blood|serum|huyet\s*thanh|huyet\s*tuong)\b/ }] : []),
     { a: /\b(ty\s*le|ti\s*le|ratio)\b/, b: /^(?!.*(ty\s*le|ti\s*le|ratio)).*$/ },
     { a: /\b(eag|glucose\s*trung\s*binh)\b/, b: /\b(glucose\s*luc\s*doi|duong\s*doi|dinh\s*luong\s*glucose)\b/ },
     { a: /\b(tu\s*do|free)\b/, b: /\b(toan\s*phan|total)\b/ },

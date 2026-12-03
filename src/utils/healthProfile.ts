@@ -31,6 +31,7 @@ import {
   sanitizeMetricCrossColumnLeak,
   standardizeMetricKey,
 } from './healthRecordService';
+import { normalizeClinicalStandardKey } from './clinicalProfileNormalizer';
 import { buildCycleSummaryForAi, mergeCycleEntries } from './menstrualCycleService';
 import { sanitizeOcrPatientName } from './ocrSubjectRouting';
 
@@ -1599,7 +1600,7 @@ export function summarizeTimeline(
         if (resolvedValue === undefined) continue;
 
         const rawKey = metric.standardKey || metric.name || '';
-        const stdKey = standardizeMetricKey(rawKey, metric.unit || '', metric.name, metric.category || '');
+        const stdKey = normalizeClinicalStandardKey(rawKey, metric.name, metric.unit, metric.category);
         if (!stdKey) continue;
 
         const { rangeStatus, isAbnormal } = classifyHealthMetricForDisplay(
@@ -1736,9 +1737,24 @@ export function summarizeTimeline(
     ? `${baseNarrative ? `${baseNarrative}${pendingNarrativeMarker}` : 'Mục cần theo dõi:'} ${clinicalPendingItems.join(' ')}`
     : baseNarrative || undefined;
 
+  let latestDiagnoses: string[] = [];
+  for (let i = chronologicalTimeline.length - 1; i >= 0; i--) {
+    const evt = chronologicalTimeline[i];
+    if (Array.isArray(evt.diagnoses) && evt.diagnoses.length > 0) {
+      const cleaned = cleanAndDeduplicateDiagnoses(evt.diagnoses);
+      if (cleaned.length > 0) {
+        latestDiagnoses = cleaned;
+        break;
+      }
+    }
+  }
+  if (latestDiagnoses.length === 0 && latest?.diagnoses) {
+    latestDiagnoses = cleanAndDeduplicateDiagnoses(latest.diagnoses);
+  }
+
   return {
     latestEventDate: latest?.date,
-    latestDiagnoses: latest?.diagnoses ? cleanAndDeduplicateDiagnoses(latest.diagnoses) : [],
+    latestDiagnoses,
     latestMetrics,
     ...(Object.keys(latestExtractedData).length > 0 ? { latestExtractedData } : {}),
     ...(bloodType ? { bloodType } : {}),

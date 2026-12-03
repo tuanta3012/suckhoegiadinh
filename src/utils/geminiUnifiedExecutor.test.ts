@@ -444,5 +444,38 @@ describe('Gemini unified executor', () => {
     expect(result.projectId).toBe('account-2');
     expect(generateContentMock).toHaveBeenCalledTimes(2);
   });
+
+  it('falls back to secondary candidate model when preferred model fails with transient error and applies ThinkingLevel.LOW', async () => {
+    const transientError = Object.assign(
+      new Error('{"error":{"code":503,"message":"Model overloaded","status":"UNAVAILABLE"}}'),
+      { name: 'ApiError', status: 503 },
+    );
+
+    // Primary model (gemini-4-hydrogen) fails, fallback model (gemini-3.8-flash) succeeds
+    generateContentMock
+      .mockRejectedValueOnce(transientError)
+      .mockResolvedValueOnce({ text: 'Recovered via 3.8 flash fallback.' });
+
+    const requestContext = createGeminiRequestContext([
+      'AIzaSy-test-key-012345678901234567890123456789012345',
+    ]);
+
+    const result = await executeGeminiWithPool({
+      task: 'analysis',
+      preferredModel: 'gemini-4-hydrogen',
+      fallbackModels: ['gemini-3.8-flash'],
+      contents: [{ text: 'Deep analysis' }],
+      requestContext,
+      maxPoolPasses: 1,
+    });
+
+    expect(result.text).toBe('Recovered via 3.8 flash fallback.');
+    expect(result.modelUsed).toBe('gemini-3.8-flash');
+    expect(generateContentMock).toHaveBeenCalledTimes(2);
+
+    // Verify thinkingLevel was set to LOW for gemini-4-hydrogen
+    const firstCallConfig = generateContentMock.mock.calls[0][0].config;
+    expect(firstCallConfig.thinkingConfig).toEqual({ thinkingLevel: 'LOW' });
+  });
 });
 

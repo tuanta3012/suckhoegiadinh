@@ -577,9 +577,10 @@ export function normalizeComprehensiveAnalysisPayload(
     },
   };
 
+  const analysisNow = new Date().toISOString();
   return {
     result: {
-      analyzedAt: new Date().toISOString(),
+      analyzedAt: analysisNow,
       healthScore,
       overallAssessment,
       crossCorrelations,

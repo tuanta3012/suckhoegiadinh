@@ -24,7 +24,7 @@ import {
   TASK_MODELS,
   testGeminiApiKeyDirect,
 } from './src/utils/geminiUnifiedExecutor.ts';
-import { normalizeAnalysisModelId } from './src/utils/geminiModels.ts';
+import { normalizeAnalysisModelId, normalizeModelName } from './src/utils/geminiModels.ts';
 import {
   buildComprehensiveAnalysisPrompt,
   buildRefinePrompt,
@@ -408,7 +408,7 @@ async function startServer() {
         task: 'assistant',
         contents,
         requestId: getGeminiRequestId(res),
-        preferredModel: normalizeAnalysisModelId(model) || model.trim(),
+        preferredModel: normalizeModelName(model, TASK_MODELS.assistant[0]),
         generationConfig: isRecord(config) ? config : undefined,
         timeoutMs: 60_000,
         signal: getGeminiRequestSignal(res),
@@ -656,7 +656,7 @@ async function startServer() {
       }, undefined, 'server');
 
       const requestedModel =
-        normalizeAnalysisModelId(req.body.model) || TASK_MODELS.analysis[0];
+        normalizeModelName(req.body.model, TASK_MODELS.analysis[0]);
 
       let signal = getGeminiRequestSignal(res);
       if (req.body.stream) {
@@ -703,6 +703,7 @@ async function startServer() {
         responseMimeType: 'application/json',
         responseSchema: COMPREHENSIVE_ANALYSIS_RESPONSE_SCHEMA,
         preferredModel: requestedModel,
+        fallbackModels: ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite'],
         signal,
         clientGeminiKeys: resolveServerGeminiKeys(req.body.clientGeminiKeys),
       });
@@ -713,12 +714,26 @@ async function startServer() {
       if (heartbeat) clearInterval(heartbeat);
       if (analysisTimeout) clearTimeout(analysisTimeout);
 
+      const finalNormalized = {
+        ...normalized,
+        result: {
+          ...normalized.result,
+          modelUsed,
+          analyzedAt: new Date().toISOString(),
+        },
+        aiAnalysis: {
+          ...normalized.aiAnalysis,
+          modelUsed,
+          lastAnalyzedDate: new Date().toISOString().slice(0, 10),
+        },
+        modelUsed,
+      };
+
       if (req.body.stream || res.headersSent) {
         writeSse(res, {
           type: 'complete',
           success: true,
-          ...normalized,
-          modelUsed,
+          ...finalNormalized,
         });
         res.end();
         return;
@@ -726,8 +741,7 @@ async function startServer() {
 
       res.json({
         success: true,
-        ...normalized,
-        modelUsed,
+        ...finalNormalized,
       });
     } catch (error) {
       if (heartbeat) clearInterval(heartbeat);
