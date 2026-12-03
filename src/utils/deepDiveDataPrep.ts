@@ -332,20 +332,31 @@ export function prepareNarrativeSummaryInput(member: unknown, profile: unknown) 
   return { ...prepared, summary };
 }
 
-export function createNarrativeSummarySourceFingerprint(
-  member: FamilyMember,
+export function createNarrativeSummarySourceSnapshot(
   profile: Pick<
     HealthProfile,
     'member' | 'summary' | 'timeline' | 'timelineUpdatedAt' | 'medicalHistory' | 'cycles'
   >,
 ): string {
-  const input = JSON.stringify(prepareNarrativeSummaryInput(member, profile));
-  let first = 0x811c9dc5;
-  let second = 0x9e3779b9;
-  for (let index = 0; index < input.length; index++) {
-    const code = input.charCodeAt(index);
-    first = Math.imul(first ^ code, 0x01000193);
-    second = Math.imul(second ^ code, 0x85ebca6b);
-  }
-  return `v1-${(first >>> 0).toString(16)}${(second >>> 0).toString(16)}`;
+  const sortObjectKeys = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(sortObjectKeys);
+    if (!value || typeof value !== 'object') return value;
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>)
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([key, item]) => [key, sortObjectKeys(item)]),
+    );
+  };
+  const data = {
+    member: {
+      id: profile.member?.id,
+      name: profile.member?.name,
+      gender: profile.member?.gender,
+      birthDate: profile.member?.birthDate,
+    },
+    medicalHistory: profile.medicalHistory || null,
+    timeline: [...profile.timeline].sort((left, right) => left.id.localeCompare(right.id)),
+    cycles: [...(profile.cycles || [])].sort((left, right) => left.id.localeCompare(right.id)),
+  };
+  return JSON.stringify(sortObjectKeys(data));
 }

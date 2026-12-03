@@ -529,7 +529,6 @@ export function syncProfileSummary(
     clinicalPendingItems: existingSummary?.clinicalPendingItems,
     narrative: existingSummary?.narrative,
     narrativeUpdatedAt: existingSummary?.narrativeUpdatedAt,
-    narrativeSourceFingerprint: existingSummary?.narrativeSourceFingerprint,
     menstrualCycleSummary: existingSummary?.menstrualCycleSummary,
     ...(existingSummary?.latestExtractedData ? { latestExtractedData: existingSummary.latestExtractedData } : {}),
   };

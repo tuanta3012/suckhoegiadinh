@@ -146,7 +146,6 @@ import {
   updateTimelineEventInProfile,
   upsertDeletionTombstones,
 } from '../utils/healthProfile';
-import { createNarrativeSummarySourceFingerprint } from '../utils/deepDiveDataPrep';
 import {
   buildHealthMetricChartData,
   extractOverviewHealthMetricOptions,
@@ -1391,10 +1390,6 @@ export function HealthDashboard({
   ): Promise<HealthProfile> {
     let sourceProfile = profile;
     for (let attempt = 0; attempt < 2; attempt++) {
-      const narrativeSourceFingerprint = createNarrativeSummarySourceFingerprint(
-        member,
-        sourceProfile,
-      );
       const narrative = await summarizeHealthProfile(member, sourceProfile);
       const narrativeUpdatedAt = new Date().toISOString();
       const saved = await saveHealthProfile(member.profileFileId, {
@@ -1403,13 +1398,12 @@ export function HealthDashboard({
           ...sourceProfile.summary,
           narrative,
           narrativeUpdatedAt,
-          narrativeSourceFingerprint,
         },
         updatedAt: narrativeUpdatedAt,
       });
       profilesRef.current = { ...profilesRef.current, [member.id]: saved };
       setProfiles((previous) => ({ ...previous, [member.id]: saved }));
-      if (isNarrativeSummaryCurrent(saved, member)) return saved;
+      if (isNarrativeSummaryCurrent(saved)) return saved;
       sourceProfile = saved;
       digitizationLogger.log(
         'warn',
@@ -7880,12 +7874,26 @@ export function HealthDashboard({
     setIsSummarizing(true);
     setAnalysisError('');
     const analysisTimer = digitizationLogger.startTimer();
-    let currentStep: 'summarize' | 'analyze-comprehensive' | 'save' = 'summarize';
+    let currentStep: 'load-latest-profile' | 'summarize' | 'analyze-comprehensive' | 'save' =
+      'load-latest-profile';
     digitizationLogger.log('info', 'analysis', `Bắt đầu phân tích chuyên sâu (${model})`, { memberId: selectedMember.id, model });
     
     try {
       let analysisProfile = profilesRef.current[selectedMember.id] || selectedProfile;
-      if (!isNarrativeSummaryCurrent(analysisProfile, selectedMember)) {
+      if (!isLocalProfileFileId(selectedMember.profileFileId)) {
+        if (!driveAuthorized) {
+          throw new Error('Không thể kiểm tra hồ sơ JSON mới nhất trên Drive. Kết nối lại Google Drive rồi thử phân tích.');
+        }
+        currentStep = 'load-latest-profile';
+        const latestJsonProfile = parseHealthProfile(
+          await loadHealthProfile(selectedMember.profileFileId),
+          selectedMember,
+        );
+        analysisProfile = mergeHealthProfiles(latestJsonProfile, analysisProfile);
+        profilesRef.current = { ...profilesRef.current, [selectedMember.id]: analysisProfile };
+        setProfiles((previous) => ({ ...previous, [selectedMember.id]: analysisProfile }));
+      }
+      if (!isNarrativeSummaryCurrent(analysisProfile)) {
         showToast('Đang cập nhật bản tóm tắt hồ sơ trước khi phân tích...', 'info');
         const savedSummary = await summarizeAndSaveLatestProfile(selectedMember, analysisProfile);
         analysisProfile = savedSummary;

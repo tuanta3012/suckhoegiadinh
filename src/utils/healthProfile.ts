@@ -34,7 +34,7 @@ import {
   standardizeMetricKey,
 } from './healthRecordService';
 import { normalizeClinicalStandardKey } from './clinicalProfileNormalizer';
-import { createNarrativeSummarySourceFingerprint } from './deepDiveDataPrep';
+import { createNarrativeSummarySourceSnapshot } from './deepDiveDataPrep';
 import { buildCycleSummaryForAi, mergeCycleEntries } from './menstrualCycleService';
 import { sanitizeOcrPatientName } from './ocrSubjectRouting';
 
@@ -172,6 +172,7 @@ export function createHealthProfile(member: FamilyMember, now = new Date().toISO
     timeline: [],
     sources: [],
     summary: { latestDiagnoses: [], latestMetrics: {} },
+    dataUpdatedAt: now,
     createdAt: now,
     updatedAt: now,
   };
@@ -694,18 +695,10 @@ export function mergeHealthProfiles(
     Number.isFinite(Date.parse(incoming.summary.narrativeUpdatedAt))
       ? incoming.summary.narrativeUpdatedAt
       : undefined;
-  const incomingNarrativeSourceFingerprint =
-    typeof incoming.summary.narrativeSourceFingerprint === 'string'
-      ? incoming.summary.narrativeSourceFingerprint
-      : undefined;
   const currentNarrativeUpdatedAt =
     current.summary.narrativeUpdatedAt &&
     Number.isFinite(Date.parse(current.summary.narrativeUpdatedAt))
       ? current.summary.narrativeUpdatedAt
-      : undefined;
-  const currentNarrativeSourceFingerprint =
-    typeof current.summary.narrativeSourceFingerprint === 'string'
-      ? current.summary.narrativeSourceFingerprint
       : undefined;
   const incomingNarrativeIsNewer = incomingNarrativeUpdatedAt
     ? !isTimestampStrictlyAfter(
@@ -719,16 +712,13 @@ export function mergeHealthProfiles(
   const narrativeUpdatedAt = incomingNarrativeIsNewer
     ? incomingNarrativeUpdatedAt || currentNarrativeUpdatedAt
     : currentNarrativeUpdatedAt || incomingNarrativeUpdatedAt;
-  const narrativeSourceFingerprint = incomingNarrativeIsNewer
-    ? incomingNarrativeSourceFingerprint
-    : currentNarrativeSourceFingerprint;
   const baseSummary = summarizeTimeline(
     auditedTimeline,
     narrative,
     resolvedMember,
   );
 
-  return {
+  const mergedProfile: HealthProfile = {
     schemaVersion: 2,
     member: resolvedMember,
     timeline: auditedTimeline,
@@ -740,7 +730,6 @@ export function mergeHealthProfiles(
     summary: {
       ...baseSummary,
       ...(narrativeUpdatedAt ? { narrativeUpdatedAt } : {}),
-      ...(narrativeSourceFingerprint ? { narrativeSourceFingerprint } : {}),
       ...(cycleSummary ? { menstrualCycleSummary: cycleSummary } : {}),
     },
     ...(mergedCycles.length > 0 ? { cycles: mergedCycles } : {}),
@@ -754,6 +743,44 @@ export function mergeHealthProfiles(
     createdAt: current.createdAt || incoming.createdAt,
     updatedAt: now,
   };
+  const dataUpdatedAt = createNarrativeSummarySourceSnapshot(current) ===
+    createNarrativeSummarySourceSnapshot(mergedProfile)
+    ? resolveLatestIsoTimestamp(
+        getProfileDataUpdatedAt(current),
+        getProfileDataUpdatedAt(incoming),
+      )
+    : now;
+  return { ...mergedProfile, dataUpdatedAt };
+}
+
+function getProfileDataUpdatedAt(
+  profile: Pick<
+    HealthProfile,
+    | 'dataUpdatedAt'
+    | 'timelineUpdatedAt'
+    | 'medicalHistoryUpdatedAt'
+    | 'cyclesUpdatedAt'
+    | 'cycleSettingsUpdatedAt'
+    | 'timeline'
+    | 'cycles'
+    | 'medicalHistory'
+    | 'updatedAt'
+  >,
+): string | undefined {
+  const clinicalTimestamps = [
+    profile.dataUpdatedAt,
+    profile.timelineUpdatedAt,
+    profile.medicalHistoryUpdatedAt,
+    profile.cyclesUpdatedAt,
+    profile.cycleSettingsUpdatedAt,
+    ...profile.timeline.map((event) => event.recordedAt),
+    ...(profile.cycles || []).map((cycle) => cycle.updatedAt),
+  ].filter((timestamp): timestamp is string =>
+    typeof timestamp === 'string' && Number.isFinite(Date.parse(timestamp)),
+  );
+  return clinicalTimestamps.length > 0
+    ? resolveLatestIsoTimestamp(...clinicalTimestamps)
+    : profile.updatedAt;
 }
 
 function parseComparableEpoch(value?: string): number | null {
@@ -2491,6 +2518,9 @@ export function parseHealthProfile(value: unknown, member: FamilyMember): Health
     ...(typeof data.medicalHistoryUpdatedAt === 'string'
       ? { medicalHistoryUpdatedAt: data.medicalHistoryUpdatedAt }
       : {}),
+    ...(typeof data.dataUpdatedAt === 'string'
+      ? { dataUpdatedAt: data.dataUpdatedAt }
+      : {}),
     createdAt: data.createdAt || new Date().toISOString(),
     updatedAt: data.updatedAt || new Date().toISOString(),
   };
@@ -2505,10 +2535,6 @@ export function parseHealthProfile(value: unknown, member: FamilyMember): Health
       ...(!reconciledTimeline.changed && typeof normalized.summary?.narrativeUpdatedAt === 'string'
         ? { narrativeUpdatedAt: normalized.summary.narrativeUpdatedAt }
         : {}),
-      ...(!reconciledTimeline.changed &&
-      typeof normalized.summary?.narrativeSourceFingerprint === 'string'
-        ? { narrativeSourceFingerprint: normalized.summary.narrativeSourceFingerprint }
-        : {}),
       ...(cycleSummary ? { menstrualCycleSummary: cycleSummary } : {}),
     },
   };
@@ -2519,34 +2545,31 @@ export function isJsonRecord(value: unknown): value is Record<string, unknown> {
 }
 
 export function isNarrativeSummaryCurrent(
-  profile: Pick<HealthProfile, 'member' | 'summary' | 'timeline' | 'timelineUpdatedAt' | 'medicalHistory' | 'cycles'>,
-  member: FamilyMember = profile.member,
+  profile: Pick<
+    HealthProfile,
+    | 'summary'
+    | 'dataUpdatedAt'
+    | 'timelineUpdatedAt'
+    | 'medicalHistoryUpdatedAt'
+    | 'cyclesUpdatedAt'
+    | 'cycleSettingsUpdatedAt'
+    | 'timeline'
+    | 'cycles'
+    | 'medicalHistory'
+    | 'updatedAt'
+  >,
 ): boolean {
   const narrative = profile.summary?.narrative?.trim();
   const narrativeUpdatedAt = profile.summary?.narrativeUpdatedAt;
   if (!narrative || !narrativeUpdatedAt || !Number.isFinite(Date.parse(narrativeUpdatedAt))) {
     return false;
   }
-  const sourceFingerprint = profile.summary?.narrativeSourceFingerprint;
-  if (
-    !sourceFingerprint ||
-    sourceFingerprint !== createNarrativeSummarySourceFingerprint(member, profile)
-  ) {
-    return false;
-  }
-
-  const latestTimelineUpdate = profile.timeline.reduce((latest, event) => {
-    const recordedAt = Date.parse(event.recordedAt);
-    return Number.isFinite(recordedAt) ? Math.max(latest, recordedAt) : latest;
-  }, 0);
-  const explicitTimelineUpdate = profile.timelineUpdatedAt
-    ? Date.parse(profile.timelineUpdatedAt)
-    : Number.NaN;
-  const latestDataUpdate = Number.isFinite(explicitTimelineUpdate)
-    ? Math.max(latestTimelineUpdate, explicitTimelineUpdate)
-    : latestTimelineUpdate;
-
-  return Date.parse(narrativeUpdatedAt) >= latestDataUpdate;
+  const latestDataUpdatedAt = getProfileDataUpdatedAt(profile);
+  return Boolean(
+    latestDataUpdatedAt &&
+      Number.isFinite(Date.parse(latestDataUpdatedAt)) &&
+      Date.parse(narrativeUpdatedAt) >= Date.parse(latestDataUpdatedAt),
+  );
 }
 
 export function mergeDuplicateMemberProfiles(

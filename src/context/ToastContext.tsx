@@ -14,6 +14,19 @@ interface ToastItem {
   type: ToastType;
 }
 
+export function isDuplicateInlineError(
+  message: string,
+  visibleAlerts: Iterable<string>,
+): boolean {
+  const normalize = (value: string) => value.replace(/\s+/g, ' ').trim().toLocaleLowerCase();
+  const normalizedMessage = normalize(message);
+  if (!normalizedMessage) return false;
+  for (const alertText of visibleAlerts) {
+    if (normalize(alertText).includes(normalizedMessage)) return true;
+  }
+  return false;
+}
+
 const ToastContext = createContext<ToastContextType | undefined>(undefined);
 
 export const ToastProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
@@ -28,9 +41,18 @@ export const ToastProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     // Only allow error notifications (red) as requested by user
     if (type !== 'error') return;
 
-    digitizationLogger.log('error', 'ui_toast', message);
     const id = ++nextId.current;
-    setToast({ id, message, type });
+    window.setTimeout(() => {
+      const visibleAlerts = Array.from(document.querySelectorAll<HTMLElement>('[role="alert"]'))
+        .map((alert) => alert.innerText || alert.textContent || '');
+      if (isDuplicateInlineError(message, visibleAlerts)) {
+        digitizationLogger.log('info', 'ui_toast_duplicate_suppressed', message);
+        return;
+      }
+
+      digitizationLogger.log('error', 'ui_toast', message);
+      setToast({ id, message, type });
+    }, 0);
   }, []);
 
   return (

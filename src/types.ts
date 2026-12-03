@@ -207,7 +207,6 @@ export interface HealthSummary {
   clinicalPendingItems?: string[];
   narrative?: string;
   narrativeUpdatedAt?: string;
-  narrativeSourceFingerprint?: string;
   menstrualCycleSummary?: MenstrualCycleSummary;
 }
 
@@ -325,6 +324,7 @@ export interface HealthProfile {
   member: FamilyMember;
   medicalHistory?: MedicalHistory;
   medicalHistoryUpdatedAt?: string;
+  dataUpdatedAt?: string;
   timeline: HealthEvent[];
   timelineUpdatedAt?: string;
   sources: HealthSource[];

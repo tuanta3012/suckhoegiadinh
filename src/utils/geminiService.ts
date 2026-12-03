@@ -1508,7 +1508,7 @@ export async function analyzeComprehensiveHealth(
   profile: HealthProfile,
   model: string = getPreferredAnalysisModel?.() || 'gemini-4-hydrogen',
 ): Promise<{ result: AiDeepAnalysisResult; aiAnalysis: AiAnalysisBlock; modelUsed?: string }> {
-  if (!isNarrativeSummaryCurrent(profile, member)) {
+  if (!isNarrativeSummaryCurrent(profile)) {
     throw new Error('Bản tóm tắt hồ sơ đã cũ hoặc chưa được lưu. Hãy cập nhật tóm tắt trước khi phân tích 4 lớp.');
   }
 

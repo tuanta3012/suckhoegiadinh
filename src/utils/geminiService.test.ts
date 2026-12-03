@@ -53,14 +53,13 @@ import {
 } from './geminiService';
 import { getSharedGeminiKeysForRequest } from './geminiSharedResources';
 import { getFirebaseIdToken } from './googleDriveService';
-import { createNarrativeSummarySourceFingerprint } from './deepDiveDataPrep';
 import { createHealthProfile } from './healthProfile';
 
 const member = { id: 'm1', name: 'Truong Anh Tuan' } as FamilyMember;
 const profile: HealthProfile = createHealthProfile(member);
 profile.summary.narrative = 'Tóm tắt dữ liệu hồ sơ hiện có.';
 profile.summary.narrativeUpdatedAt = new Date().toISOString();
-profile.summary.narrativeSourceFingerprint = createNarrativeSummarySourceFingerprint(member, profile);
+profile.dataUpdatedAt = '2026-01-01T00:00:00.000Z';
 
 function sseResponse(events: unknown[]): Response {
   const body = events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join('');
@@ -476,7 +475,7 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
       ...profile,
       summary: {
         ...profile.summary,
-        narrativeSourceFingerprint: 'stale-source',
+        narrativeUpdatedAt: '2020-01-01T00:00:00.000Z',
       },
     };
 
@@ -577,8 +576,7 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
     } as unknown as HealthProfile;
     bulkyProfile.summary.narrative = 'Tóm tắt dữ liệu hồ sơ đầy đủ.';
     bulkyProfile.summary.narrativeUpdatedAt = new Date().toISOString();
-    bulkyProfile.summary.narrativeSourceFingerprint =
-      createNarrativeSummarySourceFingerprint(member, bulkyProfile);
+    bulkyProfile.dataUpdatedAt = '2026-01-01T00:00:00.000Z';
 
     globalThis.fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({
       success: true,

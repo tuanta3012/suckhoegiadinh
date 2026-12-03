@@ -18,7 +18,6 @@ import {
   updateTimelineEventInProfile,
 } from './healthProfile';
 import { extractEventReviewAlerts } from '../components/TimelineEventEditModal';
-import { createNarrativeSummarySourceFingerprint } from './deepDiveDataPrep';
 
 const member: FamilyMember = {
   id: 'member-1',
@@ -418,25 +417,16 @@ describe('health profile', () => {
     expect(merged.aiAnalysisInvalidatedAt).toBeUndefined();
   });
 
-  it('marks narrative summaries stale after timeline changes and keeps the newest timestamped narrative on merge', () => {
-    const currentWithoutFingerprint = {
+  it('compares narrative timestamps to clinical data timestamps and keeps the newest narrative on merge', () => {
+    const current = {
       ...createHealthProfile(member, '2026-03-10T09:00:00.000Z'),
       timeline: [event],
       timelineUpdatedAt: '2026-03-10T09:00:00.000Z',
+      dataUpdatedAt: '2026-03-10T09:00:00.000Z',
       summary: {
         ...summarizeTimeline([event]),
         narrative: 'Tóm tắt mới nhất',
         narrativeUpdatedAt: '2026-03-10T10:00:00.000Z',
-      },
-    };
-    const current = {
-      ...currentWithoutFingerprint,
-      summary: {
-        ...currentWithoutFingerprint.summary,
-        narrativeSourceFingerprint: createNarrativeSummarySourceFingerprint(
-          member,
-          currentWithoutFingerprint,
-        ),
       },
     };
     const staleIncoming = {
@@ -453,10 +443,17 @@ describe('health profile', () => {
       ...current,
       timelineUpdatedAt: '2026-03-10T11:00:00.000Z',
     })).toBe(false);
+    expect(isNarrativeSummaryCurrent({
+      ...current,
+      dataUpdatedAt: '2026-03-10T11:00:00.000Z',
+      timeline: [{
+        ...event,
+        diagnoses: ['Bệnh lý khác'],
+      }],
+    })).toBe(false);
     expect(mergeHealthProfiles(current, staleIncoming).summary).toMatchObject({
       narrative: 'Tóm tắt mới nhất',
       narrativeUpdatedAt: '2026-03-10T10:00:00.000Z',
-      narrativeSourceFingerprint: current.summary.narrativeSourceFingerprint,
     });
   });
 
@@ -465,13 +462,13 @@ describe('health profile', () => {
     const base = createHealthProfile(femaleMember, '2026-03-10T09:00:00.000Z');
     const current = {
       ...base,
+      dataUpdatedAt: '2026-03-10T09:00:00.000Z',
       summary: {
         ...base.summary,
         narrative: 'Tóm tắt mới.',
         narrativeUpdatedAt: '2026-03-10T10:00:00.000Z',
       },
     };
-    current.summary.narrativeSourceFingerprint = createNarrativeSummarySourceFingerprint(femaleMember, current);
 
     expect(isNarrativeSummaryCurrent(current)).toBe(true);
     expect(isNarrativeSummaryCurrent({
@@ -480,6 +477,7 @@ describe('health profile', () => {
         surgeries: [{ procedure: 'Phẫu thuật', year: '2020' }],
         chronicConditions: [],
       },
+      medicalHistoryUpdatedAt: '2026-03-10T11:00:00.000Z',
     })).toBe(false);
     expect(isNarrativeSummaryCurrent({
       ...current,
@@ -488,12 +486,44 @@ describe('health profile', () => {
         startDate: '2026-03-01',
         updatedAt: '2026-03-10T11:00:00.000Z',
       }],
+      cyclesUpdatedAt: '2026-03-10T11:00:00.000Z',
     })).toBe(false);
-    expect(isNarrativeSummaryCurrent(current, { ...femaleMember, name: 'Tên đã sửa' })).toBe(false);
     expect(isNarrativeSummaryCurrent({
       ...current,
-      summary: { ...current.summary, narrativeSourceFingerprint: undefined },
+      dataUpdatedAt: '2026-03-10T11:00:00.000Z',
     })).toBe(false);
+  });
+
+  it('advances dataUpdatedAt only when clinical summary source data changes', () => {
+    const base = {
+      ...createHealthProfile(member, '2026-03-10T09:00:00.000Z'),
+      timeline: [event],
+      timelineUpdatedAt: '2026-03-10T09:00:00.000Z',
+      dataUpdatedAt: '2026-03-10T09:00:00.000Z',
+      summary: {
+        ...summarizeTimeline([event]),
+        narrative: 'Tóm tắt mới.',
+        narrativeUpdatedAt: '2026-03-10T10:00:00.000Z',
+      },
+    };
+    const metadataOnlySave = mergeHealthProfiles(base, {
+      ...base,
+      updatedAt: '2026-03-10T11:00:00.000Z',
+      summary: {
+        ...base.summary,
+        narrativeUpdatedAt: '2026-03-10T11:00:00.000Z',
+      },
+    }, '2026-03-10T11:00:01.000Z');
+    expect(metadataOnlySave.dataUpdatedAt).toBe('2026-03-10T09:00:00.000Z');
+    expect(isNarrativeSummaryCurrent(metadataOnlySave)).toBe(true);
+
+    const changedDataSave = mergeHealthProfiles(base, {
+      ...base,
+      timeline: [{ ...event, diagnoses: ['Chẩn đoán mới'] }],
+      updatedAt: '2026-03-10T11:00:00.000Z',
+    }, '2026-03-10T11:00:01.000Z');
+    expect(changedDataSave.dataUpdatedAt).toBe('2026-03-10T11:00:01.000Z');
+    expect(isNarrativeSummaryCurrent(changedDataSave)).toBe(false);
   });
 
   it('invalidates aiDeepAnalysis and sets aiAnalysisInvalidatedAt when timeline updates are newer', () => {
