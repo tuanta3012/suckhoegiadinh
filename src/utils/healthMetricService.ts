@@ -1,15 +1,18 @@
 import type { HealthEvent, HealthMetric } from '../types';
 import { sanitizeMetricCrossColumnLeak, standardizeMetricKey } from './healthRecordService';
+import { DEFAULT_CYCLE_LENGTH, DEFAULT_PERIOD_LENGTH, addDaysToIso, diffDaysIso } from './menstrualCycleService';
 
 export const VITAL_HEIGHT_KEY = 'VITAL_HEIGHT';
 export const VITAL_WEIGHT_KEY = 'VITAL_WEIGHT';
 export const VITAL_BP_KEY = 'VITAL_BP';
+export const MENSTRUAL_DAYS_KEY = 'MENSTRUAL_DAYS';
 
 export function isVitalOverviewMetricKey(standardKey: string): boolean {
   return (
     standardKey === VITAL_BP_KEY ||
     standardKey === VITAL_HEIGHT_KEY ||
-    standardKey === VITAL_WEIGHT_KEY
+    standardKey === VITAL_WEIGHT_KEY ||
+    standardKey === MENSTRUAL_DAYS_KEY
   );
 }
 
@@ -138,6 +141,7 @@ const METRIC_DISPLAY_NAMES: Record<string, string> = {
   [VITAL_HEIGHT_KEY]: 'Chiều cao',
   [VITAL_WEIGHT_KEY]: 'Cân nặng',
   [VITAL_BP_KEY]: 'Huyết áp',
+  [MENSTRUAL_DAYS_KEY]: 'Số ngày chu kỳ',
 };
 
 export function getHealthMetricStandardKey(metric: HealthMetric): string {
@@ -392,6 +396,10 @@ function extractVitalPointFromEvent(
     return undefined;
   }
 
+  if (standardKey === MENSTRUAL_DAYS_KEY) {
+    return undefined;
+  }
+
   return undefined;
 }
 
@@ -502,7 +510,8 @@ export function buildHealthMetricChartData(
   const isVitalSeries =
     standardKey === VITAL_HEIGHT_KEY ||
     standardKey === VITAL_WEIGHT_KEY ||
-    standardKey === VITAL_BP_KEY;
+    standardKey === VITAL_BP_KEY ||
+    standardKey === MENSTRUAL_DAYS_KEY;
   const targetNormalizedLabel = isVitalSeries
     ? ''
     : resolveTargetMetricNormalizedLabel(standardKey, orderedEvents);
@@ -513,6 +522,10 @@ export function buildHealthMetricChartData(
     const date = parsedDate.date;
 
     if (isVitalSeries) {
+      if (standardKey === MENSTRUAL_DAYS_KEY) {
+        // Handled below via custom cycle array passed or built from timeline/cycles
+        continue;
+      }
       const vitalPoint = extractVitalPointFromEvent(event, standardKey);
       if (!vitalPoint) continue;
       pointsByDate.set(date, {
@@ -558,6 +571,45 @@ export function buildHealthMetricChartData(
   }
 
   return Array.from(pointsByDate.values()).sort((a, b) => a.date.localeCompare(b.date));
+}
+
+export function buildMenstrualDaysChartData(
+  cycles: Array<{ startDate: string; endDate?: string }> = [],
+  defaultCycleLength: number = DEFAULT_CYCLE_LENGTH,
+): HealthMetricChartPoint[] {
+  const sorted = [...cycles]
+    .filter((c) => c && c.startDate)
+    .sort((a, b) => a.startDate.localeCompare(b.startDate));
+
+  if (sorted.length === 0) return [];
+
+  const points: HealthMetricChartPoint[] = [];
+
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const current = sorted[i];
+    const next = sorted[i + 1];
+    const cycleLength = diffDaysIso(next.startDate, current.startDate);
+    if (cycleLength > 0) {
+      points.push({
+        date: current.startDate,
+        value: cycleLength,
+        unit: 'ngày',
+        facility: 'Chu kỳ kinh nguyệt',
+      });
+    }
+  }
+
+  // If only 1 cycle entry has been recorded, show that single baseline cycle with default/configured cycle length
+  if (points.length === 0 && sorted.length === 1) {
+    points.push({
+      date: sorted[0].startDate,
+      value: defaultCycleLength,
+      unit: 'ngày',
+      facility: 'Chu kỳ kinh nguyệt',
+    });
+  }
+
+  return points;
 }
 
 export interface HealthMetricInfo {
@@ -1332,11 +1384,21 @@ export function resolveHealthMetricDisplayInfo(
   if (standardKey === VITAL_BP_KEY) {
     return {
       name: 'Huyết áp (mmHg)',
-      description: 'Gồm huyết áp tâm thu (đường trên) và huyết áp tâm trương (đường dưới).',
+      description: 'Theo dõi chỉ số huyết áp tâm thu và tâm trương qua các lần khám.',
       normalRangeText: '90/60 - 120/80 mmHg',
-      minNormal: undefined,
-      maxNormal: undefined,
+      minNormal: 90,
+      maxNormal: 120,
       unit: 'mmHg',
+    };
+  }
+  if (standardKey === MENSTRUAL_DAYS_KEY) {
+    return {
+      name: 'Số ngày chu kỳ (ngày)',
+      description: 'Theo dõi độ dài (số ngày) của từng chu kỳ kinh nguyệt qua các lần ghi nhận.',
+      normalRangeText: '21 - 35 ngày',
+      minNormal: 21,
+      maxNormal: 35,
+      unit: 'ngày',
     };
   }
 
@@ -1419,6 +1481,52 @@ export interface HealthMetricOption {
   label: string;
 }
 
+export const CONSECUTIVE_NORMAL_HIDE_THRESHOLD = 3;
+
+function isExemptVitalMetricOption(standardKey: string, label: string): boolean {
+  if (
+    isVitalOverviewMetricKey(standardKey) ||
+    standardKey === 'SYSTOLIC_BP' ||
+    standardKey === 'DIASTOLIC_BP' ||
+    standardKey === MENSTRUAL_DAYS_KEY
+  ) {
+    return true;
+  }
+  const normalized = normalizeLabelForVitalMatch(`${standardKey} ${label}`);
+  return (
+    normalized.includes('huyet ap') ||
+    normalized.includes('blood pressure') ||
+    normalized.includes('chieu cao') ||
+    /\bheight\b/.test(normalized) ||
+    normalized.includes('can nang') ||
+    /\bweight\b/.test(normalized)
+  );
+}
+
+function classifyMetricObservationForTrend(
+  metric: HealthMetric,
+  gender?: 'male' | 'female' | 'other',
+  fallbackRef?: { refRange: string; unit: string },
+): { rangeStatus: HealthMetricRangeStatus; isAbnormal: boolean } {
+  const direct = classifyHealthMetricForDisplay(metric, gender);
+  if (
+    direct.isAbnormal ||
+    direct.rangeStatus === 'normal' ||
+    metric.refRange ||
+    !fallbackRef?.refRange
+  ) {
+    return direct;
+  }
+  return classifyHealthMetricForDisplay(
+    {
+      ...metric,
+      refRange: fallbackRef.refRange,
+      unit: metric.unit || fallbackRef.unit,
+    },
+    gender,
+  );
+}
+
 export function extractAbnormalHealthMetricOptions(
   timeline: HealthEvent[],
   gender?: 'male' | 'female' | 'other',
@@ -1441,14 +1549,101 @@ export function extractAbnormalHealthMetricOptions(
       }
     }
   }
-  return Array.from(optionByGroupKey.values()).filter(
-    (option) => buildHealthMetricChartData(timeline, option.key).length > 0,
-  );
+
+  const orderedEvents = [...timeline].sort((a, b) => {
+    const parsedA = parseHealthEventChartDate(a.date, a.recordedAt);
+    const parsedB = parseHealthEventChartDate(b.date, b.recordedAt);
+    const dateA = parsedA?.timestampMs ?? 0;
+    const dateB = parsedB?.timestampMs ?? 0;
+    if (dateA !== dateB) return dateA - dateB;
+    return new Date(a.recordedAt || 0).getTime() - new Date(b.recordedAt || 0).getTime();
+  });
+
+  const visibleOptions: HealthMetricOption[] = [];
+
+  for (const [groupKey, option] of optionByGroupKey.entries()) {
+    if (buildHealthMetricChartData(timeline, option.key).length === 0) {
+      continue;
+    }
+
+    if (isExemptVitalMetricOption(option.key, option.label)) {
+      visibleOptions.push(option);
+      continue;
+    }
+
+    const metricByDate = new Map<string, HealthMetric>();
+    let fallbackRef: { refRange: string; unit: string } | undefined;
+
+    for (const event of orderedEvents) {
+      const parsedDate = parseHealthEventChartDate(event.date, event.recordedAt);
+      if (!parsedDate) continue;
+
+      const matching = (event.metrics || []).filter((metric) => {
+        const key = getHealthMetricStandardKey(metric);
+        if (!key) return false;
+        const label = getHealthMetricDisplayName(key, metric.name).normalize('NFC');
+        const candidateGroupKey = normalizeMetricLabelForOptionKey(label) || key;
+        return candidateGroupKey === groupKey;
+      });
+      if (matching.length === 0) continue;
+
+      for (const item of matching) {
+        if (item.refRange && item.refRange.trim()) {
+          fallbackRef = { refRange: item.refRange.trim(), unit: item.unit || '' };
+        }
+      }
+
+      const numericCandidates = matching.filter(
+        (item) => parseMetricValue(item.value) !== undefined,
+      );
+      const pool = numericCandidates.length > 0 ? numericCandidates : matching;
+      const bestMetric = [...pool].sort((a, b) => {
+        const aExact = getHealthMetricStandardKey(a) === option.key ? 1 : 0;
+        const bExact = getHealthMetricStandardKey(b) === option.key ? 1 : 0;
+        if (aExact !== bExact) return bExact - aExact;
+        const aMeta = (a.unit ? 1 : 0) + (a.refRange ? 1 : 0);
+        const bMeta = (b.unit ? 1 : 0) + (b.refRange ? 1 : 0);
+        return bMeta - aMeta;
+      })[0];
+
+      metricByDate.set(parsedDate.date, bestMetric);
+    }
+
+    const chronologicalObservations = Array.from(metricByDate.entries())
+      .sort(([dateA], [dateB]) => dateA.localeCompare(dateB))
+      .map(([, metric]) => metric);
+
+    let hasEverAbnormal = false;
+    let consecutiveNormalCount = 0;
+
+    for (const metric of chronologicalObservations) {
+      const { rangeStatus, isAbnormal } = classifyMetricObservationForTrend(
+        metric,
+        gender,
+        fallbackRef,
+      );
+      if (isAbnormal) {
+        hasEverAbnormal = true;
+        consecutiveNormalCount = 0;
+      } else if (rangeStatus === 'normal') {
+        consecutiveNormalCount += 1;
+      } else {
+        consecutiveNormalCount = 0;
+      }
+    }
+
+    if (hasEverAbnormal && consecutiveNormalCount < CONSECUTIVE_NORMAL_HIDE_THRESHOLD) {
+      visibleOptions.push(option);
+    }
+  }
+
+  return visibleOptions;
 }
 
 export function extractOverviewHealthMetricOptions(
   timeline: HealthEvent[],
   gender?: 'male' | 'female' | 'other',
+  cycles?: Array<{ startDate: string; endDate?: string }> ,
 ): HealthMetricOption[] {
   const optionsByGroupKey = new Map<string, HealthMetricOption>();
 
@@ -1462,6 +1657,10 @@ export function extractOverviewHealthMetricOptions(
 
   if (buildHealthMetricChartData(timeline, VITAL_BP_KEY).length > 0) {
     addOption({ key: VITAL_BP_KEY, label: 'Huyết áp' });
+  }
+
+  if (gender === 'female' && cycles && cycles.length > 0) {
+    addOption({ key: MENSTRUAL_DAYS_KEY, label: 'Số ngày chu kỳ' });
   }
 
   for (const abnormalOption of extractAbnormalHealthMetricOptions(timeline, gender)) {

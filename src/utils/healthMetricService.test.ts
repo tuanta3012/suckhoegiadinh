@@ -3,6 +3,7 @@ import type { HealthEvent, HealthMetric } from '../types';
 import { parseRobustJson, sanitizeMetricCrossColumnLeak, standardizeMetricKey } from './healthRecordService';
 import {
   buildHealthMetricChartData,
+  buildMenstrualDaysChartData,
   extractAbnormalHealthMetricOptions,
   extractOverviewHealthMetricOptions,
   formatUnifiedMetricForDisplay,
@@ -11,6 +12,7 @@ import {
   getHealthMetricRangeStatus,
   getHealthMetricStandardKey,
   isVitalOverviewMetricKey,
+  MENSTRUAL_DAYS_KEY,
   partitionHealthMetricsForDisplay,
   resolveHealthMetricDisplayInfo,
   VITAL_BP_KEY,
@@ -811,4 +813,167 @@ describe('Overview vital signs (height, weight, blood pressure)', () => {
     expect(partitionHealthMetricsForDisplay([eagMetric], 'male').abnormal).toHaveLength(0);
   });
 });
+
+describe('consecutive normal hiding rule for overview health metrics', () => {
+  it('keeps abnormal metrics visible after 1 or 2 normal readings, hides after 3 consecutive normal readings, and restores on recurrence', () => {
+    const baseTimeline: HealthEvent[] = [
+      // Unsorted order in array to verify chronological sorting
+      makeEvent('2025-03-10', [
+        { name: 'Glucose', value: 5.2, unit: 'mmol/L', refRange: '3.9 - 6.1' },
+      ]),
+      makeEvent('2025-01-10', [
+        { name: 'Glucose', value: 7.4, unit: 'mmol/L', refRange: '3.9 - 6.1' },
+      ]),
+      makeEvent('2025-02-10', [
+        { name: 'Glucose', value: 5.4, unit: 'mmol/L', refRange: '3.9 - 6.1' },
+      ]),
+    ];
+
+    // 1 abnormal + 2 consecutive normal -> still visible
+    expect(extractAbnormalHealthMetricOptions(baseTimeline, 'male')).toEqual([
+      { key: 'GLUCOSE', label: 'Glucose' },
+    ]);
+
+    // Add 3rd consecutive normal reading (without repeating refRange for custom metric test too)
+    const threeNormalTimeline: HealthEvent[] = [
+      ...baseTimeline,
+      makeEvent('2025-04-10', [
+        { name: 'Glucose', value: 5.1, unit: 'mmol/L' },
+      ]),
+      makeEvent('2025-01-10', [
+        { name: 'Chỉ số đặc hiệu XYZ', value: 18, unit: 'U/L', refRange: '0 - 10' },
+      ]),
+      makeEvent('2025-02-10', [
+        { name: 'Chỉ số đặc hiệu XYZ', value: 7, unit: 'U/L' },
+      ]),
+      makeEvent('2025-03-10', [
+        { name: 'Chỉ số đặc hiệu XYZ', value: 8, unit: 'U/L' },
+      ]),
+      makeEvent('2025-04-10', [
+        { name: 'Chỉ số đặc hiệu XYZ', value: 6, unit: 'U/L' },
+      ]),
+    ];
+
+    expect(extractAbnormalHealthMetricOptions(threeNormalTimeline, 'male')).toEqual([]);
+
+    // New abnormal reading occurs later -> immediately reappears
+    const recurredTimeline: HealthEvent[] = [
+      ...threeNormalTimeline,
+      makeEvent('2025-05-10', [
+        { name: 'Glucose', value: 6.9, unit: 'mmol/L', refRange: '3.9 - 6.1' },
+      ]),
+    ];
+
+    expect(extractAbnormalHealthMetricOptions(recurredTimeline, 'male')).toEqual([
+      { key: 'GLUCOSE', label: 'Glucose' },
+    ]);
+  });
+
+  it('never hides blood pressure, height, or weight even after 3+ consecutive normal measurements', () => {
+    const timeline: HealthEvent[] = [
+      {
+        ...makeEvent('2025-01-10', [
+          { name: 'Cholesterol', value: 6.0, unit: 'mmol/L', refRange: '< 5.2' },
+        ]),
+        physicalExam: { height_cm: 170, weight_kg: 64, bp_mmHg: '118/76' },
+      },
+      {
+        ...makeEvent('2025-02-10', [
+          { name: 'Cholesterol', value: 4.8, unit: 'mmol/L', refRange: '< 5.2' },
+        ]),
+        physicalExam: { height_cm: 170, weight_kg: 64.5, bp_mmHg: '116/74' },
+      },
+      {
+        ...makeEvent('2025-03-10', [
+          { name: 'Cholesterol', value: 4.6, unit: 'mmol/L', refRange: '< 5.2' },
+        ]),
+        physicalExam: { height_cm: 170, weight_kg: 65, bp_mmHg: '115/75' },
+      },
+      {
+        ...makeEvent('2025-04-10', [
+          { name: 'Cholesterol', value: 4.5, unit: 'mmol/L', refRange: '< 5.2' },
+        ]),
+        physicalExam: { height_cm: 170, weight_kg: 64.2, bp_mmHg: '118/78' },
+      },
+    ];
+
+    expect(extractOverviewHealthMetricOptions(timeline, 'male')).toEqual([
+      { key: VITAL_BP_KEY, label: 'Huyết áp' },
+      { key: VITAL_HEIGHT_KEY, label: 'Chiều cao' },
+      { key: VITAL_WEIGHT_KEY, label: 'Cân nặng' },
+    ]);
+  });
+
+  describe('Menstrual cycle days trend chart', () => {
+    it('computes cycle length in days between consecutive recorded periods', () => {
+      const cycles = [
+        { startDate: '2026-01-01', endDate: '2026-01-06' },
+        { startDate: '2026-01-29', endDate: '2026-02-03' },
+        { startDate: '2026-02-27', endDate: '2026-03-04' },
+      ];
+
+      const chartData = buildMenstrualDaysChartData(cycles);
+      expect(chartData).toEqual([
+        {
+          date: '2026-01-01',
+          value: 28, // diffDaysIso('2026-01-29', '2026-01-01')
+          unit: 'ngày',
+          facility: 'Chu kỳ kinh nguyệt',
+        },
+        {
+          date: '2026-01-29',
+          value: 29, // diffDaysIso('2026-02-27', '2026-01-29')
+          unit: 'ngày',
+          facility: 'Chu kỳ kinh nguyệt',
+        },
+      ]);
+    });
+
+    it('returns a baseline point for a single recorded cycle using default or configured cycle length', () => {
+      const singleCycle = [{ startDate: '2026-03-01' }];
+      expect(buildMenstrualDaysChartData(singleCycle, 30)).toEqual([
+        {
+          date: '2026-03-01',
+          value: 30,
+          unit: 'ngày',
+          facility: 'Chu kỳ kinh nguyệt',
+        },
+      ]);
+      expect(buildMenstrualDaysChartData([])).toEqual([]);
+    });
+
+    it('places Số ngày chu kỳ option immediately after Blood Pressure for female members', () => {
+      const timeline = [
+        {
+          ...makeEvent('2025-05-10', []),
+          physicalExam: { bp_mmHg: '115/75', height_cm: 160, weight_kg: 50 },
+        },
+      ];
+      const cycles = [
+        { startDate: '2026-01-01' },
+        { startDate: '2026-01-29' },
+      ];
+
+      const femaleOptions = extractOverviewHealthMetricOptions(timeline, 'female', cycles);
+      expect(femaleOptions[0]).toEqual({ key: VITAL_BP_KEY, label: 'Huyết áp' });
+      expect(femaleOptions[1]).toEqual({ key: MENSTRUAL_DAYS_KEY, label: 'Số ngày chu kỳ' });
+
+      const maleOptions = extractOverviewHealthMetricOptions(timeline, 'male', cycles);
+      expect(maleOptions.some((o) => o.key === MENSTRUAL_DAYS_KEY)).toBe(false);
+    });
+
+    it('resolves proper display info and 21-35 days normal range for Số ngày chu kỳ', () => {
+      const info = resolveHealthMetricDisplayInfo(MENSTRUAL_DAYS_KEY, [], 'female');
+      expect(info).toMatchObject({
+        name: 'Số ngày chu kỳ (ngày)',
+        normalRangeText: '21 - 35 ngày',
+        minNormal: 21,
+        maxNormal: 35,
+        unit: 'ngày',
+      });
+      expect(isVitalOverviewMetricKey(MENSTRUAL_DAYS_KEY)).toBe(true);
+    });
+  });
+});
+
 

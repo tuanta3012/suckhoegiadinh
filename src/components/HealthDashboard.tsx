@@ -151,16 +151,19 @@ import {
 import { createNarrativeSummarySourceSnapshot } from '../utils/deepDiveDataPrep';
 import {
   buildHealthMetricChartData,
+  buildMenstrualDaysChartData,
   extractOverviewHealthMetricOptions,
   formatUnifiedMetricForDisplay,
   getHealthMetricBasicDescription,
   getHealthMetricDisplayName,
   getHealthMetricRangeStatus,
   isVitalOverviewMetricKey,
+  MENSTRUAL_DAYS_KEY,
   partitionHealthMetricsForDisplay,
   resolveHealthMetricDisplayInfo,
 } from '../utils/healthMetricService';
 import { standardizeMetricKey } from '../utils/healthRecordService';
+import { calculateCycleMetrics, DEFAULT_CYCLE_LENGTH } from '../utils/menstrualCycleService';
 import {
   analyzeComprehensiveHealth,
   cleanErrorMessage,
@@ -3259,19 +3262,31 @@ export function HealthDashboard({
   const selectedProfile = selectedMember ? profiles[selectedMember.id] : null;
   const trackerMember =
     members.find((member) => member.id === trackerState.memberId) || selectedMember;
-  // Extract abnormal lab metrics plus recorded vital signs (height, weight, blood pressure) over time
+  // Extract abnormal lab metrics plus recorded vital signs and menstrual cycle days over time
   const metricOptions = useMemo(() => {
     if (!selectedProfile?.timeline) return [];
-    return extractOverviewHealthMetricOptions(selectedProfile.timeline, selectedMember?.gender);
+    const avgPeriod = selectedProfile.cycles ? calculateCycleMetrics(selectedProfile.cycles, selectedProfile.cycleSettings).averagePeriodLength : 5;
+    return extractOverviewHealthMetricOptions(
+      selectedProfile.timeline,
+      selectedMember?.gender,
+      selectedProfile.cycles,
+    );
   }, [selectedProfile, selectedMember?.gender]);
   useEffect(() => {
     if (metricOptions.length > 0 && !metricOptions.some(({ key }) => key === selectedMetric)) {
       setSelectedMetric(metricOptions[0].key);
+    } else if (metricOptions.length === 0 && selectedMetric) {
+      setSelectedMetric('');
     }
   }, [metricOptions, selectedMetric]);
   // Chart data for chosen metric
   const chartData = useMemo(() => {
-    if (!selectedProfile?.timeline || !selectedMetric) return [];
+    if (!selectedProfile || !selectedMetric) return [];
+    if (selectedMetric === MENSTRUAL_DAYS_KEY) {
+      const avgCycle = selectedProfile.cycleSettings?.defaultCycleLength || DEFAULT_CYCLE_LENGTH;
+      return buildMenstrualDaysChartData(selectedProfile.cycles || [], avgCycle);
+    }
+    if (!selectedProfile.timeline) return [];
     return buildHealthMetricChartData(selectedProfile.timeline, selectedMetric);
   }, [selectedProfile, selectedMetric]);
   // Filtered timeline (smart keyword + event type)
