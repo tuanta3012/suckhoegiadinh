@@ -325,6 +325,7 @@ export interface HealthProfile {
   medicalHistory?: MedicalHistory;
   medicalHistoryUpdatedAt?: string;
   dataUpdatedAt?: string;
+  lastOcrCompletedAt?: string;
   timeline: HealthEvent[];
   timelineUpdatedAt?: string;
   sources: HealthSource[];

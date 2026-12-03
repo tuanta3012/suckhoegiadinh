@@ -717,6 +717,10 @@ export function mergeHealthProfiles(
     narrative,
     resolvedMember,
   );
+  const lastOcrCompletedAt = resolveLatestIsoTimestamp(
+    current.lastOcrCompletedAt,
+    incoming.lastOcrCompletedAt,
+  );
 
   const mergedProfile: HealthProfile = {
     schemaVersion: 2,
@@ -740,6 +744,7 @@ export function mergeHealthProfiles(
     ...(nextInvalidatedAt ? { aiAnalysisInvalidatedAt: nextInvalidatedAt } : {}),
     medicalHistory: nextMedicalHistory,
     ...(nextMedicalHistoryUpdatedAt ? { medicalHistoryUpdatedAt: nextMedicalHistoryUpdatedAt } : {}),
+    ...(lastOcrCompletedAt ? { lastOcrCompletedAt } : {}),
     createdAt: current.createdAt || incoming.createdAt,
     updatedAt: now,
   };
@@ -2521,6 +2526,9 @@ export function parseHealthProfile(value: unknown, member: FamilyMember): Health
     ...(typeof data.dataUpdatedAt === 'string'
       ? { dataUpdatedAt: data.dataUpdatedAt }
       : {}),
+    ...(typeof data.lastOcrCompletedAt === 'string'
+      ? { lastOcrCompletedAt: data.lastOcrCompletedAt }
+      : {}),
     createdAt: data.createdAt || new Date().toISOString(),
     updatedAt: data.updatedAt || new Date().toISOString(),
   };
@@ -2698,6 +2706,10 @@ export function mergeDuplicateMemberProfiles(
     didTimelineEventsChange(primaryProfile.timeline, consolidatedTimeline);
 
   const auditedConsolidatedTimeline = auditProfileAnomalies(consolidatedTimeline, mergedMember);
+  const lastOcrCompletedAt = resolveLatestIsoTimestamp(
+    primaryProfile.lastOcrCompletedAt,
+    duplicateProfile.lastOcrCompletedAt,
+  );
 
   const mergedProfile: HealthProfile = {
     schemaVersion: 2,
@@ -2739,6 +2751,7 @@ export function mergeDuplicateMemberProfiles(
           ),
         }
       : {}),
+    ...(lastOcrCompletedAt ? { lastOcrCompletedAt } : {}),
     createdAt: primaryProfile.createdAt || duplicateProfile.createdAt || now,
     updatedAt: now,
   };

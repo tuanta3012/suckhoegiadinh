@@ -1384,10 +1384,55 @@ export function HealthDashboard({
       showToast('Không thể xóa trạng thái khôi phục OCR khỏi thiết bị.', 'error');
     }
   }
+  async function persistOcrCompletionTimestamps(memberIds: string[]): Promise<string[]> {
+    const allMembers = workspaceRef.current?.family.members || members;
+    const failedMembers: string[] = [];
+    for (const memberId of memberIds) {
+      const member = allMembers.find((item) => item.id === memberId);
+      const profile = profilesRef.current[memberId];
+      if (!member || !profile) {
+        failedMembers.push(member?.name || memberId);
+        digitizationLogger.log(
+          'error',
+          'ocr_completion_timestamp_error',
+          `Không tìm thấy hồ sơ đã lưu để đánh dấu hoàn tất OCR cho thành viên ${memberId}.`,
+          { memberId },
+        );
+        continue;
+      }
+      const completedAt = new Date().toISOString();
+      try {
+        const saved = await saveHealthProfile(member.profileFileId, {
+          ...profile,
+          lastOcrCompletedAt: completedAt,
+          updatedAt: completedAt,
+        });
+        profilesRef.current = { ...profilesRef.current, [memberId]: saved };
+        setProfiles((previous) => ({ ...previous, [memberId]: saved }));
+        digitizationLogger.log(
+          saved.syncPending ? 'warn' : 'info',
+          'ocr_completion_timestamp_saved',
+          saved.syncPending
+            ? `Đã xếp hàng lưu mốc hoàn tất OCR cho ${member.name}; đang chờ đồng bộ.`
+            : `Đã lưu mốc hoàn tất OCR cho ${member.name}.`,
+          { memberId, completedAt, syncPending: Boolean(saved.syncPending) },
+        );
+      } catch (error) {
+        failedMembers.push(member.name);
+        digitizationLogger.log(
+          'error',
+          'ocr_completion_timestamp_error',
+          `Không thể lưu mốc hoàn tất OCR cho ${member.name}: ${error instanceof Error ? error.message : String(error)}`,
+          { memberId, error: error instanceof Error ? error.message : String(error) },
+        );
+      }
+    }
+    return failedMembers;
+  }
   async function summarizeAndSaveLatestProfile(
     member: FamilyMember,
     profile: HealthProfile,
-  ): Promise<HealthProfile> {
+  ): Promise<HealthProfile | null> {
     let sourceProfile = profile;
     for (let attempt = 0; attempt < 2; attempt++) {
       const narrative = await summarizeHealthProfile(member, sourceProfile);
@@ -1406,13 +1451,19 @@ export function HealthDashboard({
       if (isNarrativeSummaryCurrent(saved)) return saved;
       sourceProfile = saved;
       digitizationLogger.log(
-        'warn',
+        'info',
         'summary_stale_after_save',
-        `Hồ sơ ${member.name} vừa thay đổi trong lúc tạo tóm tắt; sẽ tổng hợp lại từ phiên bản mới nhất.`,
+        `Tóm tắt ${member.name} chưa xác nhận được là mới nhất sau khi lưu; sẽ thử lại từ hồ sơ vừa lưu.`,
         { memberId: member.id, attempt: attempt + 1 },
       );
     }
-    throw new Error('Hồ sơ tiếp tục thay đổi trong lúc tạo tóm tắt. Hãy đợi đồng bộ xong rồi thử lại.');
+    digitizationLogger.log(
+      'warn',
+      'summary_freshness_unconfirmed',
+      `Không xác nhận được freshness của tóm tắt ${member.name}; bỏ qua phân tích tự động, dữ liệu OCR đã được lưu.`,
+      { memberId: member.id },
+    );
+    return null;
   }
   async function runFamilyDoctorSummaryAfterQueue(memberIds: string[]) {
     const updatedMemberIds = Array.from(new Set(memberIds));
@@ -1471,6 +1522,7 @@ export function HealthDashboard({
               aiAnalysisInvalidatedAt: pipelineNow,
             },
           );
+          if (!summarySaved) continue;
           let aiDeepAnalysis: HealthProfile['aiDeepAnalysis'] = undefined;
           let aiAnalysis: HealthProfile['aiAnalysis'] = undefined;
           let aiAnalysisInvalidatedAt: string | undefined = pipelineNow;
@@ -1698,7 +1750,7 @@ export function HealthDashboard({
     queueOcrPrefetchJobsRef.current = [];
     activeQueuePrimaryFileSizeRef.current = 0;
   }
-  function processNextInQueue(expectedContext?: QueueItemContext) {
+  async function processNextInQueue(expectedContext?: QueueItemContext) {
     if (!expectedContext) return;
     if (
       activeQueueRunIdRef.current !== expectedContext.runId ||
@@ -1787,6 +1839,7 @@ export function HealthDashboard({
       const completedCount = Math.max(0, finalTotal - failedCount);
       const updatedMemberIds = Array.from(updatedQueueMemberIdsRef.current);
       updatedQueueMemberIdsRef.current.clear();
+      const completionTimestampFailures = await persistOcrCompletionTimestamps(updatedMemberIds);
       cancelAllQueueOcrPrefetches();
       uploadQueueRef.current = [];
       sourceQueueRef.current = [];
@@ -1800,19 +1853,33 @@ export function HealthDashboard({
       isUploadingRef.current = false;
       setIsUploading(false);
       digitizationLogger.log(
-        failedCount > 0 ? 'warn' : 'info',
+        failedCount > 0 || completionTimestampFailures.length > 0 ? 'warn' : 'info',
         'queue_finish',
-        failedCount > 0
+        completionTimestampFailures.length > 0
+          ? `OCR đã lưu xong; không cập nhật được mốc hoàn tất cho ${completionTimestampFailures.length} thành viên.`
+          : failedCount > 0
           ? `Hoàn tất hàng đợi: ${completedCount}/${finalTotal} tệp xử lý xong, ${failedCount} tệp lỗi cần chạy lại.`
-          : `Đã số hóa thành công toàn bộ ${finalTotal} tệp trong hàng đợi! Bạn có thể bấm "AI Y khoa Chuyên sâu" khi sẵn sàng tổng hợp.`,
-        { totalFiles: finalTotal, completedFiles: completedCount, failedFiles: failedCount }
+          : `Đã lưu OCR thành công cho ${updatedMemberIds.length} hồ sơ.`,
+        {
+          totalFiles: finalTotal,
+          completedFiles: completedCount,
+          failedFiles: failedCount,
+          completionTimestampFailures: completionTimestampFailures.length,
+        }
       );
-      showToast(
-        failedCount > 0
-          ? `Đã xử lý ${completedCount}/${finalTotal} tệp. ${failedCount} tệp lỗi vẫn được giữ lại để chạy lại OCR.`
-          : `Đã nhập dữ liệu xong ${finalTotal} tệp vào hồ sơ! Bấm nút "AI Y khoa Chuyên sâu" để cập nhật tổng kết.`,
-        failedCount > 0 ? 'info' : 'success',
-      );
+      if (completionTimestampFailures.length > 0) {
+        showToast(
+          `OCR đã lưu dữ liệu, nhưng chưa ghi được mốc hoàn tất cho: ${completionTimestampFailures.join(', ')}.`,
+          'error',
+        );
+      } else {
+        showToast(
+          failedCount > 0
+            ? `Đã xử lý ${completedCount}/${finalTotal} tệp. ${failedCount} tệp lỗi vẫn được giữ lại để chạy lại OCR.`
+            : `Đã lưu dữ liệu OCR và mốc hoàn tất cho ${updatedMemberIds.length} hồ sơ.`,
+          failedCount > 0 ? 'info' : 'success',
+        );
+      }
       const allMembers = workspaceRef.current?.family.members || members;
       const updatedMembers = updatedMemberIds
         .map((id) => allMembers.find((m) => m.id === id))

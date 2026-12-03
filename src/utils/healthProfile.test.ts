@@ -517,6 +517,18 @@ describe('health profile', () => {
     expect(metadataOnlySave.dataUpdatedAt).toBe('2026-03-10T09:00:00.000Z');
     expect(isNarrativeSummaryCurrent(metadataOnlySave)).toBe(true);
 
+    const ocrCompletionSave = mergeHealthProfiles(base, {
+      ...base,
+      lastOcrCompletedAt: '2026-03-10T11:00:00.000Z',
+      updatedAt: '2026-03-10T11:00:00.000Z',
+    }, '2026-03-10T11:00:01.000Z');
+    expect(ocrCompletionSave.lastOcrCompletedAt).toBe('2026-03-10T11:00:00.000Z');
+    expect(ocrCompletionSave.dataUpdatedAt).toBe('2026-03-10T09:00:00.000Z');
+    expect(isNarrativeSummaryCurrent(ocrCompletionSave)).toBe(true);
+    expect(parseHealthProfile(ocrCompletionSave, member).lastOcrCompletedAt).toBe(
+      '2026-03-10T11:00:00.000Z',
+    );
+
     const changedDataSave = mergeHealthProfiles(base, {
       ...base,
       timeline: [{ ...event, diagnoses: ['Chẩn đoán mới'] }],
