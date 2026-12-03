@@ -1660,7 +1660,7 @@ export function extractOverviewHealthMetricOptions(
   }
 
   if (gender === 'female' && cycles && cycles.length > 0) {
-    addOption({ key: MENSTRUAL_DAYS_KEY, label: 'Số ngày chu kỳ' });
+    addOption({ key: MENSTRUAL_DAYS_KEY, label: 'Kỳ kinh nguyệt' });
   }
 
   for (const abnormalOption of extractAbnormalHealthMetricOptions(timeline, gender)) {

@@ -942,7 +942,7 @@ describe('consecutive normal hiding rule for overview health metrics', () => {
       expect(buildMenstrualDaysChartData([])).toEqual([]);
     });
 
-    it('places Số ngày chu kỳ option immediately after Blood Pressure for female members', () => {
+    it('places Kỳ kinh nguyệt option immediately after Blood Pressure for female members', () => {
       const timeline = [
         {
           ...makeEvent('2025-05-10', []),
@@ -956,7 +956,7 @@ describe('consecutive normal hiding rule for overview health metrics', () => {
 
       const femaleOptions = extractOverviewHealthMetricOptions(timeline, 'female', cycles);
       expect(femaleOptions[0]).toEqual({ key: VITAL_BP_KEY, label: 'Huyết áp' });
-      expect(femaleOptions[1]).toEqual({ key: MENSTRUAL_DAYS_KEY, label: 'Số ngày chu kỳ' });
+      expect(femaleOptions[1]).toEqual({ key: MENSTRUAL_DAYS_KEY, label: 'Kỳ kinh nguyệt' });
 
       const maleOptions = extractOverviewHealthMetricOptions(timeline, 'male', cycles);
       expect(maleOptions.some((o) => o.key === MENSTRUAL_DAYS_KEY)).toBe(false);
