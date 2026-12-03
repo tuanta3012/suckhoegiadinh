@@ -18,6 +18,8 @@ import {
   updateTimelineEventInProfile,
 } from './healthProfile';
 import { extractEventReviewAlerts } from '../components/TimelineEventEditModal';
+import { createNarrativeSummarySourceSnapshot } from './deepDiveDataPrep';
+import { mergeHealthEvents } from './deduplicationService';
 
 const member: FamilyMember = {
   id: 'member-1',
@@ -1520,4 +1522,329 @@ describe('health profile', () => {
     expect(savedNov.metrics.find((m) => m.standardKey === 'GLUCOSE')?.value).toBe(4.21);
     expect(corrected.summary.latestMetrics.GLUCOSE?.value).toBe(4.21);
   });
+
+  it('ignores unit-only differences in bloodPressure comparisons and strips stale false-positive BP warnings', () => {
+    const rawProfile = {
+      schemaVersion: 2,
+      member,
+      timeline: [{
+        ...event,
+        sourceFileId: 'pdf-main',
+        additionalSources: [{ driveFileId: 'bp-img', fileName: 'kham-benh-2026-11-27-trang1-4348.jpg' }],
+        physicalExam: { bp_mmHg: '136/84 mmHg' },
+        vitals: { bloodPressure: '136/84 mmHg', heightCm: null, weightKg: null },
+        needsReview: true,
+        reviewNote:
+          'Sinh hiệu bloodPressure trong nguồn kham-benh-2026-11-27-trang1-4348.jpg (136/84) khác giá trị đã trích xuất (136/84 mmHg); cần đối chiếu.',
+      }],
+      sources: [
+        {
+          driveFileId: 'pdf-main',
+          fileName: 'phieu-kham.pdf',
+          mimeType: 'application/pdf',
+          uploadedAt: '2026-11-27T08:00:00.000Z',
+          status: 'processed',
+          contentIndexPages: [],
+        },
+        {
+          driveFileId: 'bp-img',
+          fileName: 'kham-benh-2026-11-27-trang1-4348.jpg',
+          mimeType: 'image/jpeg',
+          uploadedAt: '2026-11-27T08:01:00.000Z',
+          status: 'processed',
+          mergedIntoFileId: 'pdf-main',
+          contentIndexPages: ['Huyết áp: 136/84 mmHg.'],
+        },
+      ],
+      summary: { latestDiagnoses: [], latestMetrics: {} },
+    };
+
+    const parsedOnce = parseHealthProfile(rawProfile, member);
+    expect(parsedOnce.timeline[0].needsReview).toBeUndefined();
+    expect(parsedOnce.timeline[0].reviewNote).toBeUndefined();
+
+    const savedFresh = {
+      ...parsedOnce,
+      summary: {
+        ...parsedOnce.summary,
+        narrative: 'Tóm tắt sạch.',
+        narrativeUpdatedAt: new Date(
+          Math.max(Date.now(), Date.parse(parsedOnce.timelineUpdatedAt || '') + 1000),
+        ).toISOString(),
+      },
+    };
+    const parsedTwice = parseHealthProfile(savedFresh, member);
+    expect(parsedTwice.timelineUpdatedAt).toBe(savedFresh.timelineUpdatedAt);
+    expect(isNarrativeSummaryCurrent(parsedTwice)).toBe(true);
+  });
+
+  it('preserves simultaneous DOB anomalies and source-index review notes without looping summary invalidation', () => {
+    const owner: FamilyMember = {
+      ...member,
+      name: 'Vũ Thị Tú Anh',
+      birthDate: '1981-03-15',
+      gender: 'female',
+    };
+    const rawProfile = {
+      schemaVersion: 2,
+      member: owner,
+      timeline: [{
+        ...event,
+        sourceFileId: 'pdf-main',
+        additionalSources: [{ driveFileId: 'vitals-img', fileName: 'kham-trang1.jpg' }],
+        patientBirthDate: '1983-03-15',
+        physicalExam: { weight_kg: 52 },
+        vitals: { bloodPressure: null, heightCm: null, weightKg: 52 },
+      }],
+      sources: [
+        {
+          driveFileId: 'pdf-main',
+          fileName: 'phieu-kham.pdf',
+          mimeType: 'application/pdf',
+          uploadedAt: '2026-11-27T08:00:00.000Z',
+          status: 'processed',
+          contentIndexPages: [],
+        },
+        {
+          driveFileId: 'vitals-img',
+          fileName: 'kham-trang1.jpg',
+          mimeType: 'image/jpeg',
+          uploadedAt: '2026-11-27T08:01:00.000Z',
+          status: 'processed',
+          mergedIntoFileId: 'pdf-main',
+          contentIndexPages: ['Cân nặng: 66.6 kg.'],
+        },
+      ],
+      summary: { latestDiagnoses: [], latestMetrics: {} },
+    };
+
+    const parsedOnce = parseHealthProfile(rawProfile, owner);
+    expect(parsedOnce.timeline[0].reviewNote).toContain('Năm sinh trên phiếu');
+    expect(parsedOnce.timeline[0].reviewNote).toContain('Sinh hiệu weightKg trong nguồn kham-trang1.jpg');
+
+    const withFreshSummary: HealthProfile = {
+      ...parsedOnce,
+      summary: {
+        ...parsedOnce.summary,
+        narrative: 'Tóm tắt mới nhất.',
+        narrativeUpdatedAt: new Date(
+          Date.parse(parsedOnce.timelineUpdatedAt || '') + 1000,
+        ).toISOString(),
+      },
+    };
+    const parsedTwice = parseHealthProfile(withFreshSummary, owner);
+    expect(parsedTwice.timeline[0].reviewNote).toContain('Năm sinh trên phiếu');
+    expect(parsedTwice.timeline[0].reviewNote).toContain('Sinh hiệu weightKg trong nguồn kham-trang1.jpg');
+    expect(parsedTwice.timelineUpdatedAt).toBe(parsedOnce.timelineUpdatedAt);
+    expect(isNarrativeSummaryCurrent(parsedTwice)).toBe(true);
+
+    const merged = mergeHealthProfiles(parsedTwice, withFreshSummary);
+    expect(isNarrativeSummaryCurrent(merged)).toBe(true);
+  });
+
+  it('does not re-flag source mismatches after a user confirms and saves the event', () => {
+    const rawProfile = {
+      schemaVersion: 2,
+      member,
+      timeline: [{
+        ...event,
+        sourceFileId: 'pdf-main',
+        additionalSources: [{ driveFileId: 'vitals-img', fileName: 'kham-trang1.jpg' }],
+        physicalExam: { bp_mmHg: '120/80 mmHg' },
+        vitals: { bloodPressure: '120/80 mmHg', heightCm: null, weightKg: null },
+        reviewedAt: '2026-12-01T10:00:00.000Z',
+      }],
+      sources: [
+        {
+          driveFileId: 'pdf-main',
+          fileName: 'phieu-kham.pdf',
+          mimeType: 'application/pdf',
+          uploadedAt: '2026-11-27T08:00:00.000Z',
+          digitizedAt: '2026-11-27T08:05:00.000Z',
+          status: 'processed',
+          contentIndexPages: [],
+        },
+        {
+          driveFileId: 'vitals-img',
+          fileName: 'kham-trang1.jpg',
+          mimeType: 'image/jpeg',
+          uploadedAt: '2026-11-27T08:01:00.000Z',
+          digitizedAt: '2026-11-27T08:05:00.000Z',
+          status: 'processed',
+          mergedIntoFileId: 'pdf-main',
+          contentIndexPages: ['Huyết áp: 136/84 mmHg.'],
+        },
+      ],
+      summary: { latestDiagnoses: [], latestMetrics: {} },
+    };
+
+    const parsed = parseHealthProfile(rawProfile, member);
+    expect(parsed.timeline[0].needsReview).toBeUndefined();
+    expect(parsed.timeline[0].reviewNote).toBeUndefined();
+  });
+
+  it('keeps narrative summary current across mergeHealthEvents + Drive parse/merge round-trips for Trương Quang Minh', () => {
+    const minhMember: FamilyMember = {
+      id: 'member_d246969b-7e0',
+      name: 'Trương Quang Minh',
+      role: 'son',
+      gender: 'male',
+      birthDate: '2007-11-04',
+      driveFolderId: 'minh-folder',
+      profileFileId: 'minh-profile',
+    };
+
+    const page1: HealthEvent = {
+      ...event,
+      id: 'minh-2026-11',
+      sourceFileId: 'src-2026-1',
+      sourceFileName: 'xet-nghiem-mau-2026-1.jpg',
+      date: '2026-11-29',
+      title: 'Hồ sơ xét nghiệm máu 2026',
+      recordedAt: '2026-11-29T08:00:00.000Z',
+      recommendations: [],
+      physicalExam: {
+        bp_mmHg: undefined,
+        weight_kg: undefined,
+      },
+      extractedData: {},
+      metrics: [
+        { category: 'Huyết học', name: 'Bạch Cầu (WBC)', standardKey: 'WBC', value: 4.7, unit: '10³/µL', secondaryValue: 51.9, secondaryUnit: '%' },
+        { category: 'Huyết học', name: 'Hồng Cầu Nhân (NRBC)', standardKey: 'RBC', value: 0, unit: '10³/µL', secondaryValue: 0, secondaryUnit: '%', refRange: '0' },
+        { category: 'Huyết học', name: 'Huyết Sắc Tố (Hb)', standardKey: 'HGB', value: 14.3, unit: 'g/dL', secondaryValue: 28.8, secondaryUnit: 'pg', refRange: '13 - 17' },
+      ],
+    };
+    const page2: HealthEvent = {
+      ...event,
+      id: 'minh-2026-11-p2',
+      sourceFileId: 'src-2026-2',
+      sourceFileName: 'xet-nghiem-mau-2026-2.jpg',
+      date: '2026-11-29',
+      title: 'Hồ sơ xét nghiệm máu 2026 (trang 2)',
+      recordedAt: '2026-11-29T08:05:00.000Z',
+      recommendations: [],
+      metrics: [
+        { category: 'Sinh hóa', name: 'HbA1c (NGSP)', standardKey: 'HBA1C', value: 5.4, unit: '%', refRange: 'Bình thường: <5.7' },
+        { category: 'Sinh hóa', name: 'Định lượng Glucose lúc đói [Huyết Tương]', standardKey: 'GLUCOSE', value: 6.01, unit: 'mmol/L', secondaryValue: 108, secondaryUnit: 'mg/dL', refRange: 'Bình thường: 3.9-5.5' },
+      ],
+    };
+    const event2025: HealthEvent = {
+      ...event,
+      id: 'minh-2025',
+      sourceFileId: 'src-2025',
+      sourceFileName: 'xet-nghiem-mau-2025.jpg',
+      date: '2025-11-10',
+      title: 'Hồ sơ xét nghiệm máu 2025',
+      recordedAt: '2025-11-10T08:00:00.000Z',
+      metrics: [
+        { category: 'Huyết học', name: 'Hồng Cầu (RBC)', standardKey: 'RBC', value: 5.11, unit: '10^6/µL' },
+        { category: 'Sinh hóa', name: 'HbA1c (NGSP)', standardKey: 'HBA1C', value: 5.3, unit: '%' },
+        { category: 'Sinh hóa', name: 'Ước Lượng Glucose Máu Trung Bình (eAG)', standardKey: 'GLUCOSE', value: 4.86, unit: 'mmol/L', secondaryValue: 105, secondaryUnit: 'mg/dL' },
+      ],
+    };
+
+    const merged2026 = mergeHealthEvents(page1, page2, '2026-12-01T08:00:00.000Z');
+    const localBase = createHealthProfile(minhMember, '2026-12-01T08:00:00.000Z');
+    const localBeforeRemote: HealthProfile = {
+      ...localBase,
+      timeline: [merged2026, event2025],
+      timelineUpdatedAt: '2026-12-01T08:00:00.000Z',
+      dataUpdatedAt: '2026-12-01T08:00:00.000Z',
+      summary: {
+        ...summarizeTimeline([merged2026, event2025], undefined, minhMember),
+        narrative: 'Tóm tắt bác sĩ gia đình cho Trương Quang Minh.',
+        narrativeUpdatedAt: '2026-12-01T08:10:00.000Z',
+      },
+      updatedAt: '2026-12-01T08:10:00.000Z',
+    };
+
+    // Simulate Drive saveHealthProfileRemote round-trip #1 (merge empty remote + JSON serialize/parse)
+    const firstDriveMerged = mergeHealthProfiles(localBase, localBeforeRemote, '2026-12-01T08:10:05.000Z');
+    const driveJsonParsed1 = parseHealthProfile(
+      JSON.parse(JSON.stringify(firstDriveMerged)),
+      minhMember,
+    );
+
+    expect(createNarrativeSummarySourceSnapshot(driveJsonParsed1)).toBe(
+      createNarrativeSummarySourceSnapshot(firstDriveMerged),
+    );
+
+    // Stamp fresh narrativeUpdatedAt strictly after dataUpdatedAt and simulate saveHealthProfileRemote round-trip #2
+    const freshNarrativeAt = new Date(
+      Date.parse(driveJsonParsed1.dataUpdatedAt || '2026-12-01T08:10:05.000Z') + 1000,
+    ).toISOString();
+    const withFreshSummary: HealthProfile = {
+      ...driveJsonParsed1,
+      summary: {
+        ...driveJsonParsed1.summary,
+        narrative: 'Tóm tắt mới nhất sau OCR.',
+        narrativeUpdatedAt: freshNarrativeAt,
+      },
+      updatedAt: freshNarrativeAt,
+    };
+
+    const secondDriveMerged = mergeHealthProfiles(
+      driveJsonParsed1,
+      withFreshSummary,
+      '2026-12-01T08:15:00.000Z',
+    );
+    expect(secondDriveMerged.timelineUpdatedAt).toBe(driveJsonParsed1.timelineUpdatedAt);
+    expect(secondDriveMerged.dataUpdatedAt).toBe(driveJsonParsed1.dataUpdatedAt);
+    expect(secondDriveMerged.timeline.find((e) => e.id === 'minh-2026-11')?.recordedAt).toBe(
+      driveJsonParsed1.timeline.find((e) => e.id === 'minh-2026-11')?.recordedAt,
+    );
+    expect(createNarrativeSummarySourceSnapshot(secondDriveMerged)).toBe(
+      createNarrativeSummarySourceSnapshot(driveJsonParsed1),
+    );
+    expect(isNarrativeSummaryCurrent(secondDriveMerged)).toBe(true);
+  });
+
+  it('clears nextFollowUp matching expectedResultDate without re-triggering reconcile change on reload', () => {
+    const rawProfile = {
+      schemaVersion: 2,
+      member,
+      timeline: [{
+        ...event,
+        sourceFileId: 'src-lab-follow',
+        date: '2026-11-29',
+        expectedResultDate: '2026-12-05',
+        expectedResultDescription: 'Kết quả nuôi cấy',
+        nextFollowUp: '2026-12-05',
+        physicalExam: { weight_kg: 52, bp_mmHg: '120/80' },
+        vitals: { weightKg: 52, bloodPressure: '120/80', heightCm: null },
+      }],
+      sources: [
+        {
+          driveFileId: 'src-lab-follow',
+          fileName: 'phieu-hen-ket-qua.jpg',
+          mimeType: 'image/jpeg',
+          uploadedAt: '2026-11-29T08:00:00.000Z',
+          status: 'processed',
+          contentIndexPages: ['Hẹn trả kết quả nuôi cấy ngày 05/12/2026. Cân nặng: 60 kg.'],
+        },
+      ],
+      summary: { latestDiagnoses: [], latestMetrics: {} },
+    };
+
+    const parsedOnce = parseHealthProfile(rawProfile, member);
+    expect(parsedOnce.timeline[0].expectedResultDate).toBe('2026-12-05');
+    expect(parsedOnce.timeline[0].nextFollowUp).toBeUndefined();
+    expect(parsedOnce.timeline[0].needsReview).toBe(true);
+
+    const savedFresh: HealthProfile = {
+      ...parsedOnce,
+      summary: {
+        ...parsedOnce.summary,
+        narrative: 'Tóm tắt đã cập nhật.',
+        narrativeUpdatedAt: new Date(
+          Date.parse(parsedOnce.timelineUpdatedAt || '') + 1000,
+        ).toISOString(),
+      },
+    };
+    const parsedTwice = parseHealthProfile(JSON.parse(JSON.stringify(savedFresh)), member);
+    expect(parsedTwice.timeline[0].nextFollowUp).toBeUndefined();
+    expect(parsedTwice.timelineUpdatedAt).toBe(parsedOnce.timelineUpdatedAt);
+    expect(isNarrativeSummaryCurrent(parsedTwice)).toBe(true);
+  });
 });
+

@@ -343,9 +343,32 @@ export function createNarrativeSummarySourceSnapshot(
     if (!value || typeof value !== 'object') return value;
     return Object.fromEntries(
       Object.entries(value as Record<string, unknown>)
+        .filter(([, item]) => item !== undefined)
         .sort(([left], [right]) => left.localeCompare(right))
         .map(([key, item]) => [key, sortObjectKeys(item)]),
     );
+  };
+  const normalizeTimelineEventForSnapshot = (event: HealthEvent) => {
+    const {
+      vaccinations,
+      imagingResults,
+      recommendations,
+      additionalSources,
+      extractedData,
+      patientInfo,
+      labMetadata,
+      ...rest
+    } = event;
+    return {
+      ...rest,
+      vaccinations: vaccinations || [],
+      imagingResults: imagingResults || [],
+      ...(recommendations && recommendations.length > 0 ? { recommendations } : {}),
+      ...(additionalSources && additionalSources.length > 0 ? { additionalSources } : {}),
+      ...(extractedData && Object.keys(extractedData).length > 0 ? { extractedData } : {}),
+      ...(patientInfo && Object.keys(patientInfo).length > 0 ? { patientInfo } : {}),
+      ...(labMetadata && Object.keys(labMetadata).length > 0 ? { labMetadata } : {}),
+    };
   };
   const data = {
     member: {
@@ -355,7 +378,9 @@ export function createNarrativeSummarySourceSnapshot(
       birthDate: profile.member?.birthDate,
     },
     medicalHistory: profile.medicalHistory || null,
-    timeline: [...profile.timeline].sort((left, right) => left.id.localeCompare(right.id)),
+    timeline: [...profile.timeline]
+      .sort((left, right) => left.id.localeCompare(right.id))
+      .map(normalizeTimelineEventForSnapshot),
     cycles: [...(profile.cycles || [])].sort((left, right) => left.id.localeCompare(right.id)),
   };
   return JSON.stringify(sortObjectKeys(data));

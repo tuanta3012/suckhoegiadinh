@@ -1,4 +1,4 @@
-import type { DriveFile, HealthDriveWorkspace } from './healthDriveService';
+import type { DriveFile, HealthDriveWorkspace, TrashDriveFileOutcome } from './healthDriveService';
 import type { FamilyMember, HealthProfile } from '../types';
 import { parseHealthProfile, summarizeTimeline, upsertDeletionTombstones } from './healthProfile';
 import {
@@ -63,7 +63,7 @@ export async function cleanupWorkspaceDuplicates(
   loadProfileFn: (fileId: string) => Promise<HealthProfile>,
   saveProfileFn: (fileId: string, profile: HealthProfile) => Promise<HealthProfile>,
   listRawFilesFn: (member: FamilyMember) => Promise<DriveFile[]>,
-  deleteFileFn: (fileId: string) => Promise<void>,
+  deleteFileFn: (fileId: string) => Promise<void | TrashDriveFileOutcome>,
   restoreFileFn?: (fileId: string) => Promise<void>,
   onProgress?: (progress: { percent: number; message: string }) => void
 ): Promise<{ deletedRawFiles: number; mergedEvents: number }> {
@@ -169,8 +169,12 @@ export async function cleanupWorkspaceDuplicates(
 
         for (const duplicate of duplicateFiles) {
           const deleteTime = new Date().toISOString();
+          let cleanupOutcome: TrashDriveFileOutcome = 'trashed';
           try {
-            await deleteFileFn(duplicate.id);
+            const rawOutcome = await deleteFileFn(duplicate.id);
+            if (rawOutcome === 'unlinked' || rawOutcome === 'permission_denied') {
+              cleanupOutcome = rawOutcome;
+            }
             const markedProfile: HealthProfile = {
               ...prepared,
               sources: prepared.sources.map((source) =>
@@ -179,7 +183,9 @@ export async function cleanupWorkspaceDuplicates(
                       ...source,
                       status: 'processed' as const,
                       digitizedAt: source.digitizedAt || canonicalSource.digitizedAt,
-                      rawDeletedAt: deleteTime,
+                      ...(cleanupOutcome === 'trashed' || cleanupOutcome === 'unlinked'
+                        ? { rawDeletedAt: deleteTime }
+                        : {}),
                       mergedIntoFileId: canonical.id,
                       mergedIntoFileName: canonical.name,
                       mergedDisposition: 'duplicate' as const,
@@ -193,14 +199,14 @@ export async function cleanupWorkspaceDuplicates(
             if (saved.syncPending) {
               prepared = saved;
               profile = saved;
-              deletedRawFiles++;
+              if (cleanupOutcome !== 'permission_denied') deletedRawFiles++;
               continue;
             }
             prepared = saved;
             profile = saved;
-            deletedRawFiles++;
+            if (cleanupOutcome !== 'permission_denied') deletedRawFiles++;
           } catch (error) {
-            if (restoreFileFn) {
+            if (restoreFileFn && cleanupOutcome === 'trashed') {
               try {
                 await restoreFileFn(duplicate.id);
               } catch (restoreError) {
@@ -219,6 +225,7 @@ export async function cleanupWorkspaceDuplicates(
       const activeProcessedSources = profile.sources.filter((source) =>
         source.status === 'processed' &&
         !source.rawDeletedAt &&
+        !source.mergedIntoFileId &&
         !source.relocatedToMemberId &&
         Boolean(source.digitizedAt) &&
         profile.timeline.some((event) =>
@@ -347,8 +354,12 @@ export async function cleanupWorkspaceDuplicates(
           if (prepared.syncPending) continue;
           profile = prepared;
 
+          let cleanupOutcome: TrashDriveFileOutcome = 'trashed';
           try {
-            await deleteFileFn(redundant.driveFileId);
+            const rawOutcome = await deleteFileFn(redundant.driveFileId);
+            if (rawOutcome === 'unlinked' || rawOutcome === 'permission_denied') {
+              cleanupOutcome = rawOutcome;
+            }
             const deleteTime = new Date().toISOString();
             const markedProfile: HealthProfile = {
               ...prepared,
@@ -356,7 +367,9 @@ export async function cleanupWorkspaceDuplicates(
                 source.driveFileId === redundant.driveFileId
                   ? {
                       ...source,
-                      rawDeletedAt: deleteTime,
+                      ...(cleanupOutcome === 'trashed' || cleanupOutcome === 'unlinked'
+                        ? { rawDeletedAt: deleteTime }
+                        : {}),
                       mergedIntoFileId: canonical.driveFileId,
                       mergedIntoFileName: canonical.fileName,
                       mergedDisposition: disposition,
@@ -369,9 +382,9 @@ export async function cleanupWorkspaceDuplicates(
             const savedAfterTrash = await saveProfileFn(member.profileFileId, markedProfile);
             profile = savedAfterTrash;
             removedRedundantIds.add(redundant.driveFileId);
-            deletedRawFiles++;
+            if (cleanupOutcome !== 'permission_denied') deletedRawFiles++;
           } catch (error) {
-            if (restoreFileFn) {
+            if (restoreFileFn && cleanupOutcome === 'trashed') {
               try {
                 await restoreFileFn(redundant.driveFileId);
               } catch {

@@ -54,7 +54,7 @@ import {
   CameraSource,
 } from '@capacitor/camera';
 import { Capacitor } from '@capacitor/core';
-import React, { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AppUpdateModal } from './AppUpdateModal';
 import { AiResourcesModal } from './AiResourcesModal';
 import { useAppUpdate } from '../hooks/useAppUpdate';
@@ -65,7 +65,7 @@ import { MemberEditModal, type EditableFamilyMember } from './MemberEditModal';
 import { TimelineEventEditModal } from './TimelineEventEditModal';
 import { MultiPageCaptureModal } from './MultiPageCaptureModal';
 import { UnresolvedSubjectModal } from './UnresolvedSubjectModal';
-const HealthMetricsChart = lazy(() => import('./HealthMetricsChart'));
+import HealthMetricsChart from './HealthMetricsChart';
 import { MenstrualCycleCard } from './MenstrualCycleCard';
 import { buildCycleSummaryForAi, sortCyclesDesc } from '../utils/menstrualCycleService';
 import type {
@@ -101,12 +101,13 @@ import {
   moveDriveFileToMember,
   recreateDriveMemberProfile,
   saveHealthProfile,
-  trashDriveFile,
+  trashOrUnlinkDriveFile,
   deleteOrUnlinkDriveFile,
   restoreTrashedDriveFile,
   updateDriveFamilyMember,
   uploadRawHealthFile,
   type DriveFile,
+  type TrashDriveFileOutcome,
 } from '../utils/healthDriveService';
 import { getSignedInGoogleEmail } from '../utils/googleDriveService';
 import {
@@ -136,6 +137,7 @@ import {
 } from '../utils/healthEventType';
 import {
   addHealthSource,
+  auditProfileAnomalies,
   createHealthProfile,
   digitizeHealthSource,
   mergeDuplicateMemberProfiles,
@@ -329,17 +331,18 @@ function consolidateProfileWithTombstones(
     });
     return changed ? { ...source, sourceContributions: nextContributions } : source;
   });
+  const auditedTimeline = auditProfileAnomalies(timeline, profile.member);
   return {
     mergedCount,
     absorbedEventIds,
     mergedEventIdMap,
     profile: {
       ...profile,
-      timeline,
+      timeline: auditedTimeline,
       sources: updatedSources,
       deletedEvents: upsertDeletionTombstones(profile.deletedEvents, tombstones),
       timelineUpdatedAt: now,
-      summary: summarizeTimeline(timeline, profile.summary.narrative),
+      summary: summarizeTimeline(auditedTimeline, profile.summary.narrative, profile.member),
       aiDeepAnalysis: undefined,
       aiAnalysis: undefined,
       aiAnalysisInvalidatedAt: now,
@@ -1437,10 +1440,14 @@ export function HealthDashboard({
     profile: HealthProfile,
   ): Promise<HealthProfile | null> {
     let sourceProfile = profile;
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < 3; attempt++) {
       const sourceSnapshot = createNarrativeSummarySourceSnapshot(sourceProfile);
       const narrative = await summarizeHealthProfile(member, sourceProfile);
-      const narrativeUpdatedAt = new Date().toISOString();
+      const sourceDataUpdatedAt = getProfileDataUpdatedAt(sourceProfile);
+      const sourceDataEpoch = sourceDataUpdatedAt ? Date.parse(sourceDataUpdatedAt) : 0;
+      const narrativeUpdatedAt = new Date(
+        Math.max(Date.now(), Number.isFinite(sourceDataEpoch) ? sourceDataEpoch + 1 : 0),
+      ).toISOString();
       const saved = await saveHealthProfile(member.profileFileId, {
         ...sourceProfile,
         summary: {
@@ -1471,29 +1478,55 @@ export function HealthDashboard({
         profilesRef.current = { ...profilesRef.current, [member.id]: timestamped };
         setProfiles((previous) => ({ ...previous, [member.id]: timestamped }));
         if (isNarrativeSummaryCurrent(timestamped)) return timestamped;
+        const timestampedSnapshot = createNarrativeSummarySourceSnapshot(timestamped);
+        digitizationLogger.log(
+          'info',
+          'summary_stale_after_save',
+          `Tóm tắt ${member.name} vẫn lệch timestamp sau khi ghi đè; sẽ thử lại.`,
+          {
+            memberId: member.id,
+            attempt: attempt + 1,
+            persistedSnapshotMatches: true,
+            persistedTimestampMatches: timestampedSnapshot === persistedSnapshot,
+            sourceDataUpdatedAt,
+            latestDataUpdatedAt,
+            timestampedDataUpdatedAt: getProfileDataUpdatedAt(timestamped),
+            timestampedNarrativeUpdatedAt: timestamped.summary.narrativeUpdatedAt,
+            timestampedTimelineUpdatedAt: timestamped.timelineUpdatedAt,
+            syncPending: Boolean(timestamped.syncPending),
+          },
+        );
         sourceProfile = timestamped;
       } else {
+        digitizationLogger.log(
+          'info',
+          'summary_stale_after_save',
+          `Tóm tắt ${member.name} chưa đồng bộ với snapshot dữ liệu đã lưu; sẽ thử lại.`,
+          {
+            memberId: member.id,
+            attempt: attempt + 1,
+            persistedSnapshotMatches: false,
+            sourceDataUpdatedAt,
+            latestDataUpdatedAt: getProfileDataUpdatedAt(saved),
+            narrativeUpdatedAt: saved.summary.narrativeUpdatedAt,
+            dataUpdatedAt: saved.dataUpdatedAt,
+            timelineUpdatedAt: saved.timelineUpdatedAt,
+            syncPending: Boolean(saved.syncPending),
+          },
+        );
         sourceProfile = saved;
       }
-      digitizationLogger.log(
-        'info',
-        'summary_stale_after_save',
-        `Tóm tắt ${member.name} chưa đồng bộ với snapshot dữ liệu đã lưu; sẽ thử lại.`,
-        {
-          memberId: member.id,
-          attempt: attempt + 1,
-          persistedSnapshotMatches: sourceSnapshot === persistedSnapshot,
-          narrativeUpdatedAt: saved.summary.narrativeUpdatedAt,
-          dataUpdatedAt: saved.dataUpdatedAt,
-          timelineUpdatedAt: saved.timelineUpdatedAt,
-        },
-      );
     }
     digitizationLogger.log(
       'warn',
       'summary_freshness_unconfirmed',
       `Không xác nhận được freshness của tóm tắt ${member.name}; bỏ qua phân tích tự động, dữ liệu OCR đã được lưu.`,
-      { memberId: member.id },
+      {
+        memberId: member.id,
+        sourceDataUpdatedAt: getProfileDataUpdatedAt(sourceProfile),
+        narrativeUpdatedAt: sourceProfile.summary.narrativeUpdatedAt,
+        timelineUpdatedAt: sourceProfile.timelineUpdatedAt,
+      },
     );
     return null;
   }
@@ -1545,7 +1578,19 @@ export function HealthDashboard({
             { ...currentProfile, timeline: preservedTimeline },
             pipelineNow,
           );
-          const refinedProfile = consolidatedAfterAi.profile;
+          const auditedPreservedTimeline = auditProfileAnomalies(
+            consolidatedAfterAi.profile.timeline,
+            targetMember,
+          );
+          const refinedProfile: HealthProfile = {
+            ...consolidatedAfterAi.profile,
+            timeline: auditedPreservedTimeline,
+            summary: summarizeTimeline(
+              auditedPreservedTimeline,
+              consolidatedAfterAi.profile.summary.narrative,
+              targetMember,
+            ),
+          };
           const summarySaved = await summarizeAndSaveLatestProfile(
             targetMember,
             {
@@ -2454,6 +2499,7 @@ export function HealthDashboard({
         date: item.followUpDate,
         summary: item.summary,
         facility: item.facility || '',
+        hash: item.contentHash,
       })),
     });
 
@@ -5373,7 +5419,18 @@ export function HealthDashboard({
           existingDriveFileId = match.existingSource.driveFileId;
           if (options?.uploadedFile && options.uploadedFile.id !== existingDriveFileId) {
             try {
-              await trashDriveFile(options.uploadedFile.id);
+              const cleanupOutcome = await trashOrUnlinkDriveFile(
+                options.uploadedFile.id,
+                effectiveMember.driveFolderId,
+              );
+              if (cleanupOutcome === 'permission_denied') {
+                digitizationLogger.log(
+                  'info',
+                  'dedup_cleanup_permission_retained',
+                  `Đã nhận diện tệp trùng "${file.name}", giữ lại bản Drive cũ do tài khoản hiện tại chưa đủ quyền xóa.`,
+                  { driveFileId: options.uploadedFile.id, fileName: file.name },
+                );
+              }
             } catch (error) {
               const message = error instanceof Error ? error.message : 'Lỗi không xác định.';
               showToast(`Đã nhận diện tệp trùng chính xác nhưng chưa dọn được bản Drive thừa: ${message}`, 'error');
@@ -6324,6 +6381,7 @@ export function HealthDashboard({
       !incoming ||
       incoming.status !== 'processed' ||
       incoming.rawDeletedAt ||
+      incoming.mergedIntoFileId ||
       !incoming.digitizedAt
     ) return;
 
@@ -6340,6 +6398,7 @@ export function HealthDashboard({
         existing.driveFileId === incoming.driveFileId ||
         existing.status !== 'processed' ||
         existing.rawDeletedAt ||
+        existing.mergedIntoFileId ||
         !existing.digitizedAt
       ) continue;
 
@@ -6507,11 +6566,14 @@ export function HealthDashboard({
       profilesRef.current = { ...profilesRef.current, [member.id]: savedBeforeTrash };
       setProfiles((previous) => ({ ...previous, [member.id]: savedBeforeTrash }));
 
+      let cleanupOutcome: TrashDriveFileOutcome = 'trashed';
+      let deletedLocally = false;
       try {
         if (redundant.driveFileId.startsWith('local_file_')) {
           await deleteLocalSource(redundant.driveFileId, offlineOwnerKey || 'apk-local-device');
+          deletedLocally = true;
         } else {
-          await trashDriveFile(redundant.driveFileId);
+          cleanupOutcome = await trashOrUnlinkDriveFile(redundant.driveFileId, member.driveFolderId);
         }
         const deletionTime = new Date().toISOString();
         const markedProfile: HealthProfile = {
@@ -6520,7 +6582,9 @@ export function HealthDashboard({
             source.driveFileId === redundant.driveFileId
               ? {
                   ...source,
-                  rawDeletedAt: deletionTime,
+                  ...(deletedLocally || cleanupOutcome === 'trashed' || cleanupOutcome === 'unlinked'
+                    ? { rawDeletedAt: deletionTime }
+                    : {}),
                   mergedIntoFileId: canonical.driveFileId,
                   mergedIntoFileName: canonical.fileName,
                   mergedDisposition: disposition,
@@ -6534,26 +6598,50 @@ export function HealthDashboard({
         profilesRef.current = { ...profilesRef.current, [member.id]: savedAfterTrash };
         setProfiles((previous) => ({ ...previous, [member.id]: savedAfterTrash }));
         profile = savedAfterTrash;
-        digitizationLogger.log(
-          'info',
-          'containment_cleanup',
-          `Đã gộp "${redundant.fileName}" vào "${canonical.fileName}" (${mergeReason}) và chuyển bản thừa vào Thùng rác Drive.`,
-          {
-            redundantFileId: redundant.driveFileId,
-            redundantFileName: redundant.fileName,
-            canonicalFileId: canonical.driveFileId,
-            canonicalFileName: canonical.fileName,
-            disposition,
-          },
-        );
-        showToast(
-          `Đã gộp "${redundant.fileName}" vào "${canonical.fileName}" và dọn bản thừa vào Thùng rác Drive.`,
-          'success',
-        );
+        if (cleanupOutcome === 'permission_denied') {
+          digitizationLogger.log(
+            'info',
+            'containment_cleanup_retained',
+            `Đã gộp "${redundant.fileName}" vào "${canonical.fileName}" (${mergeReason}); giữ lại tệp Drive gốc do tài khoản hiện tại chưa đủ quyền xóa.`,
+            {
+              redundantFileId: redundant.driveFileId,
+              redundantFileName: redundant.fileName,
+              canonicalFileId: canonical.driveFileId,
+              canonicalFileName: canonical.fileName,
+              disposition,
+            },
+          );
+          showToast(
+            `Đã gộp "${redundant.fileName}" vào "${canonical.fileName}"; giữ lại tệp gốc trên Drive do chưa đủ quyền xóa.`,
+            'info',
+          );
+        } else {
+          const cleanupDetail =
+            cleanupOutcome === 'unlinked'
+              ? 'gỡ bản thừa khỏi thư mục Drive chia sẻ'
+              : 'dọn bản thừa vào Thùng rác Drive';
+          digitizationLogger.log(
+            'info',
+            'containment_cleanup',
+            `Đã gộp "${redundant.fileName}" vào "${canonical.fileName}" (${mergeReason}) và ${cleanupDetail}.`,
+            {
+              redundantFileId: redundant.driveFileId,
+              redundantFileName: redundant.fileName,
+              canonicalFileId: canonical.driveFileId,
+              canonicalFileName: canonical.fileName,
+              disposition,
+              cleanupOutcome,
+            },
+          );
+          showToast(
+            `Đã gộp "${redundant.fileName}" vào "${canonical.fileName}" và ${cleanupDetail}.`,
+            'success',
+          );
+        }
         if (redundant.driveFileId === incomingSourceId) return;
       } catch (error) {
         const message = error instanceof Error ? error.message : 'Lỗi không xác định.';
-        if (!redundant.driveFileId.startsWith('local_file_')) {
+        if (!redundant.driveFileId.startsWith('local_file_') && cleanupOutcome === 'trashed') {
           try {
             await restoreTrashedDriveFile(redundant.driveFileId);
           } catch {
@@ -9043,14 +9131,12 @@ export function HealthDashboard({
                               </p>
                             </div>
                           )}
-                          <Suspense fallback={<div className="h-56 animate-pulse rounded-xl bg-slate-50" />}>
-                            <HealthMetricsChart
-                              data={chartData}
-                              metricName={selectedOptionLabel}
-                              minNormal={metricInfo.minNormal}
-                              maxNormal={metricInfo.maxNormal}
-                            />
-                          </Suspense>
+                          <HealthMetricsChart
+                            data={chartData}
+                            metricName={selectedOptionLabel}
+                            minNormal={metricInfo.minNormal}
+                            maxNormal={metricInfo.maxNormal}
+                          />
                         </div>
                       );
                     })()}

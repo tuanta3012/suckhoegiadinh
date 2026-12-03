@@ -12,6 +12,7 @@ import {
   resolveSingleFamilyManifestFile,
   stampHealthWorkspaceFolder,
   syncHealthWorkspaceMemberAssignments,
+  trashOrUnlinkDriveFile,
   updateDriveFamilyMember,
 } from './healthDriveService';
 import { createHealthProfile } from './healthProfile';
@@ -1036,4 +1037,46 @@ describe('resolveSingleFamilyManifestFile', () => {
       expect(savedBodyText).toContain('orphan-file-99');
     });
   });
+
+  describe('trashOrUnlinkDriveFile', () => {
+    const originalFetch = globalThis.fetch;
+
+    afterEach(() => {
+      globalThis.fetch = originalFetch;
+      vi.unstubAllGlobals();
+    });
+
+    it('falls back to unlinking from shared folder or returns permission_denied without signaling Drive auth failure on 403', async () => {
+      const eventTypes: string[] = [];
+      vi.stubGlobal('window', {
+        dispatchEvent: (event: Event) => {
+          eventTypes.push(event.type);
+          return true;
+        },
+      });
+
+      const permissionErrorBody = JSON.stringify({
+        error: { message: 'The user does not have sufficient permissions for this file.' },
+      });
+
+      // 1. Trashing fails 403, removing from shared folder succeeds
+      globalThis.fetch = vi
+        .fn()
+        .mockResolvedValueOnce(new Response(permissionErrorBody, { status: 403 }))
+        .mockResolvedValueOnce(new Response(JSON.stringify({ id: 'doc-1' }), { status: 200 }));
+
+      await expect(trashOrUnlinkDriveFile('doc-1', 'folder-1')).resolves.toBe('unlinked');
+      expect(eventTypes).not.toContain('google-drive-request-error');
+
+      // 2. Both trashing and removing from folder return 403
+      globalThis.fetch = vi
+        .fn()
+        .mockResolvedValueOnce(new Response(permissionErrorBody, { status: 403 }))
+        .mockResolvedValueOnce(new Response(permissionErrorBody, { status: 403 }));
+
+      await expect(trashOrUnlinkDriveFile('doc-2', 'folder-1')).resolves.toBe('permission_denied');
+      expect(eventTypes).not.toContain('google-drive-request-error');
+    });
+  });
 });
+

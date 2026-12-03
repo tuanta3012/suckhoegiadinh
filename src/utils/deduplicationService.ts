@@ -1228,7 +1228,7 @@ export function cleanAndDeduplicateEventData<T extends Partial<HealthEvent>>(eve
     metrics: cleanedMetrics ?? event.metrics,
     imagingResults: cleanedImagingResults ?? event.imagingResults,
     vaccinations: cleanedVaccinations ?? event.vaccinations,
-    ...(cleanedRecommendations ? { recommendations: cleanedRecommendations } : {}),
+    ...(cleanedRecommendations ? { recommendations: cleanedRecommendations } : { recommendations: undefined }),
     advice: cleanedAdvice,
     notes: cleanedNotes,
   };
@@ -1991,9 +1991,11 @@ export function mergeHealthEvents(
     mergedPhysicalExam && mergedReviewedAt
       ? (() => {
           const { needsReview: _pnr, reviewNote: _prn, ...rest } = mergedPhysicalExam;
-          return rest;
+          return Object.values(rest).some((item) => item !== undefined) ? rest : undefined;
         })()
-      : mergedPhysicalExam;
+      : mergedPhysicalExam && Object.values(mergedPhysicalExam).some((item) => item !== undefined)
+        ? mergedPhysicalExam
+        : undefined;
 
   const finalMetrics = Array.from(metricMap.values()).map((metric) => {
     if (!mergedReviewedAt || (!metric.needsReview && !metric.reviewNote)) return metric;
@@ -2025,17 +2027,21 @@ export function mergeHealthEvents(
     vaccinations:
       primary.vaccinations?.length || secondary.vaccinations?.length
         ? [...(primary.vaccinations || []), ...(secondary.vaccinations || [])]
-        : undefined,
+        : [],
     hospitalization: cleanHospitalizationRecord(primary.hospitalization) ||
       cleanHospitalizationRecord(secondary.hospitalization),
     ...(mergedExtractedData ? { extractedData: mergedExtractedData } : {}),
-    ...(mergedRecommendations ? { recommendations: mergedRecommendations } : {}),
+    ...(mergedRecommendations ? { recommendations: mergedRecommendations } : { recommendations: undefined }),
     advice: mergedAdvice,
     notes: mergedNotes,
     nextFollowUp: pickBetterNextFollowUp(primary.nextFollowUp, secondary.nextFollowUp),
     expectedResultDate: primary.expectedResultDate || secondary.expectedResultDate,
     expectedResultDescription: Array.from(
-      new Set([primary.expectedResultDescription, secondary.expectedResultDescription].filter(Boolean)),
+      new Set(
+        [primary.expectedResultDescription, secondary.expectedResultDescription]
+          .filter((item): item is string => Boolean(item && item.trim()))
+          .flatMap((item) => item.split(/\s+và\s+/i).map((part) => part.trim()).filter(Boolean)),
+      ),
     ).join(' và ') || undefined,
     patientName: primary.patientName || secondary.patientName,
     patientBirthDate: primary.patientBirthDate || secondary.patientBirthDate,

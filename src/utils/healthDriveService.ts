@@ -1868,7 +1868,18 @@ export async function deleteDriveFile(fileId: string): Promise<void> {
   throw new Error(body?.error?.message || `Google Drive trả về lỗi ${response.status} khi xóa tệp.`);
 }
 
-export async function removeDriveFileFromFolder(fileId: string, folderId: string): Promise<void> {
+export type TrashDriveFileOutcome = 'trashed' | 'unlinked' | 'permission_denied';
+
+export function isDrivePermissionError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error || '');
+  return /forbidden|403|insufficient permissions|permission/i.test(message);
+}
+
+export async function removeDriveFileFromFolder(
+  fileId: string,
+  folderId: string,
+  ignoredErrorStatuses: number[] = [404],
+): Promise<void> {
   if (!fileId.trim() || !folderId.trim()) return;
   const params = new URLSearchParams({
     removeParents: folderId,
@@ -1878,7 +1889,7 @@ export async function removeDriveFileFromFolder(fileId: string, folderId: string
     `${DRIVE_API}/files/${encodeURIComponent(fileId)}?${params.toString()}`,
     { method: 'PATCH' },
     false,
-    [404],
+    ignoredErrorStatuses,
   );
   if (response.ok || response.status === 404) return;
   const body = await response.json().catch(() => null) as { error?: { message?: string } } | null;
@@ -1889,9 +1900,7 @@ export async function deleteOrUnlinkDriveFile(fileId: string, parentFolderId?: s
   try {
     await deleteDriveFile(fileId);
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error || '');
-    const isPermissionError = /forbidden|403|insufficient permissions|permission/i.test(message);
-    if (isPermissionError && parentFolderId?.trim()) {
+    if (isDrivePermissionError(error) && parentFolderId?.trim()) {
       await removeDriveFileFromFolder(fileId, parentFolderId);
       return;
     }
@@ -1913,6 +1922,42 @@ export async function trashDriveFile(fileId: string): Promise<void> {
   if (response.ok || response.status === 404) return;
   const body = await response.json().catch(() => null) as { error?: { message?: string } } | null;
   throw new Error(body?.error?.message || `Google Drive trả về lỗi ${response.status} khi chuyển tệp vào Thùng rác.`);
+}
+
+export async function trashOrUnlinkDriveFile(
+  fileId: string,
+  parentFolderId?: string,
+): Promise<TrashDriveFileOutcome> {
+  const response = await authenticatedDriveFetch(
+    `${DRIVE_API}/files/${encodeURIComponent(fileId)}?supportsAllDrives=true`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ trashed: true }),
+    },
+    false,
+    [403, 404],
+  );
+  if (response.ok || response.status === 404) return 'trashed';
+
+  const body = await response.json().catch(() => null) as { error?: { message?: string } } | null;
+  const errorMessage =
+    body?.error?.message || `Google Drive trả về lỗi ${response.status} khi chuyển tệp vào Thùng rác.`;
+  if (response.status !== 403 && !isDrivePermissionError(errorMessage)) {
+    throw new Error(errorMessage);
+  }
+
+  if (parentFolderId?.trim()) {
+    try {
+      await removeDriveFileFromFolder(fileId, parentFolderId, [403, 404]);
+      return 'unlinked';
+    } catch (unlinkError) {
+      if (!isDrivePermissionError(unlinkError)) {
+        throw unlinkError;
+      }
+    }
+  }
+  return 'permission_denied';
 }
 
 export async function restoreTrashedDriveFile(fileId: string): Promise<void> {

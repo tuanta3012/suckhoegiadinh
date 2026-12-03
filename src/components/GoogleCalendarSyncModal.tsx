@@ -353,10 +353,10 @@ export function GoogleCalendarSyncModal({
                 <div className="py-8 text-center space-y-1.5">
                   <Calendar className="w-9 h-9 text-slate-300 mx-auto" />
                   <p className="text-xs font-bold text-slate-700">
-                    Không có lịch tái khám nào trong tương lai
+                    Không có lịch hẹn hoặc chu kỳ cần đồng bộ
                   </p>
                   <p className="text-[11px] text-slate-500">
-                    Các lịch hẹn có ngày từ {formatDateVN(plan.todayIso)} trở đi của {plan.member.name} sẽ xuất hiện tại đây.
+                    Các lịch hẹn từ {formatDateVN(plan.todayIso)} trở đi và mốc chu kỳ kinh nguyệt của {plan.member.name} sẽ xuất hiện tại đây.
                   </p>
                 </div>
               ) : (
@@ -379,12 +379,16 @@ export function GoogleCalendarSyncModal({
                                 {formatDateVN(item.followUpDate)}
                               </span>
                             </div>
-                            {item.facility && (
+                            {item.facility ? (
                               <p className="mt-0.5 text-[11px] text-slate-600 flex items-center gap-1 truncate">
                                 <MapPin className="w-3 h-3 shrink-0 text-slate-400" />
                                 <span className="truncate">{item.facility}</span>
                               </p>
-                            )}
+                            ) : item.kind === 'menstrual_cycle' ? (
+                              <p className="mt-0.5 text-[11px] text-slate-600 truncate">
+                                {item.description.split('\n')[0]}
+                              </p>
+                            ) : null}
                           </div>
                         ))}
                       </div>
@@ -411,11 +415,15 @@ export function GoogleCalendarSyncModal({
                                   : formatDateVN(item.followUpDate)}
                               </span>
                             </div>
-                            {item.facility && (
+                            {item.facility ? (
                               <p className="mt-0.5 text-[11px] text-slate-600 truncate">
                                 {item.facility}
                               </p>
-                            )}
+                            ) : item.kind === 'menstrual_cycle' ? (
+                              <p className="mt-0.5 text-[11px] text-slate-600 truncate">
+                                {item.description.split('\n')[0]}
+                              </p>
+                            ) : null}
                           </div>
                         ))}
                       </div>
@@ -434,7 +442,14 @@ export function GoogleCalendarSyncModal({
                             key={item.appointmentKey}
                             className="rounded-xl border border-slate-200/80 bg-slate-50/80 px-3 py-2 flex items-center justify-between gap-2 text-xs text-slate-600"
                           >
-                            <span className="font-medium truncate">{item.summary}</span>
+                            <div className="min-w-0">
+                              <span className="font-medium truncate block">{item.summary}</span>
+                              {item.kind === 'menstrual_cycle' && (
+                                <span className="text-[11px] text-slate-500 truncate block">
+                                  {item.description.split('\n')[0]}
+                                </span>
+                              )}
+                            </div>
                             <span className="text-[11px] font-semibold text-slate-500 whitespace-nowrap shrink-0">
                               {formatDateVN(item.followUpDate)}
                             </span>

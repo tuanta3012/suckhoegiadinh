@@ -369,4 +369,66 @@ describe('cleanupWorkspaceDuplicates', () => {
       currentProfile.sources.find((s) => s.driveFileId === 'file-rx')?.sourceContributions?.[0]?.mergedIntoEventId,
     ).toBe('ev-rx-main');
   });
+
+  it('retains shared files gracefully when permission_denied is returned during containment cleanup', async () => {
+    const rawFiles: DriveFile[] = [
+      { id: 'file-full', name: 'full.pdf', mimeType: 'application/pdf', createdTime: '2026-03-10', size: '200', md5Checksum: 'a'.repeat(32) },
+      { id: 'file-sub', name: 'sub.pdf', mimeType: 'application/pdf', createdTime: '2026-03-11', size: '100', md5Checksum: 'b'.repeat(32) },
+    ];
+    let profile = createProfile([
+      { ...makeSource('file-full'), fileName: 'full.pdf', fileHash: 'a'.repeat(64) },
+      { ...makeSource('file-sub'), fileName: 'sub.pdf', fileHash: 'b'.repeat(64) },
+    ]);
+    profile.timeline = [
+      {
+        ...profile.timeline[0],
+        id: 'event-sub',
+        sourceFileId: 'file-sub',
+        sourceFileName: 'sub.pdf',
+        facility: 'Phòng khám Bệnh viện Đại học Y Dược 1',
+        metrics: [
+          { name: 'Glucose', standardKey: 'GLUCOSE', value: 5.2, unit: 'mmol/L' },
+          { name: 'HbA1c', standardKey: 'HBA1C', value: 5.4, unit: '%' },
+        ],
+      },
+      {
+        ...profile.timeline[0],
+        id: 'event-full',
+        sourceFileId: 'file-full',
+        sourceFileName: 'full.pdf',
+        type: 'comprehensive_exam',
+        facility: 'Phòng khám Bệnh viện Đại học Y Dược 1',
+        diagnoses: ['Khám sức khỏe tổng quát'],
+        metrics: [
+          { name: 'Glucose', standardKey: 'GLUCOSE', value: 5.2, unit: 'mmol/L' },
+          { name: 'HbA1c', standardKey: 'HBA1C', value: 5.4, unit: '%' },
+          { name: 'Acid Uric', standardKey: 'ACID_URIC', value: 380, unit: 'µmol/L' },
+        ],
+        recordedAt: '2026-03-10T09:00:00.000Z',
+      },
+    ];
+
+    const deleteFile = vi.fn(async () => 'permission_denied' as const);
+    const restoreFile = vi.fn();
+
+    const result = await cleanupWorkspaceDuplicates(
+      workspace,
+      async () => profile,
+      async (_fileId, updated) => {
+        profile = updated;
+        return updated;
+      },
+      async () => rawFiles,
+      deleteFile,
+      restoreFile,
+    );
+
+    expect(result.deletedRawFiles).toBe(0);
+    expect(deleteFile).toHaveBeenCalledWith('file-sub');
+    expect(restoreFile).not.toHaveBeenCalled();
+    const mergedSub = profile.sources.find((s) => s.driveFileId === 'file-sub');
+    expect(mergedSub?.mergedIntoFileId).toBe('file-full');
+    expect(mergedSub?.rawDeletedAt).toBeUndefined();
+  });
 });
+

@@ -23,6 +23,7 @@ import {
   CalendarPermissionError,
   collectFutureFollowUpsForMember,
   FAMILY_HEALTH_CALENDAR_APP_TAG,
+  formatMemberInitials,
   normalizeFollowUpDateISO,
   previewPrimaryCalendarSync,
 } from './googleCalendarSyncService';
@@ -316,10 +317,17 @@ describe('googleCalendarSyncService', () => {
     });
   });
 
-  it('collects predicted menstrual cycle alerts and updates/clears them cleanly', () => {
-    const adminMember = makeMember('m-admin', 'Tuấn', 'tuan@example.com');
+  it('formats Vietnamese member initials accurately for calendar titles', () => {
+    expect(formatMemberInitials('Vũ Thị Tú Anh')).toBe('VTTA');
+    expect(formatMemberInitials('Nguyễn Ngọc Ánh')).toBe('NNA');
+    expect(formatMemberInitials('Đào Thị An')).toBe('ĐTA');
+    expect(formatMemberInitials('   ')).toBe('');
+  });
+
+  it('collects both current and upcoming menstrual cycle alerts with "Đèn đỏ <initials>" title and clears them when deleted', () => {
+    const adminMember = makeMember('m-admin', 'Trương Anh Tuấn', 'tuan@example.com');
     const spouseFemale: FamilyMember = {
-      ...makeMember('m-wife', 'Tú Anh'),
+      ...makeMember('m-wife', 'Vũ Thị Tú Anh'),
       gender: 'female',
     };
     const profiles: Record<string, HealthProfile> = {
@@ -346,19 +354,55 @@ describe('googleCalendarSyncService', () => {
     const now = new Date('2026-11-28T08:00:00.000Z');
     const collected = collectFutureFollowUpsForMember([adminMember, spouseFemale], profiles, 'tuan@example.com', now);
 
-    expect(collected.items).toHaveLength(1);
-    const cycleItem = collected.items[0];
-    expect(cycleItem.kind).toBe('menstrual_cycle');
-    expect(cycleItem.appointmentKey).toBe('menstrual:next_period:m-wife');
-    expect(cycleItem.followUpDate).toBe('2026-12-25');
-    expect(cycleItem.summary).toBe('Chu kỳ dự kiến · Tú Anh');
-    expect(cycleItem.description.split('\n')).toHaveLength(2);
-    expect(cycleItem.description).toContain('25/12/2026');
+    expect(collected.items).toHaveLength(2);
+    const [currentItem, upcomingItem] = collected.items;
 
-    const payload = buildGoogleCalendarEventPayload(cycleItem);
-    expect(payload.reminders.overrides).toEqual([{ method: 'popup', minutes: 2400 }]);
+    expect(currentItem.kind).toBe('menstrual_cycle');
+    expect(currentItem.appointmentKey).toBe('menstrual:current_period:m-wife');
+    expect(currentItem.followUpDate).toBe('2026-11-27');
+    expect(currentItem.summary).toBe('Đèn đỏ VTTA');
+    expect(currentItem.description).toContain('Kỳ hiện tại · Vũ Thị Tú Anh');
+    expect(currentItem.description).toContain('27/11/2026');
 
-    // If cycles are deleted, stale menstrual event is marked for removal
+    expect(upcomingItem.kind).toBe('menstrual_cycle');
+    expect(upcomingItem.appointmentKey).toBe('menstrual:next_period:m-wife');
+    expect(upcomingItem.followUpDate).toBe('2026-12-25');
+    expect(upcomingItem.summary).toBe('Đèn đỏ VTTA');
+    expect(upcomingItem.description).toContain('Kỳ sắp tới · Vũ Thị Tú Anh');
+    expect(upcomingItem.description).toContain('25/12/2026');
+
+    const currentPayload = buildGoogleCalendarEventPayload(currentItem);
+    const upcomingPayload = buildGoogleCalendarEventPayload(upcomingItem);
+    expect(currentPayload.reminders.overrides).toEqual([{ method: 'popup', minutes: 0 }]);
+    expect(upcomingPayload.reminders.overrides).toEqual([{ method: 'popup', minutes: 2400 }]);
+
+    // Existing legacy next_period title is updated seamlessly while current_period is created
+    const upgradePlan = buildCalendarSyncPreviewPlan({
+      signedInEmail: 'tuan@example.com',
+      member: adminMember,
+      todayIso: collected.todayIso,
+      items: collected.items,
+      existingEvents: [
+        {
+          id: 'gcal-legacy-next',
+          summary: 'Chu kỳ dự kiến · Vũ Thị Tú Anh',
+          start: { date: '2026-12-25' },
+          end: { date: '2026-12-26' },
+          extendedProperties: {
+            private: {
+              familyHealthApp: FAMILY_HEALTH_CALENDAR_APP_TAG,
+              appointmentKey: 'menstrual:next_period:m-wife',
+              memberId: 'm-wife',
+              contentHash: 'legacyhash',
+            },
+          },
+        },
+      ],
+    });
+    expect(upgradePlan.toCreate.map((i) => i.appointmentKey)).toEqual(['menstrual:current_period:m-wife']);
+    expect(upgradePlan.toUpdate.map((u) => u.item.appointmentKey)).toEqual(['menstrual:next_period:m-wife']);
+
+    // If cycles are deleted, both current and upcoming menstrual events are marked stale for removal
     const clearedPlan = buildCalendarSyncPreviewPlan({
       signedInEmail: 'tuan@example.com',
       member: adminMember,
@@ -366,14 +410,21 @@ describe('googleCalendarSyncService', () => {
       items: [],
       existingEvents: [
         {
-          id: 'gcal-cyc-1',
-          summary: payload.summary,
-          start: payload.start,
-          end: payload.end,
-          extendedProperties: payload.extendedProperties,
+          id: 'gcal-cyc-cur',
+          summary: currentPayload.summary,
+          start: currentPayload.start,
+          end: currentPayload.end,
+          extendedProperties: currentPayload.extendedProperties,
+        },
+        {
+          id: 'gcal-cyc-next',
+          summary: upcomingPayload.summary,
+          start: upcomingPayload.start,
+          end: upcomingPayload.end,
+          extendedProperties: upcomingPayload.extendedProperties,
         },
       ],
     });
-    expect(clearedPlan.staleEvents.map((e) => e.calendarEventId)).toEqual(['gcal-cyc-1']);
+    expect(clearedPlan.staleEvents.map((e) => e.calendarEventId)).toEqual(['gcal-cyc-cur', 'gcal-cyc-next']);
   });
 });

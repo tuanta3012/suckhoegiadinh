@@ -17,7 +17,7 @@ import {
   saveHealthProfile,
   listRawFiles,
   restoreTrashedDriveFile,
-  trashDriveFile,
+  trashOrUnlinkDriveFile,
 } from '../utils/healthDriveService';
 import { BackPriority, useBackHandler } from '../utils/backNavigation';
 
@@ -78,7 +78,7 @@ export function WorkspaceAuditModal({
         async (fileId) => loadHealthProfile(fileId),
         async (fileId, prof) => saveHealthProfile(fileId, prof),
         async (member) => listRawFiles(member),
-        async (fileId) => trashDriveFile(fileId),
+        async (fileId) => trashOrUnlinkDriveFile(fileId),
         async (fileId) => restoreTrashedDriveFile(fileId),
         (prog) => {
           setProgressPercent(prog.percent);

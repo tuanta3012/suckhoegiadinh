@@ -40,7 +40,11 @@ export class ErrorBoundary extends Component<Props, State> {
             <div>
               <h2 className="text-lg font-bold text-white">Đã xảy ra lỗi không mong muốn</h2>
               <p className="text-xs text-slate-400 mt-1">
-                {this.state.error?.message || 'Ứng dụng đã gặp sự cố tạm thời.'}
+                {/failed to fetch dynamically imported module|loading chunk|importing a module script failed/i.test(
+                  this.state.error?.message || '',
+                )
+                  ? 'Kết nối hoặc bộ nhớ đệm tải giao diện vừa bị gián đoạn tạm thời. Hãy bấm "Tải lại trang" để tiếp tục.'
+                  : this.state.error?.message || 'Ứng dụng đã gặp sự cố tạm thời.'}
               </p>
             </div>
             <div className="flex items-center justify-center gap-3 pt-2">

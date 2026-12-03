@@ -6,7 +6,11 @@ import {
   getValidGoogleAccessToken,
   trySilentRefresh,
 } from './googleDriveService';
-import { calculateCycleMetrics, DEFAULT_REMIND_BEFORE_DAYS } from './menstrualCycleService';
+import {
+  calculateCycleMetrics,
+  DEFAULT_REMIND_BEFORE_DAYS,
+  diffDaysIso,
+} from './menstrualCycleService';
 import { findMemberForEmail } from './memberOrdering';
 
 const CALENDAR_API_BASE = 'https://www.googleapis.com/calendar/v3';
@@ -97,6 +101,17 @@ export interface CalendarSyncExecutionResult {
   deleted: number;
   failed: number;
   errors: string[];
+}
+
+export function formatMemberInitials(name?: string | null): string {
+  if (!name || typeof name !== 'string') return '';
+  const stripped = name
+    .trim()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  const words = stripped.match(/[A-Za-z0-9Đđ]+/g);
+  if (!words || words.length === 0) return '';
+  return words.map((word) => word.charAt(0).toUpperCase()).join('');
 }
 
 export function normalizeFollowUpDateISO(value?: string | null): string | null {
@@ -300,6 +315,55 @@ export function collectFutureFollowUpsForMember(
       targetProfile.cycleSettings,
       todayIso,
     );
+    const initials = formatMemberInitials(targetMember.name);
+    const cycleSummaryTitle = initials ? `Đèn đỏ ${initials}` : 'Đèn đỏ';
+
+    const currentStartIso = metrics.lastPeriodStart
+      ? normalizeFollowUpDateISO(metrics.lastPeriodStart)
+      : null;
+    if (currentStartIso) {
+      const appointmentKey = `menstrual:current_period:${targetMember.id}`;
+      if (!seenKeys.has(appointmentKey)) {
+        seenKeys.add(appointmentKey);
+        const currentEndIso = metrics.lastPeriodEnd
+          ? normalizeFollowUpDateISO(metrics.lastPeriodEnd)
+          : null;
+        const currentPeriodLength =
+          currentEndIso && currentEndIso >= currentStartIso
+            ? diffDaysIso(currentEndIso, currentStartIso) + 1
+            : metrics.averagePeriodLength;
+        const durationNote = metrics.isLastPeriodEndPredicted
+          ? `${currentPeriodLength} ngày (dự kiến kết thúc)`
+          : `${currentPeriodLength} ngày`;
+        const description = [
+          `Kỳ hiện tại · ${targetMember.name}`,
+          currentEndIso
+            ? `Thời gian: ${formatDateVN(currentStartIso)} – ${formatDateVN(currentEndIso)} (${durationNote})`
+            : `Ngày bắt đầu: ${formatDateVN(currentStartIso)}`,
+          `Chu kỳ TB: ${metrics.averageCycleLength} ngày`,
+        ].join('\n');
+        const reminderMinutesBefore = 0;
+        const contentHash = hashSyncPayload(
+          JSON.stringify({
+            summary: cycleSummaryTitle,
+            description,
+            followUpDate: currentStartIso,
+            reminderMinutesBefore,
+          }),
+        );
+        items.push({
+          appointmentKey,
+          kind: 'menstrual_cycle',
+          member: targetMember,
+          followUpDate: currentStartIso,
+          summary: cycleSummaryTitle,
+          description,
+          reminderMinutesBefore,
+          contentHash,
+        });
+      }
+    }
+
     const upcoming = metrics.predictedCycles.find((p) => p.startDate >= todayIso);
     if (!upcoming) continue;
 
@@ -312,15 +376,15 @@ export function collectFutureFollowUpsForMember(
       Math.min(7, targetProfile.cycleSettings?.remindBeforeDays ?? DEFAULT_REMIND_BEFORE_DAYS),
     );
     const reminderMinutesBefore = remindBeforeDays > 0 ? remindBeforeDays * 1440 - 480 : 0;
-    const summary = `Chu kỳ dự kiến · ${targetMember.name}`;
     const reminderNote = remindBeforeDays > 0 ? ` · Nhắc trước ${remindBeforeDays} ngày` : '';
     const description = [
+      `Kỳ sắp tới · ${targetMember.name}`,
       `Dự kiến: ${formatDateVN(upcoming.startDate)} – ${formatDateVN(upcoming.endDate)} (${metrics.averagePeriodLength} ngày)`,
       `Chu kỳ TB: ${metrics.averageCycleLength} ngày${reminderNote}`,
     ].join('\n');
     const contentHash = hashSyncPayload(
       JSON.stringify({
-        summary,
+        summary: cycleSummaryTitle,
         description,
         followUpDate: upcoming.startDate,
         reminderMinutesBefore,
@@ -332,7 +396,7 @@ export function collectFutureFollowUpsForMember(
       kind: 'menstrual_cycle',
       member: targetMember,
       followUpDate: upcoming.startDate,
-      summary,
+      summary: cycleSummaryTitle,
       description,
       reminderMinutesBefore,
       contentHash,
@@ -613,7 +677,7 @@ export function buildCalendarSyncPreviewPlan(params: {
     if (evMemberId && evMemberId !== member.id && !key.startsWith('menstrual:')) continue;
 
     const startDate = ev.start?.date || ev.start?.dateTime?.slice(0, 10) || '';
-    if (startDate && startDate >= todayIso) {
+    if (startDate && (startDate >= todayIso || key.startsWith('menstrual:'))) {
       staleEvents.push({
         calendarEventId: ev.id,
         appointmentKey: key,
