@@ -594,6 +594,18 @@ describe('health profile', () => {
     expect(digitized.timelineUpdatedAt).toBe('2026-03-10T09:05:00.000Z');
     expect(digitized.aiAnalysisInvalidatedAt).toBe('2026-03-10T09:05:00.000Z');
     expect(digitized.aiDeepAnalysis).toBeUndefined();
+
+    const analyzed = mergeHealthProfiles(digitized, {
+      ...digitized,
+      aiAnalysis: {
+        analyzedAt: '2026-03-10T10:00:00.000Z',
+        overviewSummary: 'Phân tích mới.',
+      },
+      aiAnalysisInvalidatedAt: undefined,
+      updatedAt: '2026-03-10T10:00:00.000Z',
+    }, '2026-03-10T10:00:01.000Z');
+    expect(analyzed.aiAnalysis?.overviewSummary).toBe('Phân tích mới.');
+    expect(analyzed.aiAnalysisInvalidatedAt).toBeUndefined();
   });
 
   it('compares medicalHistoryUpdatedAt so newer medicalHistory is not overwritten by older remote copy', () => {

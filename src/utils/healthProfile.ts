@@ -758,7 +758,7 @@ export function mergeHealthProfiles(
   return { ...mergedProfile, dataUpdatedAt };
 }
 
-function getProfileDataUpdatedAt(
+export function getProfileDataUpdatedAt(
   profile: Pick<
     HealthProfile,
     | 'dataUpdatedAt'

@@ -141,11 +141,13 @@ import {
   mergeDuplicateMemberProfiles,
   mergeHealthProfiles,
   parseHealthProfile,
+  getProfileDataUpdatedAt,
   isNarrativeSummaryCurrent,
   summarizeTimeline,
   updateTimelineEventInProfile,
   upsertDeletionTombstones,
 } from '../utils/healthProfile';
+import { createNarrativeSummarySourceSnapshot } from '../utils/deepDiveDataPrep';
 import {
   buildHealthMetricChartData,
   extractOverviewHealthMetricOptions,
@@ -763,6 +765,7 @@ export function HealthDashboard({
       return false;
     }
   });
+  const autoDeepAnalysisRef = useRef(autoDeepAnalysis);
   const [localImportAvailable, setLocalImportAvailable] = useState(false);
   const [isImportingLocalData, setIsImportingLocalData] = useState(false);
   const [profileErrors, setProfileErrors] = useState<Record<string, string>>({});
@@ -1435,6 +1438,7 @@ export function HealthDashboard({
   ): Promise<HealthProfile | null> {
     let sourceProfile = profile;
     for (let attempt = 0; attempt < 2; attempt++) {
+      const sourceSnapshot = createNarrativeSummarySourceSnapshot(sourceProfile);
       const narrative = await summarizeHealthProfile(member, sourceProfile);
       const narrativeUpdatedAt = new Date().toISOString();
       const saved = await saveHealthProfile(member.profileFileId, {
@@ -1449,12 +1453,40 @@ export function HealthDashboard({
       profilesRef.current = { ...profilesRef.current, [member.id]: saved };
       setProfiles((previous) => ({ ...previous, [member.id]: saved }));
       if (isNarrativeSummaryCurrent(saved)) return saved;
-      sourceProfile = saved;
+      const persistedSnapshot = createNarrativeSummarySourceSnapshot(saved);
+      if (sourceSnapshot === persistedSnapshot) {
+        const latestDataUpdatedAt = getProfileDataUpdatedAt(saved);
+        const latestDataEpoch = latestDataUpdatedAt ? Date.parse(latestDataUpdatedAt) : 0;
+        const stableNarrativeUpdatedAt = new Date(
+          Math.max(Date.now(), Number.isFinite(latestDataEpoch) ? latestDataEpoch + 1 : 0),
+        ).toISOString();
+        const timestamped = await saveHealthProfile(member.profileFileId, {
+          ...saved,
+          summary: {
+            ...saved.summary,
+            narrativeUpdatedAt: stableNarrativeUpdatedAt,
+          },
+          updatedAt: stableNarrativeUpdatedAt,
+        });
+        profilesRef.current = { ...profilesRef.current, [member.id]: timestamped };
+        setProfiles((previous) => ({ ...previous, [member.id]: timestamped }));
+        if (isNarrativeSummaryCurrent(timestamped)) return timestamped;
+        sourceProfile = timestamped;
+      } else {
+        sourceProfile = saved;
+      }
       digitizationLogger.log(
         'info',
         'summary_stale_after_save',
-        `Tóm tắt ${member.name} chưa xác nhận được là mới nhất sau khi lưu; sẽ thử lại từ hồ sơ vừa lưu.`,
-        { memberId: member.id, attempt: attempt + 1 },
+        `Tóm tắt ${member.name} chưa đồng bộ với snapshot dữ liệu đã lưu; sẽ thử lại.`,
+        {
+          memberId: member.id,
+          attempt: attempt + 1,
+          persistedSnapshotMatches: sourceSnapshot === persistedSnapshot,
+          narrativeUpdatedAt: saved.summary.narrativeUpdatedAt,
+          dataUpdatedAt: saved.dataUpdatedAt,
+          timelineUpdatedAt: saved.timelineUpdatedAt,
+        },
       );
     }
     digitizationLogger.log(
@@ -1470,6 +1502,7 @@ export function HealthDashboard({
     if (updatedMemberIds.length === 0) return;
     setIsSummarizing(true);
     const failedMembers: string[] = [];
+    const failedAnalysisMembers: string[] = [];
     let consolidatedCount = 0;
     try {
       for (const memberId of updatedMemberIds) {
@@ -1522,27 +1555,51 @@ export function HealthDashboard({
               aiAnalysisInvalidatedAt: pipelineNow,
             },
           );
-          if (!summarySaved) continue;
+          if (!summarySaved) {
+            if (autoDeepAnalysisRef.current) failedAnalysisMembers.push(targetMember.name);
+            continue;
+          }
           let aiDeepAnalysis: HealthProfile['aiDeepAnalysis'] = undefined;
           let aiAnalysis: HealthProfile['aiAnalysis'] = undefined;
           let aiAnalysisInvalidatedAt: string | undefined = pipelineNow;
 
-          if (autoDeepAnalysis) {
+          if (autoDeepAnalysisRef.current) {
             try {
+              digitizationLogger.log(
+                'info',
+                'auto_deep_analysis_start',
+                `Bắt đầu phân tích 4 lớp tự động cho ${targetMember.name}.`,
+                { memberId, model: getPreferredAnalysisModel() },
+              );
               const deepRes = await analyzeComprehensiveHealth(targetMember, summarySaved, getPreferredAnalysisModel());
               const resolvedModel = deepRes.result.modelUsed || deepRes.modelUsed;
+              const analysisCompletedAt = new Date().toISOString();
               aiDeepAnalysis = {
                 ...deepRes.result,
+                analyzedAt: analysisCompletedAt,
                 ...(resolvedModel ? { modelUsed: resolvedModel } : {}),
               };
               aiAnalysis = {
                 ...deepRes.aiAnalysis,
-                analyzedAt: deepRes.result.analyzedAt,
+                analyzedAt: analysisCompletedAt,
                 ...(resolvedModel ? { modelUsed: deepRes.aiAnalysis.modelUsed || resolvedModel } : {}),
               };
               aiAnalysisInvalidatedAt = undefined;
+              digitizationLogger.log(
+                'info',
+                'auto_deep_analysis_complete',
+                `Phân tích 4 lớp tự động hoàn tất cho ${targetMember.name}.`,
+                { memberId, analyzedAt: analysisCompletedAt, model: resolvedModel },
+              );
             } catch (deepErr) {
-              console.warn('[Auto Summary] Comprehensive 4-layer analysis skipped or failed:', deepErr);
+              const errorMessage = deepErr instanceof Error ? deepErr.message : String(deepErr);
+              failedAnalysisMembers.push(targetMember.name);
+              digitizationLogger.log(
+                'error',
+                'auto_deep_analysis_error',
+                `Phân tích 4 lớp tự động thất bại cho ${targetMember.name}: ${errorMessage}`,
+                { memberId, error: errorMessage },
+              );
             }
           }
 
@@ -1595,6 +1652,11 @@ export function HealthDashboard({
       if (failedMembers.length > 0) {
         showToast(
           `OCR đã lưu xong; chưa thể tự động tổng hợp hồ sơ: ${failedMembers.join(', ')}. Bạn có thể thử chuẩn hóa lại sau.`,
+          'error',
+        );
+      } else if (failedAnalysisMembers.length > 0) {
+        showToast(
+          `OCR và tóm tắt đã lưu; phân tích 4 lớp chưa hoàn tất cho: ${failedAnalysisMembers.join(', ')}.`,
           'error',
         );
       } else if (consolidatedCount > 0) {
@@ -7963,6 +8025,9 @@ export function HealthDashboard({
       if (!isNarrativeSummaryCurrent(analysisProfile)) {
         showToast('Đang cập nhật bản tóm tắt hồ sơ trước khi phân tích...', 'info');
         const savedSummary = await summarizeAndSaveLatestProfile(selectedMember, analysisProfile);
+        if (!savedSummary) {
+          throw new Error('Không xác nhận được bản tóm tắt mới nhất; chưa thể chạy phân tích 4 lớp.');
+        }
         analysisProfile = savedSummary;
       }
       
@@ -8418,6 +8483,7 @@ export function HealthDashboard({
                       aria-checked={autoDeepAnalysis}
                       onClick={() => {
                         const next = !autoDeepAnalysis;
+                        autoDeepAnalysisRef.current = next;
                         setAutoDeepAnalysis(next);
                         try {
                           localStorage.setItem('family_health_auto_deep_analysis', JSON.stringify(next));
