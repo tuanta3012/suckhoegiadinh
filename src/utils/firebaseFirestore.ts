@@ -27,6 +27,10 @@ async function testConnection() {
   }
 }
 
-if (typeof window !== 'undefined' && import.meta.env?.MODE !== 'test') {
+if (
+  typeof window !== 'undefined' &&
+  import.meta.env?.MODE !== 'test' &&
+  (typeof navigator === 'undefined' || navigator.onLine)
+) {
   void testConnection();
 }

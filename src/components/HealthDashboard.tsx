@@ -99,7 +99,6 @@ import {
   openHealthWorkspace,
   loadHealthProfile,
   moveDriveFileToMember,
-  recreateDriveMemberProfile,
   saveHealthProfile,
   trashOrUnlinkDriveFile,
   deleteOrUnlinkDriveFile,
@@ -652,6 +651,12 @@ function isNetworkUnavailableError(error: unknown): boolean {
   return error instanceof TypeError &&
     /failed to fetch|networkerror|load failed|network request failed/i.test(error.message);
 }
+function isOfflineNoticeMessage(message: string): boolean {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
+  return /client is offline|failed to fetch|networkerror|load failed|network request failed|\boffline\b/i.test(
+    message,
+  );
+}
 function renderAssistantMessage(
   text: string,
   openExternalUrl: (url: string) => void,
@@ -771,7 +776,6 @@ export function HealthDashboard({
   const autoDeepAnalysisRef = useRef(autoDeepAnalysis);
   const [localImportAvailable, setLocalImportAvailable] = useState(false);
   const [isImportingLocalData, setIsImportingLocalData] = useState(false);
-  const [profileErrors, setProfileErrors] = useState<Record<string, string>>({});
   const [selectedMemberId, setSelectedMemberId] = useState<string>(
     findMemberForEmail(offlineStartup.workspace.family.members, userEmail)?.id ||
       offlineStartup.workspace.family.members[0]?.id ||
@@ -788,7 +792,17 @@ export function HealthDashboard({
   } | null>(null);
   const [isSavingTimelineEvent, setIsSavingTimelineEvent] = useState(false);
   const [openSourceMenuEventId, setOpenSourceMenuEventId] = useState<string | null>(null);
-  const [errorMessage, setErrorMessage] = useState('');
+  const setErrorMessage = useCallback((value: React.SetStateAction<string>) => {
+    const resolved = typeof value === 'function' ? value('') : value;
+    const trimmed = typeof resolved === 'string' ? resolved.trim() : '';
+    if (!trimmed) return;
+    const offline = isOfflineNoticeMessage(trimmed);
+    digitizationLogger.log(
+      offline ? 'warn' : 'error',
+      offline ? 'offline_notice' : 'ui_error_banner',
+      trimmed,
+    );
+  }, []);
   const [newMemberName, setNewMemberName] = useState('');
   const [newMemberBirthDate, setNewMemberBirthDate] = useState('');
   const [newMemberGender, setNewMemberGender] = useState<'male' | 'female' | 'other'>('male');
@@ -931,18 +945,23 @@ export function HealthDashboard({
   const settingsMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!errorMessage) return;
-    digitizationLogger.log('error', 'ui_error_banner', errorMessage);
-  }, [errorMessage]);
-
-  useEffect(() => {
     if (!analysisError) return;
-    digitizationLogger.log('error', 'ui_analysis_error', analysisError);
+    const offline = isOfflineNoticeMessage(analysisError);
+    digitizationLogger.log(
+      offline ? 'warn' : 'error',
+      offline ? 'offline_notice' : 'ui_analysis_error',
+      analysisError,
+    );
   }, [analysisError]);
 
   useEffect(() => {
     if (!digitizationError) return;
-    digitizationLogger.log('error', 'ui_digitization_error', digitizationError);
+    const offline = isOfflineNoticeMessage(digitizationError);
+    digitizationLogger.log(
+      offline ? 'warn' : 'error',
+      offline ? 'offline_notice' : 'ui_digitization_error',
+      digitizationError,
+    );
   }, [digitizationError]);
   useEffect(() => {
     const handleOnline = () => setIsOnline(true);
@@ -1312,7 +1331,6 @@ export function HealthDashboard({
         nextOfflineState.workspace.family.members[0]?.id ||
         '',
     );
-    setProfileErrors({});
     setDigitizationDraft(null);
     setIdentityResolutionDraft(null);
     setPendingSubjectMember(null);
@@ -2785,7 +2803,6 @@ export function HealthDashboard({
           ? error.message
           : 'Không thể tìm hoặc mở thư mục Sức khỏe Gia đình trên Google Drive.';
         setErrorMessage(message);
-        showToast(message, 'error');
         return false;
       } finally {
         setIsSyncing(false);
@@ -3100,7 +3117,6 @@ export function HealthDashboard({
       profilesRef.current = freshProf;
       setWorkspace(freshWs);
       setProfiles(freshProf);
-      setProfileErrors({});
       setSelectedMemberId('');
       setRootIdInput('');
       setDigitizationDraft(null);
@@ -3332,7 +3348,6 @@ export function HealthDashboard({
       );
       profilesRef.current = localProfiles;
       setProfiles(localProfiles);
-      setProfileErrors({});
       return localProfiles;
     }
     if (!authIdentity.driveAuthorized || !authIdentity.userEmail) return {};
@@ -3501,7 +3516,16 @@ export function HealthDashboard({
     }
     profilesRef.current = nextProfiles;
     setProfiles(nextProfiles);
-    setProfileErrors(nextErrors);
+    for (const [memberId, loadError] of Object.entries(nextErrors)) {
+      if (!loadError) continue;
+      const offline = isOfflineNoticeMessage(loadError);
+      digitizationLogger.log(
+        offline ? 'warn' : 'error',
+        offline ? 'offline_notice' : 'profile_load_error',
+        loadError,
+        { memberId },
+      );
+    }
     for (const { member, profile } of profilesToAutoHealPersist) {
       const expectedEmail = authIdentity.userEmail;
       const expectedWorkspaceId = activeWorkspace.rootFolderId;
@@ -3564,7 +3588,6 @@ export function HealthDashboard({
     profilesRef.current = {};
     setWorkspace(emptyWs);
     setProfiles({});
-    setProfileErrors({});
     setErrorMessage('');
     showToast('Kho dữ liệu trên Google Drive đã bị xóa. Ứng dụng đã tự động dọn sạch dữ liệu cũ trên thiết bị.', 'info');
   }, [showToast]);
@@ -3628,7 +3651,14 @@ export function HealthDashboard({
     [purgeDeletedWorkspaceState, reloadProfiles, showToast, userEmail]
   );
   useEffect(() => {
-    if (!driveAuthorized || !userEmail) return;
+    if (
+      !driveAuthorized ||
+      !userEmail ||
+      !isOnline ||
+      (typeof navigator !== 'undefined' && !navigator.onLine)
+    ) {
+      return;
+    }
     let disposed = false;
     let handledAssignmentKey = '';
     const unsubscribe = subscribeHealthWorkspaceAssignments(
@@ -3727,7 +3757,6 @@ export function HealthDashboard({
             }
 
             setErrorMessage(message);
-            showToast(message, 'error');
           })
           .finally(() => {
             if (!disposed && startedSync) setIsSyncing(false);
@@ -3749,14 +3778,13 @@ export function HealthDashboard({
           }
         }
         setErrorMessage(displayMessage);
-        showToast(displayMessage, 'error');
       },
     );
     return () => {
       disposed = true;
       unsubscribe();
     };
-  }, [confirm, driveAuthorized, reloadProfiles, showToast, userEmail]);
+  }, [confirm, driveAuthorized, isOnline, reloadProfiles, showToast, userEmail]);
   useEffect(() => {
     if (
       !driveAuthorized ||
@@ -3789,7 +3817,14 @@ export function HealthDashboard({
   }, [driveAuthorized, isOnline, isSyncing, isLoading, isUploading, isSummarizing, isRefining, pendingLocalUploadCount, profiles, workspace, userEmail]);
   // Auto-connect to Drive Workspace on login
   useEffect(() => {
-    if (!driveAuthorized || !userEmail || isResettingRef.current || cacheOwnerEmail !== normalizedUserEmail) return;
+    if (
+      !driveAuthorized ||
+      !userEmail ||
+      !isOnline ||
+      (typeof navigator !== 'undefined' && !navigator.onLine) ||
+      isResettingRef.current ||
+      cacheOwnerEmail !== normalizedUserEmail
+    ) return;
     const shouldRefreshCachedWorkspace = shouldRefreshCachedWorkspaceRef.current;
     
     // Skip if already connected (unless force refresh) or if we already tried discovery and failed
@@ -3898,12 +3933,10 @@ export function HealthDashboard({
               // Tiếp tục xuống tìm kiếm thư mục Drive hợp lệ hoặc cho phép dùng kho cá nhân
             } else if (isForbidden) {
               setErrorMessage('Bạn không có quyền truy cập thư mục này. Hãy nhờ Admin cấp lại quyền cho email của bạn.');
-              showToast(message, 'error');
               setIsSyncing(false);
               return;
             } else {
               setErrorMessage(`Lỗi liên kết: ${message}`);
-              showToast(message, 'error');
               setIsSyncing(false);
               return;
             }
@@ -3947,7 +3980,6 @@ export function HealthDashboard({
                 ? error.message
                 : 'Không thể tải hồ sơ sức khỏe từ Google Drive.';
               setErrorMessage(message);
-              showToast(message, 'error');
             });
         } else if (!cancelled) {
           // Không tìm thấy lời mời hay thư mục Drive cũ: trạng thái sạch, không báo lỗi giả
@@ -3963,7 +3995,6 @@ export function HealthDashboard({
             ? err.message
             : 'Không thể tìm hoặc mở thư mục Sức khỏe Gia đình trên Google Drive.';
           setErrorMessage(message);
-          showToast(message, 'error');
         }
       } finally {
         if (!cancelled) setIsSyncing(false);
@@ -3974,10 +4005,16 @@ export function HealthDashboard({
       cancelled = true;
       setIsSyncing(false);
     };
-  }, [cacheOwnerEmail, driveAuthorized, normalizedUserEmail, reloadProfiles, showToast, userEmail, workspace?.rootFolderId]);
+  }, [cacheOwnerEmail, driveAuthorized, isOnline, normalizedUserEmail, reloadProfiles, showToast, userEmail, workspace?.rootFolderId]);
   // Clean expired raw files (>3 years) automatically
   useEffect(() => {
-    if (!workspace || !driveAuthorized || cleanupInFlight.current) return;
+    if (
+      !workspace ||
+      !driveAuthorized ||
+      !isOnline ||
+      (typeof navigator !== 'undefined' && !navigator.onLine) ||
+      cleanupInFlight.current
+    ) return;
     const lastRun = localStorage.getItem(`health_retention_${workspace.rootFolderId}`);
     const today = new Date().toISOString().slice(0, 10);
     if (lastRun === today) return;
@@ -3996,7 +4033,7 @@ export function HealthDashboard({
       .finally(() => {
         cleanupInFlight.current = false;
       });
-  }, [driveAuthorized, reloadProfiles, showToast, workspace]);
+  }, [driveAuthorized, isOnline, reloadProfiles, showToast, workspace]);
   // Workspace assignments reload
   const workspaceRootFolderId = workspace?.rootFolderId;
   const workspaceFamilyFileId = workspace?.familyFileId;
@@ -4004,6 +4041,8 @@ export function HealthDashboard({
     if (
       !driveAuthorized ||
       !userEmail ||
+      !isOnline ||
+      (typeof navigator !== 'undefined' && !navigator.onLine) ||
       !workspaceRootFolderId ||
       workspaceRootFolderId === 'local_offline_workspace' ||
       !workspaceFamilyFileId ||
@@ -4027,7 +4066,7 @@ export function HealthDashboard({
       console.warn('Lỗi tải quyền chia sẻ:', error);
       setErrorMessage(error instanceof Error ? error.message : 'Không thể đồng bộ quyền chia sẻ Workspace.');
     }
-  }, [driveAuthorized, isWorkspaceAdmin, userEmail, workspaceFamilyFileId, workspaceRootFolderId]);
+  }, [driveAuthorized, isOnline, isWorkspaceAdmin, setErrorMessage, userEmail, workspaceFamilyFileId, workspaceRootFolderId]);
   useEffect(() => {
     void reloadWorkspaceAssignments();
   }, [reloadWorkspaceAssignments]);
@@ -4633,10 +4672,6 @@ export function HealthDashboard({
         const { [member.id]: _deletedProfile, ...remaining } = previous;
         return remaining;
       });
-      setProfileErrors((previous) => {
-        const { [member.id]: _deletedError, ...remaining } = previous;
-        return remaining;
-      });
 
       if (isSelf && !isWorkspaceAdmin) {
         const freshWs = createDefaultLocalWorkspace(userEmail);
@@ -5152,27 +5187,6 @@ export function HealthDashboard({
     }
   }
 
-  async function handleRecreateMemberProfile(memberId: string) {
-    if (!workspace || workspace.rootFolderId === 'local_offline_workspace') return;
-    setIsLoading(true);
-    showToast('Đang khởi tạo lại tệp hồ sơ trên Google Drive...', 'info');
-    try {
-      const updated = await recreateDriveMemberProfile(workspace, memberId);
-      workspaceRef.current = updated;
-      setWorkspace(updated);
-      await reloadProfiles(updated);
-      setProfileErrors((prev) => {
-        const next = { ...prev };
-        delete next[memberId];
-        return next;
-      });
-      showToast('Đã khởi tạo lại tệp hồ sơ thành công trên Google Drive.', 'success');
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Không thể khởi tạo lại tệp hồ sơ.', 'error');
-    } finally {
-      setIsLoading(false);
-    }
-  }
   async function beginDigitization(
     file: File,
     options?: {
@@ -8725,100 +8739,6 @@ export function HealthDashboard({
         className={activeTab === 'assistant'
           ? 'flex-1 min-h-0 max-w-6xl w-full mx-auto px-3 sm:px-4 pt-2 sm:pt-3 assistant-viewport-content overflow-hidden flex flex-col'
           : 'flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-y-contain max-w-6xl w-full mx-auto px-4 py-4 sm:py-6 pb-[calc(10rem+env(safe-area-inset-bottom,0px))]'}>
-        {errorMessage && (() => {
-          const isDriveApiDisabled =
-            errorMessage.includes('drive.googleapis.com') ||
-            errorMessage.includes('Google Drive API has not been used') ||
-            errorMessage.includes('has not been used in project') ||
-            errorMessage.includes('SERVICE_DISABLED') ||
-            errorMessage.includes('accessNotConfigured');
-          const consoleUrlMatch = errorMessage.match(/https:\/\/[^\s]+/);
-          const consoleUrl =
-            consoleUrlMatch?.[0] ||
-            'https://console.developers.google.com/apis/api/drive.googleapis.com/overview?project=637661729068';
-          return (
-            <div
-              role="alert"
-              className="mb-4 flex flex-col gap-2 p-4 rounded-2xl bg-rose-50 border border-rose-200 text-rose-900 text-sm animate-in fade-in"
-            >
-              <div className="flex items-start gap-3">
-                <ShieldAlert className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
-                <div className="flex-1 min-w-0">
-                  <p className="font-bold text-rose-950">
-                    {isDriveApiDisabled
-                      ? 'Dịch vụ Google Drive API chưa được kích hoạt'
-                      : 'Thông báo hệ thống'}
-                  </p>
-                  <p className="text-xs text-rose-800 mt-1 leading-relaxed">
-                    {isDriveApiDisabled
-                      ? 'Dự án Google Cloud (637661729068) của ứng dụng chưa bật quyền Google Drive API. Bạn cần bật API này trên Google Cloud Console để ứng dụng có thể tạo thư mục lưu trữ.'
-                      : errorMessage}
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setErrorMessage('')}
-                  aria-label="Đóng thông báo"
-                  className="p-1 rounded-lg text-rose-500 hover:bg-rose-100 shrink-0"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-              {isDriveApiDisabled && (
-                <div className="mt-2 pt-2 border-t border-rose-200/60 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5">
-                  <span className="text-[11px] text-rose-700">
-                    Nhấn nút bên cạnh để mở Google Cloud Console, bấm <b>BẬT (ENABLE)</b> rồi quay lại thử lại:
-                  </span>
-                  <a
-                    href={consoleUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 active:scale-95 text-white font-bold text-xs shadow-xs transition-all shrink-0"
-                  >
-                    <span>Mở Google Cloud Console</span>
-                    <ExternalLink className="w-3.5 h-3.5" />
-                  </a>
-                </div>
-              )}
-            </div>
-          );
-        })()}
-        {selectedMember && profileErrors[selectedMember.id] && (
-          <div
-            role="alert"
-            className="mb-4 flex flex-col gap-3 rounded-2xl border border-amber-300 bg-amber-50 p-4 text-amber-950 sm:flex-row sm:items-center sm:justify-between"
-          >
-            <div className="text-sm">
-              <p className="font-bold">Chưa tải được hồ sơ của {selectedMember.name}</p>
-              <p className="mt-1 text-xs font-mono break-all text-amber-900">{profileErrors[selectedMember.id]}</p>
-              <p className="mt-1 text-xs">
-                {/file not found|404|không tìm thấy tệp/i.test(profileErrors[selectedMember.id])
-                  ? 'Tệp hồ sơ trên Google Drive đã bị xóa hoặc không còn tồn tại. Bạn có thể khởi tạo lại tệp hồ sơ mới hoặc xóa thành viên này khỏi gia đình.'
-                  : 'Để tránh ghi đè nhầm bằng hồ sơ rỗng, thao tác số hóa và AI đang bị khóa.'}
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              {/file not found|404|không tìm thấy tệp/i.test(profileErrors[selectedMember.id]) && workspace?.rootFolderId !== 'local_offline_workspace' && (
-                <button
-                  type="button"
-                  disabled={isLoading}
-                  onClick={() => void handleRecreateMemberProfile(selectedMember.id)}
-                  className="rounded-xl bg-emerald-700 px-3 py-2 text-xs font-bold text-white shadow hover:bg-emerald-800 disabled:opacity-50"
-                >
-                  Khởi tạo lại hồ sơ trên Drive
-                </button>
-              )}
-              <button
-                type="button"
-                disabled={isLoading || !workspace}
-                onClick={() => workspace && void reloadProfiles(workspace)}
-                className="shrink-0 rounded-xl bg-amber-700 px-3 py-2 text-xs font-bold text-white hover:bg-amber-800 disabled:opacity-50"
-              >
-                Tải lại hồ sơ
-              </button>
-            </div>
-          </div>
-        )}
         {localImportAvailable && workspace?.rootFolderId !== 'local_offline_workspace' && (
           <section className="mb-4 rounded-2xl border border-sky-200 bg-sky-50 p-4 text-sky-950">
             <div className="flex items-start gap-3">
@@ -10384,7 +10304,6 @@ export function HealthDashboard({
                           } catch (error) {
                             const msg = error instanceof Error ? error.message : 'Lỗi đồng bộ quyền.';
                             console.error('[Sync] Lỗi đồng bộ:', error);
-                            showToast(msg, 'error');
                             setErrorMessage(msg);
                           } finally {
                             setIsLoading(false);

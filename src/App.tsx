@@ -89,7 +89,11 @@ export default function App() {
 
     // Auto-refresh token on app resume (useful for long-lived background sessions)
     const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible' && auth.currentUser) {
+      if (
+        document.visibilityState === 'visible' &&
+        auth.currentUser &&
+        (typeof navigator === 'undefined' || navigator.onLine)
+      ) {
         void trySilentRefresh().then((token) => {
           if (token) setDriveAuthorized(true);
         });
