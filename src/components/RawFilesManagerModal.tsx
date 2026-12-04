@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { Filesystem, Directory } from '@capacitor/filesystem';
 import { FileOpener } from '@capacitor-community/file-opener';
@@ -81,7 +81,6 @@ interface ManagedRawEntry {
   isMergedAway: boolean;
   isDuplicate: boolean;
   eventGroupId?: string;
-  eventGroupLabel?: string;
   mergedBadgeLabel?: string;
   mergedDescription?: string;
   errorHint?: string;
@@ -102,12 +101,6 @@ function blobToBase64(blob: Blob): Promise<string> {
 function sanitizeNativeFileName(fileName: string, driveFileId: string): string {
   const cleanBase = fileName.replace(/[^a-zA-Z0-9._-]/g, '_');
   return `${driveFileId.slice(-8)}_${cleanBase || 'document.pdf'}`;
-}
-
-function formatCompactSize(bytes?: number): string {
-  if (!bytes || bytes <= 0) return '—';
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
 export function RawFilesManagerModal({
@@ -273,10 +266,7 @@ export function RawFilesManagerModal({
         if (isUnresolved || recoveryJob?.status === 'needs_review') {
           errorHint = 'Chưa xác định được thành viên';
         } else if (recoveryJob?.status === 'interrupted') {
-          errorHint =
-            recoveryJob.totalPages && typeof recoveryJob.processedPages === 'number'
-              ? `OCR gián đoạn (${recoveryJob.processedPages}/${recoveryJob.totalPages} trang) — cần chạy lại`
-              : 'OCR bị gián đoạn — cần chạy lại';
+          errorHint = 'OCR bị gián đoạn — cần chạy lại';
         } else if (source.status === 'processed' && !hasLinkedEvent && !isDeletedRaw) {
           errorHint = 'Đã đọc OCR nhưng chưa gắn vào dòng thời gian';
         } else if (source.needsSync && (source.processedPages ?? 0) === 0) {
@@ -296,8 +286,7 @@ export function RawFilesManagerModal({
           isErrorOrPending,
           isMergedAway: isDeletedRaw,
           isDuplicate,
-          eventGroupId: linkedEvent?.id,
-          eventGroupLabel: linkedEvent?.title || 'Sự kiện y tế',
+          eventGroupId: linkedEvent ? `${member.id}:${linkedEvent.id}` : undefined,
           mergedBadgeLabel,
           mergedDescription,
           errorHint,
@@ -378,8 +367,10 @@ export function RawFilesManagerModal({
             isErrorOrPending: false,
             isMergedAway: true,
             isDuplicate,
-            eventGroupId: contribution.mergedIntoEventId || canonicalEvent?.id,
-            eventGroupLabel: canonicalEvent?.title || 'Sự kiện y tế',
+            eventGroupId:
+              contribution.mergedIntoEventId || canonicalEvent
+                ? `${member.id}:${contribution.mergedIntoEventId || canonicalEvent?.id}`
+                : undefined,
             mergedBadgeLabel,
             mergedDescription,
           });
@@ -415,9 +406,7 @@ export function RawFilesManagerModal({
         errorHint:
           job.status === 'needs_review'
             ? 'Chưa rõ chủ thể — cần chọn thành viên'
-            : job.totalPages && typeof job.processedPages === 'number'
-              ? `OCR gián đoạn (${job.processedPages}/${job.totalPages} trang) — chờ chạy lại`
-              : 'Đang lỗi hoặc chờ chạy lại OCR',
+            : 'OCR bị gián đoạn — chờ chạy lại',
       });
     }
 
@@ -770,7 +759,6 @@ export function RawFilesManagerModal({
                 isMergedAway,
                 isDuplicate,
                 eventGroupId,
-                eventGroupLabel,
                 mergedBadgeLabel,
                 mergedDescription,
                 errorHint,
@@ -796,20 +784,28 @@ export function RawFilesManagerModal({
                 : [];
               const eventGroupCount = eventGroupId ? visibleGroupCounts.get(eventGroupId) || 0 : 0;
               const previousEntry = visibleEntries[index - 1];
-              const showGroupHeader =
-                Boolean(eventGroupId) &&
-                eventGroupCount > 1 &&
-                previousEntry?.eventGroupId !== eventGroupId;
+              const nextEntry = visibleEntries[index + 1];
+              const isInVisibleEventGroup = Boolean(eventGroupId) && eventGroupCount > 1;
+              const hasPreviousGroupEntry = isInVisibleEventGroup && previousEntry?.eventGroupId === eventGroupId;
+              const hasNextGroupEntry = isInVisibleEventGroup && nextEntry?.eventGroupId === eventGroupId;
 
               return (
-                <Fragment key={key}>
-                  {showGroupHeader && (
-                    <div className="px-2.5 pt-3 pb-1 flex items-center justify-between gap-2 text-[10px] text-slate-500">
-                      <span className="font-extrabold uppercase tracking-wide">Nhóm cùng sự kiện</span>
-                      <span className="truncate text-right" title={eventGroupLabel}>
-                        {eventGroupLabel} · {eventGroupCount} tài liệu
-                      </span>
-                    </div>
+                <div key={key} className={`relative ${isInVisibleEventGroup ? 'pl-4' : ''}`}>
+                  {isInVisibleEventGroup && (
+                    <>
+                      <span
+                        aria-hidden="true"
+                        className="absolute left-1.5 w-px bg-indigo-300"
+                        style={{
+                          top: hasPreviousGroupEntry ? '-0.5rem' : '50%',
+                          bottom: hasNextGroupEntry ? '-0.5rem' : '50%',
+                        }}
+                      />
+                      <span
+                        aria-hidden="true"
+                        className="absolute left-1.5 top-1/2 h-px w-2 bg-indigo-300"
+                      />
+                    </>
                   )}
                   <div
                     className={`py-2 px-2.5 rounded-xl transition-all ${
@@ -866,13 +862,13 @@ export function RawFilesManagerModal({
                             ? 'Chưa rõ chủ thể'
                             : source.needsSync && processedPages === 0
                               ? 'Cần đồng bộ'
-                              : `Chờ ${processedPages}/${totalPages}`
-                          : `Xong ${processedPages}/${totalPages}`}
+                            : 'Chờ xử lý'
+                          : 'Đã xử lý'}
                     </span>
                   </div>
 
                   {/* Optional concise single-line hint / merge provenance */}
-                  {mergedDescription && (
+                  {mergedDescription && !isInVisibleEventGroup && (
                     <p
                       className="mt-0.5 pl-8 text-[11px] font-medium text-slate-500 truncate"
                       title={source.mergedReason || mergedDescription}
@@ -880,7 +876,7 @@ export function RawFilesManagerModal({
                       {mergedDescription}
                     </p>
                   )}
-                  {!isMergedAway && absorbedNames.length > 0 && (
+                  {!isMergedAway && absorbedNames.length > 0 && !isInVisibleEventGroup && (
                     <p
                       className="mt-0.5 pl-8 text-[11px] font-medium text-emerald-700 truncate"
                       title={`Đã gộp kèm: ${absorbedNames.join(', ')}`}
@@ -899,9 +895,9 @@ export function RawFilesManagerModal({
                     <span className="text-[11px] text-slate-500 truncate tabular-nums">
                       {[
                         memberFilter === 'all' ? member.name : null,
-                        formatCompactSize(source.fileSize),
-                        totalPages > 0 ? `${totalPages} tr` : null,
-                        source.uploadedAt ? formatDateVN(source.uploadedAt) : null,
+                        entry.eventDate
+                          ? `Ngày sự kiện: ${formatDateVN(entry.eventDate)}`
+                          : 'Chưa rõ ngày sự kiện',
                       ]
                         .filter(Boolean)
                         .join(' · ')}
@@ -1025,7 +1021,7 @@ export function RawFilesManagerModal({
                     </div>
                   </div>
                   </div>
-                </Fragment>
+                </div>
               );
             })
           )}

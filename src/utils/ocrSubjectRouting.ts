@@ -119,6 +119,14 @@ function normalizePatientName(value: string): string {
   return normalized;
 }
 
+function normalizeExactPatientName(value: string): string {
+  return sanitizeOcrPatientName(value)
+    .normalize('NFC')
+    .toLocaleLowerCase('vi-VN')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export function normalizeNameTokens(value?: string): string[] {
   if (!value) return [];
   const normalized = normalizePatientName(value);
@@ -364,6 +372,29 @@ export function findMemberByOcrPatientName(
     { name: patientName, birthDate: patientBirthDate, gender: patientGender },
     members,
   );
+
+  // Exact normalized names plus matching day and month are strong evidence
+  // when OCR misreads the birth year, but only if the match is unique.
+  if (birthDate) {
+    const exactNameMatches = members.filter((member) =>
+      normalizeExactPatientName(member.name) === normalizeExactPatientName(patientName) &&
+      areGendersCompatible(gender, member.gender),
+    );
+    const exactNameBirthDate = exactNameMatches.length === 1
+      ? normalizeBirthDate(exactNameMatches[0].birthDate)
+      : undefined;
+    if (
+      exactNameMatches.length === 1 &&
+      exactNameBirthDate?.slice(5) === birthDate.slice(5) &&
+      Math.abs(Number(exactNameBirthDate.slice(0, 4)) - Number(birthDate.slice(0, 4))) <= 2
+    ) {
+      return {
+        matched: exactNameMatches[0],
+        candidates: [exactNameMatches[0]],
+        probableMatches: [],
+      };
+    }
+  }
 
   // If there is a probable duplicate with the exact same birthdate (e.g. "Minh Truong" vs "Trương Quang Minh"),
   // automatically route to the existing profile without requiring manual confirmation.

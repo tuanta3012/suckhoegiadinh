@@ -983,6 +983,11 @@ export function updateTimelineEventInProfile(
 
   const existing = profile.timeline[index];
   const trimmedTitle = editedEvent.title.trim();
+  const editedReviewNote = editedEvent.reviewNote?.trim() || '';
+  const shouldKeepEditedReviewWarning =
+    editedEvent.needsReview === true &&
+    editedReviewNote.length > 0 &&
+    editedReviewNote !== (existing.reviewNote || '').trim();
   if (!trimmedTitle) {
     throw new Error('Cần nhập tiêu đề sự kiện y tế.');
   }
@@ -1025,7 +1030,10 @@ export function updateTimelineEventInProfile(
     advice: editedEvent.advice?.trim() || undefined,
     nextFollowUp: editedEvent.nextFollowUp?.trim() || undefined,
     notes: editedEvent.notes?.trim() || undefined,
-    reviewedAt: now,
+    ...(shouldKeepEditedReviewWarning
+      ? { needsReview: true, reviewNote: editedReviewNote }
+      : {}),
+    reviewedAt: shouldKeepEditedReviewWarning ? undefined : now,
     recordedAt: now,
   });
 

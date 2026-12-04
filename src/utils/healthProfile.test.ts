@@ -1656,6 +1656,48 @@ describe('health profile', () => {
     expect(mergedEvent.metrics[0].needsReview).toBeUndefined();
   });
 
+  it('saves an edited review warning and keeps it active until explicitly acknowledged', () => {
+    const owner = { ...member, name: 'Minh' };
+    const flaggedEvent: HealthEvent = {
+      ...event,
+      needsReview: true,
+      reviewNote: 'Cần đối chiếu kết quả với phiếu gốc.',
+    };
+    const profile = {
+      ...createHealthProfile(owner, '2026-07-01T00:00:00.000Z'),
+      timeline: [flaggedEvent],
+    };
+
+    const savedProfile = updateTimelineEventInProfile(
+      profile,
+      {
+        ...flaggedEvent,
+        needsReview: true,
+        reviewNote: 'Đã sửa ghi chú: đối chiếu lại đơn vị glucose.',
+      },
+      '2026-07-02T10:00:00.000Z',
+    );
+    const savedEvent = savedProfile.timeline[0];
+
+    expect(savedEvent.needsReview).toBe(true);
+    expect(savedEvent.reviewNote).toBe('Đã sửa ghi chú: đối chiếu lại đơn vị glucose.');
+    expect(savedEvent.reviewedAt).toBeUndefined();
+    expect(parseHealthProfile(JSON.parse(JSON.stringify(savedProfile)), owner).timeline[0])
+      .toMatchObject({
+        needsReview: true,
+        reviewNote: 'Đã sửa ghi chú: đối chiếu lại đơn vị glucose.',
+      });
+
+    const acknowledgedProfile = updateTimelineEventInProfile(
+      savedProfile,
+      savedEvent,
+      '2026-07-03T10:00:00.000Z',
+    );
+    expect(acknowledgedProfile.timeline[0].needsReview).toBeUndefined();
+    expect(acknowledgedProfile.timeline[0].reviewNote).toBeUndefined();
+    expect(acknowledgedProfile.timeline[0].reviewedAt).toBe('2026-07-03T10:00:00.000Z');
+  });
+
   it('repairs split-recoverable legacy collisions and flags overwritten eAG-as-Glucose and missing-RBC-with-NRBC until reviewed', () => {
     const owner: FamilyMember = {
       ...member,

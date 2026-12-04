@@ -269,6 +269,7 @@ export function TimelineEventEditModal({
   const [advice, setAdvice] = useState(event.advice || '');
   const [nextFollowUp, setNextFollowUp] = useState(toIsoDateValue(event.nextFollowUp));
   const [notes, setNotes] = useState(event.notes || '');
+  const [reviewNote, setReviewNote] = useState(event.reviewNote || '');
 
   useBackHandler(
     true,
@@ -433,6 +434,10 @@ export function TimelineEventEditModal({
       }))
       .filter((img) => img.modality || img.findings || img.conclusion);
 
+    const trimmedReviewNote = reviewNote.trim();
+    const shouldKeepReviewWarning =
+      trimmedReviewNote.length > 0 &&
+      trimmedReviewNote !== (event.reviewNote || '').trim();
     const { needsReview: _nr, reviewNote: _rn, ...baseEvent } = event;
     onSave({
       ...baseEvent,
@@ -455,7 +460,10 @@ export function TimelineEventEditModal({
       advice: advice.trim() || undefined,
       nextFollowUp: nextFollowUp.trim() || undefined,
       notes: notes.trim() || undefined,
-      reviewedAt: new Date().toISOString(),
+      ...(shouldKeepReviewWarning
+        ? { needsReview: true, reviewNote: trimmedReviewNote }
+        : {}),
+      ...(!shouldKeepReviewWarning ? { reviewedAt: new Date().toISOString() } : {}),
     });
   };
 
@@ -596,8 +604,9 @@ export function TimelineEventEditModal({
                   Sự kiện đang có cảnh báo cần đối chiếu
                 </p>
                 <p className="text-[11px] leading-relaxed text-amber-900">
-                  Các mục nghi ngờ sai lệch đã được đánh dấu trực tiếp bên dưới. Kiểm tra hoặc sửa
-                  thủ công rồi nhấn <strong>Lưu</strong> để chấp nhận và tắt cảnh báo.
+                  Các mục nghi ngờ sai lệch đã được đánh dấu trực tiếp bên dưới. Sửa ghi chú để giữ
+                  cảnh báo sau khi lưu; nếu giữ nguyên ghi chú, nhấn <strong>Lưu</strong> để xác nhận
+                  đã đối chiếu và tắt cảnh báo.
                 </p>
                 {reviewAlerts.generalReasons.length > 0 && (
                   <ul className="list-disc list-inside text-[11px] text-amber-900 space-y-0.5 pt-0.5">
@@ -608,6 +617,17 @@ export function TimelineEventEditModal({
                 )}
               </div>
             </div>
+            <label className="block text-[11px] font-bold text-amber-950">
+              Ghi chú cần đối chiếu
+              <textarea
+                aria-label="Ghi chú cần đối chiếu"
+                value={reviewNote}
+                onChange={(e) => setReviewNote(e.target.value)}
+                rows={3}
+                placeholder="Nhập hoặc chỉnh sửa lý do cần đối chiếu..."
+                className="mt-1 w-full resize-y rounded-xl border border-amber-300 bg-white px-3 py-2 font-normal leading-relaxed text-amber-950 placeholder:text-amber-700/60 focus:border-amber-500 focus:outline-none"
+              />
+            </label>
           </div>
         )}
 

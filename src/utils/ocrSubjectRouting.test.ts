@@ -137,6 +137,57 @@ describe('OCR subject routing', () => {
     ).matched?.id).toBe('m1');
   });
 
+  it('auto-matches a unique near-exact name when OCR preserves birth day/month but misreads the year', () => {
+    const tuAnh: FamilyMember = {
+      ...member,
+      id: 'tu-anh',
+      name: 'Vũ Thị Tú Anh',
+      birthDate: '1981-03-15',
+      gender: 'female',
+    };
+
+    const result = findMemberByOcrPatientName(
+      'VŨ THỊ TÚ ANH',
+      [tuAnh],
+      '15/03/1983',
+      'Nữ',
+    );
+
+    expect(result.matched?.id).toBe('tu-anh');
+    expect(result.probableMatches).toEqual([]);
+  });
+
+  it('does not auto-match same-day/month OCR identity when more than one close profile qualifies', () => {
+    const family: FamilyMember[] = [
+      { ...member, id: 'tu-anh-1', name: 'Vũ Thị Tú Anh', birthDate: '1981-03-15', gender: 'female' },
+      { ...member, id: 'tu-anh-2', name: 'Vũ Thị Tú Anh', birthDate: '1983-03-15', gender: 'female' },
+    ];
+
+    expect(findMemberByOcrPatientName(
+      'Vũ Thị Tú Anh',
+      family,
+      '15/03/1984',
+      'Nữ',
+    ).matched).toBeUndefined();
+  });
+
+  it('keeps substantially different birth years under manual review even with an exact name and day/month', () => {
+    const tuAnh: FamilyMember = {
+      ...member,
+      id: 'tu-anh',
+      name: 'Vũ Thị Tú Anh',
+      birthDate: '1981-03-15',
+      gender: 'female',
+    };
+
+    expect(findMemberByOcrPatientName(
+      'Vũ Thị Tú Anh',
+      [tuAnh],
+      '15/03/1990',
+      'Nữ',
+    ).matched).toBeUndefined();
+  });
+
   it('does not auto-create or auto-match a fuzzy name across a conflicting birth year', () => {
     const family: FamilyMember[] = [
       { ...member, id: 'm1', name: 'Trương Anh Tuấn', birthDate: '1984-05-10', gender: 'male' },
