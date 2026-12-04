@@ -153,8 +153,8 @@ describe('buildBatchCompleteNotificationContent', () => {
 });
 
 describe('buildMedicationNotificationPlan', () => {
-  it('plans 7-day grouped reminders 15 minutes before each slot, skipping past slots, completed-today slots, postponed starts, and expired meds', () => {
-    const now = new Date(2026, 11, 4, 11, 20, 0); // 2026-12-04 11:20 (noon 11:30 - 15m = 11:15 already passed)
+  it('plans 7-day grouped reminders 30 minutes before each slot, skipping past slots, completed-today slots, postponed starts, and expired meds', () => {
+    const now = new Date(2026, 11, 4, 11, 20, 0); // 2026-12-04 11:20 (noon 11:30 - 30m = 11:00 already passed)
     const plan = buildMedicationNotificationPlan({
       memberId: 'member-1',
       memberName: 'Tuấn',
@@ -165,7 +165,7 @@ describe('buildMedicationNotificationPlan', () => {
         {
           slotId: 'morning',
           label: 'Sáng',
-          time: '07:00', // fires 06:45 -> already passed today
+          time: '07:00', // fires 06:30 -> already passed today
           allTakenToday: false,
           items: [
             {
@@ -179,7 +179,7 @@ describe('buildMedicationNotificationPlan', () => {
         {
           slotId: 'noon',
           label: 'Trưa',
-          time: '11:30', // fires 11:15 -> already passed at 11:20
+          time: '11:30', // fires 11:00 -> already passed at 11:20
           allTakenToday: false,
           items: [
             {
@@ -195,7 +195,7 @@ describe('buildMedicationNotificationPlan', () => {
         {
           slotId: 'evening',
           label: 'Tối',
-          time: '21:00', // fires 20:45
+          time: '21:00', // fires 20:30
           allTakenToday: false,
           items: [
             {
@@ -209,13 +209,13 @@ describe('buildMedicationNotificationPlan', () => {
       ],
     });
 
-    // Day 0 (2026-12-04): morning & noon passed -> only evening at 20:45
-    // Day 1 (2026-12-05): morning (06:45), noon (11:15 - Vitamin D3 starts & ends 12-05), evening (20:45)
-    // Day 2 (2026-12-06): morning (06:45), evening (20:45) (Vitamin D3 expired after 12-05)
+    // Day 0 (2026-12-04): morning & noon passed -> only evening at 20:30
+    // Day 1 (2026-12-05): morning (06:30), noon (11:00 - Vitamin D3 starts & ends 12-05), evening (20:30)
+    // Day 2 (2026-12-06): morning (06:30), evening (20:30) (Vitamin D3 expired after 12-05)
     expect(plan).toHaveLength(6);
     expect(plan[0].title).toBe('Nhắc uống thuốc tối (21:00)');
     expect(plan[0].body).toBe('Uống thuốc ngay');
-    expect(plan[0].at).toEqual(new Date(2026, 11, 4, 20, 45, 0));
+    expect(plan[0].at).toEqual(new Date(2026, 11, 4, 20, 30, 0));
     expect(plan.some((item) => item.at.getDate() === 5 && item.title.includes('trưa'))).toBe(true);
     expect(plan.some((item) => item.at.getDate() === 6 && item.title.includes('trưa'))).toBe(false);
     expect(new Set(plan.map((item) => item.id)).size).toBe(6);
@@ -248,7 +248,7 @@ describe('buildMedicationNotificationPlan', () => {
     });
 
     expect(plan).toHaveLength(1);
-    expect(plan[0].at).toEqual(new Date(2026, 11, 5, 6, 45, 0));
+    expect(plan[0].at).toEqual(new Date(2026, 11, 5, 6, 30, 0));
     expect(plan[0].body).toBe('Uống thuốc ngay');
   });
 

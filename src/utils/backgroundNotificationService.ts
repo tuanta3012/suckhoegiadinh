@@ -388,7 +388,7 @@ export async function scheduleMenstrualNotification(options: {
 
 const MEDICATION_NOTIFICATION_STORAGE_KEY = 'health_medication_notification_ids_v1';
 const MEDICATION_NOTIFICATION_ID_BASE = 400000000;
-const MEDICATION_LEAD_MINUTES = 15;
+const MEDICATION_LEAD_MINUTES = 30;
 export const MEDICATION_NOTIFICATION_CHANNEL_ID = 'medication_reminder_alert_v1';
 
 export interface MedicationNotificationSlotInput {
@@ -493,7 +493,7 @@ async function ensureMedicationNotificationChannel(): Promise<void> {
     await LocalNotifications.createChannel({
       id: MEDICATION_NOTIFICATION_CHANNEL_ID,
       name: 'Nhắc lịch uống thuốc',
-      description: 'Thông báo nhắc uống thuốc trước 15 phút có âm thanh',
+      description: 'Thông báo nhắc uống thuốc trước 30 phút có âm thanh',
       importance: 4,
       vibration: true,
       lights: true,

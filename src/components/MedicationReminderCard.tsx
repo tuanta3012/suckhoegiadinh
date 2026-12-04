@@ -38,7 +38,7 @@ import {
 function TabletIcon({ half = false }: { half?: boolean }) {
   if (half) {
     return (
-      <svg viewBox="0 0 16 16" className="w-4 h-4 shrink-0" aria-hidden="true">
+      <svg viewBox="0 0 16 16" className="w-[19px] h-[19px] shrink-0" aria-hidden="true">
         <path
           d="M8 2 A6 6 0 0 0 8 14 Z"
           fill="#D1FAE5"
@@ -58,7 +58,7 @@ function TabletIcon({ half = false }: { half?: boolean }) {
     );
   }
   return (
-    <svg viewBox="0 0 16 16" className="w-4 h-4 shrink-0" aria-hidden="true">
+    <svg viewBox="0 0 16 16" className="w-[19px] h-[19px] shrink-0" aria-hidden="true">
       <circle cx="8" cy="8" r="6" fill="#D1FAE5" stroke="#059669" strokeWidth="1.6" />
       <line
         x1="4.7"
@@ -75,7 +75,7 @@ function TabletIcon({ half = false }: { half?: boolean }) {
 
 function SachetIcon() {
   return (
-    <svg viewBox="0 0 16 16" className="w-4 h-4 shrink-0" aria-hidden="true">
+    <svg viewBox="0 0 16 16" className="w-[19px] h-[19px] shrink-0" aria-hidden="true">
       <rect
         x="3"
         y="2.5"
@@ -164,7 +164,7 @@ function DoseCountVisual({ spec, rawLabel }: { spec: DoseVisualSpec; rawLabel: s
       return (
         <span className="inline-flex items-center gap-0.5 shrink-0 text-sky-600" title={rawLabel}>
           {Array.from({ length: spec.fullCount }).map((_, idx) => (
-            <Droplets key={`drop-${idx}`} className="w-3.5 h-3.5" aria-hidden="true" />
+            <Droplets key={`drop-${idx}`} className="w-[17px] h-[17px]" aria-hidden="true" />
           ))}
         </span>
       );
@@ -174,7 +174,7 @@ function DoseCountVisual({ spec, rawLabel }: { spec: DoseVisualSpec; rawLabel: s
         className="inline-flex items-center gap-0.5 shrink-0 text-[11px] font-bold text-sky-700 tabular-nums"
         title={rawLabel}
       >
-        <Droplets className="w-3.5 h-3.5" aria-hidden="true" />
+        <Droplets className="w-[17px] h-[17px]" aria-hidden="true" />
         <span>{spec.displayFallback || `×${spec.fullCount}`}</span>
       </span>
     );
@@ -186,7 +186,7 @@ function DoseCountVisual({ spec, rawLabel }: { spec: DoseVisualSpec; rawLabel: s
         className="inline-flex items-center gap-0.5 shrink-0 text-[11px] font-bold text-teal-700 tabular-nums"
         title={rawLabel}
       >
-        <Wind className="w-3.5 h-3.5" aria-hidden="true" />
+        <Wind className="w-[17px] h-[17px]" aria-hidden="true" />
         <span>{spec.displayFallback || (spec.fullCount > 1 ? `×${spec.fullCount}` : '1')}</span>
       </span>
     );
@@ -197,7 +197,7 @@ function DoseCountVisual({ spec, rawLabel }: { spec: DoseVisualSpec; rawLabel: s
       return (
         <span className="inline-flex items-center gap-0.5 shrink-0 text-sky-600" title={rawLabel}>
           {Array.from({ length: spec.fullCount }).map((_, idx) => (
-            <Droplets key={`liq-${idx}`} className="w-3.5 h-3.5" aria-hidden="true" />
+            <Droplets key={`liq-${idx}`} className="w-[17px] h-[17px]" aria-hidden="true" />
           ))}
         </span>
       );
@@ -207,7 +207,7 @@ function DoseCountVisual({ spec, rawLabel }: { spec: DoseVisualSpec; rawLabel: s
         className="inline-flex items-center gap-0.5 shrink-0 text-[11px] font-bold text-sky-700 tabular-nums"
         title={rawLabel}
       >
-        <Droplets className="w-3.5 h-3.5" aria-hidden="true" />
+        <Droplets className="w-[17px] h-[17px]" aria-hidden="true" />
         <span>{spec.displayFallback || `×${spec.fullCount}`}</span>
       </span>
     );
@@ -261,7 +261,7 @@ function MealTimingIcon({ type }: { type: MealTimingVisualType }) {
     return (
       <svg
         viewBox="0 0 38 20"
-        className="w-[36px] h-[19px] shrink-0"
+        className="w-[43px] h-[23px] shrink-0"
         aria-label="Uống trước bữa ăn"
       >
         <title>Trước bữa ăn</title>
@@ -284,7 +284,7 @@ function MealTimingIcon({ type }: { type: MealTimingVisualType }) {
     return (
       <svg
         viewBox="0 0 38 20"
-        className="w-[36px] h-[19px] shrink-0"
+        className="w-[43px] h-[23px] shrink-0"
         aria-label="Uống sau bữa ăn"
       >
         <title>Sau bữa ăn</title>
@@ -306,7 +306,7 @@ function MealTimingIcon({ type }: { type: MealTimingVisualType }) {
   return (
     <svg
       viewBox="0 0 28 20"
-      className="w-[27px] h-[19px] shrink-0"
+      className="w-[32px] h-[23px] shrink-0"
       aria-label="Uống trong bữa ăn"
     >
       <title>Trong bữa ăn</title>
