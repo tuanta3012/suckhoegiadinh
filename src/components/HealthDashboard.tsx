@@ -6213,6 +6213,11 @@ export function HealthDashboard({
           preExtractedResult?.extracted.title,
           preExtractedResult?.extracted.documentIssuedDate,
           preExtractedResult?.extracted.labMetadata?.reportTime,
+          [
+            ...(preExtractedResult?.extracted.vaccinations || [])
+              .map((vaccination) => vaccination.administeredDate),
+            preExtractedResult?.extracted.date || '',
+          ],
         );
         const uploadFile = uploadFileName === processedFile.name
           ? processedFile

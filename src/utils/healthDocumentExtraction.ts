@@ -798,7 +798,7 @@ export function cleanExtractedJson(value: unknown): JsonRecord {
           lotNumber,
           manufacturer: typeof item.manufacturer === 'string' ? item.manufacturer.trim() : undefined,
           injectionSite: typeof item.injectionSite === 'string' ? item.injectionSite.trim() : undefined,
-          administeredDate: administeredDate || new Date().toISOString().slice(0, 10),
+          administeredDate,
           nextDoseDate: typeof item.nextDoseDate === 'string' && item.nextDoseDate.trim() ? item.nextDoseDate.trim() : null,
           reactionNotes: typeof item.reactionNotes === 'string' ? item.reactionNotes.trim() : undefined,
         });

@@ -22,16 +22,27 @@ function normalizeIssueDate(value?: string): string | undefined {
     }
   }
 
-  const vietnameseDateMatch = raw.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{4})(?!\d)/);
+  const vietnameseDateMatch = raw.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{2}|\d{4})(?!\d)/);
   if (!vietnameseDateMatch) return undefined;
 
-  const [, dayText, monthText, yearText] = vietnameseDateMatch;
-  const year = Number(yearText);
+  const [, dayText, monthText, rawYear] = vietnameseDateMatch;
+  const year = rawYear.length === 2
+    ? Number(rawYear) <= 49 ? 2000 + Number(rawYear) : 1900 + Number(rawYear)
+    : Number(rawYear);
   const month = Number(monthText);
   const day = Number(dayText);
   if (!isValidDate(year, month, day)) return undefined;
 
+  const yearText = String(year);
   return `${yearText}-${monthText.padStart(2, '0')}-${dayText.padStart(2, '0')}`;
+}
+
+function latestDate(values: string[] = []): string | undefined {
+  return values
+    .map(normalizeIssueDate)
+    .filter((date): date is string => Boolean(date))
+    .sort()
+    .at(-1);
 }
 
 export function createOcrDocumentFileName(
@@ -39,13 +50,16 @@ export function createOcrDocumentFileName(
   title?: string,
   documentIssuedDate?: string,
   reportTime?: string,
+  latestRecordDates: string[] = [],
 ): string {
   const normalizedTitle = normalizeVietnamese(title)
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 100)
     .replace(/-+$/g, '');
-  const issueDate = normalizeIssueDate(documentIssuedDate) || normalizeIssueDate(reportTime);
+  const issueDate = normalizeIssueDate(documentIssuedDate) ||
+    normalizeIssueDate(reportTime) ||
+    latestDate(latestRecordDates);
   if (!normalizedTitle || !issueDate) return originalFileName;
 
   const extensionIndex = originalFileName.lastIndexOf('.');

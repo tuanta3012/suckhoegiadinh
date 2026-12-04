@@ -2,6 +2,20 @@ import { describe, expect, it } from 'vitest';
 import { mergeExtractedBatches } from './healthDocumentExtraction';
 
 describe('mergeExtractedBatches', () => {
+  it('does not invent a vaccination date when OCR cannot read one', () => {
+    const merged = mergeExtractedBatches([{
+      firstPage: 1,
+      lastPage: 1,
+      extracted: {
+        vaccinations: [{ vaccineName: 'Vaccine A', administeredDate: '' }],
+      },
+    }]);
+
+    expect(merged.vaccinations).toEqual([
+      expect.objectContaining({ vaccineName: 'Vaccine A', administeredDate: '' }),
+    ]);
+  });
+
   it('normalizes supplied standard keys to stable canonical names', () => {
     const merged = mergeExtractedBatches([{
       firstPage: 1,
