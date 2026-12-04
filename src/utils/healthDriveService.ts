@@ -2254,6 +2254,9 @@ export interface OrphanRawFileDetail {
 
 export interface OrphanRawFileReconciliationResult {
   recoveredCount: number;
+  deduplicatedCount: number;
+  deduplicatedFileIds: string[];
+  errors: string[];
   updatedProfiles: Record<string, HealthProfile>;
   details: OrphanRawFileDetail[];
 }
@@ -2287,11 +2290,20 @@ export async function reconcileOrphanRawFilesForWorkspace(
   profiles: Record<string, HealthProfile>,
 ): Promise<OrphanRawFileReconciliationResult> {
   if (workspace.rootFolderId === LOCAL_WORKSPACE_ID) {
-    return { recoveredCount: 0, updatedProfiles: {}, details: [] };
+    return {
+      recoveredCount: 0,
+      deduplicatedCount: 0,
+      deduplicatedFileIds: [],
+      errors: [],
+      updatedProfiles: {},
+      details: [],
+    };
   }
 
   const updatedProfiles: Record<string, HealthProfile> = {};
   const details: OrphanRawFileDetail[] = [];
+  const deduplicatedFileIds: string[] = [];
+  const errors: string[] = [];
 
   for (const member of workspace.family.members) {
     if (
@@ -2313,10 +2325,103 @@ export async function reconcileOrphanRawFilesForWorkspace(
       const trackedIds = collectTrackedSourceIdsForProfile(baseProfile);
       let nextProfile = baseProfile;
       const memberOrphans: OrphanRawFileDetail[] = [];
+      const sourceByDriveFileId = new Map(
+        baseProfile.sources.flatMap((source) => [
+          [source.driveFileId, source] as const,
+          ...(source.sourceContributions || []).flatMap((contribution) =>
+            contribution.sourceDriveFileId
+              ? [[contribution.sourceDriveFileId, source] as const]
+              : [],
+          ),
+        ]),
+      );
+      const fingerprintGroups = new Map<string, DriveFile[]>();
+      for (const file of rawFiles) {
+        if (
+          !file.id ||
+          file.trashed ||
+          file.mimeType === FOLDER_MIME
+        ) continue;
+        const source = sourceByDriveFileId.get(file.id);
+        const originalFileHash = source?.originalFileHash;
+        const fingerprints = [
+          originalFileHash && /^[a-f0-9]{64}$/i.test(originalFileHash)
+            ? `sha256:${originalFileHash.toLowerCase()}`
+            : '',
+          /^[a-f0-9]{32}$/i.test(file.md5Checksum || '') && /^\d+$/.test(file.size || '')
+            ? `md5:${file.md5Checksum!.toLowerCase()}:${file.size}`
+            : '',
+        ].filter(Boolean);
+        for (const fingerprint of fingerprints) {
+          const group = fingerprintGroups.get(fingerprint) || [];
+          group.push(file);
+          fingerprintGroups.set(fingerprint, group);
+        }
+      }
+
+      const parentByFileId = new Map<string, string>();
+      const findRoot = (fileId: string): string => {
+        const parent = parentByFileId.get(fileId);
+        if (!parent || parent === fileId) return fileId;
+        const root = findRoot(parent);
+        parentByFileId.set(fileId, root);
+        return root;
+      };
+      const unionFiles = (leftId: string, rightId: string) => {
+        const leftRoot = findRoot(leftId);
+        const rightRoot = findRoot(rightId);
+        if (leftRoot !== rightRoot) parentByFileId.set(rightRoot, leftRoot);
+      };
+      for (const file of rawFiles) {
+        if (file.id && !file.trashed && file.mimeType !== FOLDER_MIME) {
+          parentByFileId.set(file.id, file.id);
+        }
+      }
+      for (const group of fingerprintGroups.values()) {
+        if (group.length < 2) continue;
+        for (const duplicate of group.slice(1)) {
+          unionFiles(group[0].id, duplicate.id);
+        }
+      }
+      const duplicateGroups = new Map<string, DriveFile[]>();
+      for (const file of rawFiles) {
+        if (!file.id || !parentByFileId.has(file.id)) continue;
+        const root = findRoot(file.id);
+        const group = duplicateGroups.get(root) || [];
+        group.push(file);
+        duplicateGroups.set(root, group);
+      }
+
+      const duplicatePlans = new Map<string, { canonicalFile: DriveFile; canonicalSource?: HealthSource }>();
+      for (const group of duplicateGroups.values()) {
+        if (group.length < 2) continue;
+        const ordered = [...group].sort((left, right) => {
+          const leftSource = sourceByDriveFileId.get(left.id);
+          const rightSource = sourceByDriveFileId.get(right.id);
+          const linked = (source?: HealthSource) =>
+            Boolean(source && baseProfile.timeline.some((event) =>
+              event.sourceFileId === source.driveFileId ||
+              event.additionalSources?.some((item) => item.driveFileId === source.driveFileId),
+            ));
+          const score = (source?: HealthSource) =>
+            (source && !source.rawDeletedAt ? 100 : 0) +
+            (source?.status === 'processed' ? 10 : 0) +
+            (linked(source) ? 1_000 : 0);
+          return score(rightSource) - score(leftSource) ||
+            (left.createdTime || '').localeCompare(right.createdTime || '') ||
+            left.id.localeCompare(right.id);
+        });
+        const canonicalFile = ordered[0];
+        const canonicalSource = sourceByDriveFileId.get(canonicalFile.id);
+        for (const duplicate of ordered.slice(1)) {
+          duplicatePlans.set(duplicate.id, { canonicalFile, canonicalSource });
+        }
+      }
 
       for (const file of rawFiles) {
         if (!file.id || file.trashed || file.mimeType === FOLDER_MIME) continue;
         if (trackedIds.has(file.id)) continue;
+        if (duplicatePlans.has(file.id)) continue;
 
         const orphanSource: HealthSource = {
           driveFileId: file.id,
@@ -2337,18 +2442,110 @@ export async function reconcileOrphanRawFilesForWorkspace(
         });
       }
 
-      if (memberOrphans.length > 0) {
+      let updatedSourceMetadata = false;
+      for (const [fileId, plan] of duplicatePlans) {
+        const duplicate = rawFiles.find((file) => file.id === fileId);
+        if (!duplicate) continue;
+        try {
+          const cleanup = await trashOrUnlinkDriveFile(fileId, member.driveFolderId);
+          if (cleanup === 'permission_denied') {
+            errors.push(`Không đủ quyền dọn tệp trùng "${duplicate.name}" của ${member.name}.`);
+            if (!trackedIds.has(fileId)) {
+              const retainedDuplicate: HealthSource = {
+                driveFileId: fileId,
+                fileName: duplicate.name || 'Tài liệu y tế',
+                mimeType: duplicate.mimeType || 'application/octet-stream',
+                uploadedAt: duplicate.createdTime || duplicate.modifiedTime || new Date().toISOString(),
+                status: 'pending',
+                ...(duplicate.size && Number.isFinite(Number(duplicate.size))
+                  ? { fileSize: Number(duplicate.size) }
+                  : {}),
+                ...(duplicate.md5Checksum ? { fileHash: duplicate.md5Checksum } : {}),
+                mergedIntoFileId: plan.canonicalSource?.driveFileId || plan.canonicalFile.id,
+                mergedIntoFileName: plan.canonicalSource?.fileName || plan.canonicalFile.name,
+                mergedDisposition: 'duplicate',
+                mergedReason: 'Trùng chính xác MD5 và kích thước với tệp khác trong cùng thư mục Drive.',
+              };
+              nextProfile = addHealthSource(nextProfile, retainedDuplicate);
+              trackedIds.add(fileId);
+              memberOrphans.push({
+                memberId: member.id,
+                memberName: member.name,
+                fileId,
+                fileName: retainedDuplicate.fileName,
+              });
+            }
+            continue;
+          }
+          deduplicatedFileIds.push(fileId);
+          const sourceIndex = nextProfile.sources.findIndex((source) => source.driveFileId === fileId);
+          if (sourceIndex >= 0) {
+            nextProfile = {
+              ...nextProfile,
+              sources: nextProfile.sources.map((source, index) =>
+                index === sourceIndex
+                  ? {
+                      ...source,
+                      rawDeletedAt: new Date().toISOString(),
+                      mergedIntoFileId: plan.canonicalSource?.driveFileId || plan.canonicalFile.id,
+                      mergedIntoFileName: plan.canonicalSource?.fileName || plan.canonicalFile.name,
+                      mergedDisposition: 'duplicate',
+                      mergedReason: 'Đã dọn bản trùng chính xác theo MD5 và kích thước trên Google Drive.',
+                    }
+                  : source,
+              ),
+            };
+            updatedSourceMetadata = true;
+          } else if (!trackedIds.has(fileId)) {
+            const duplicateSource: HealthSource = {
+              driveFileId: fileId,
+              fileName: duplicate.name || 'Tài liệu y tế',
+              mimeType: duplicate.mimeType || 'application/octet-stream',
+              uploadedAt: duplicate.createdTime || duplicate.modifiedTime || new Date().toISOString(),
+              status: 'processed',
+              rawDeletedAt: new Date().toISOString(),
+              ...(duplicate.size && Number.isFinite(Number(duplicate.size))
+                ? { fileSize: Number(duplicate.size) }
+                : {}),
+              ...(duplicate.md5Checksum ? { fileHash: duplicate.md5Checksum } : {}),
+              mergedIntoFileId: plan.canonicalSource?.driveFileId || plan.canonicalFile.id,
+              mergedIntoFileName: plan.canonicalSource?.fileName || plan.canonicalFile.name,
+              mergedDisposition: 'duplicate',
+              mergedReason: 'Đã dọn bản trùng chính xác theo MD5 và kích thước trên Google Drive.',
+            };
+            nextProfile = addHealthSource(nextProfile, duplicateSource);
+            trackedIds.add(fileId);
+            updatedSourceMetadata = true;
+          }
+        } catch (error) {
+          errors.push(
+            `Không thể dọn tệp trùng "${duplicate.name}" của ${member.name}: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          );
+        }
+      }
+
+      if (memberOrphans.length > 0 || updatedSourceMetadata) {
         const saved = await saveHealthProfile(member.profileFileId, nextProfile);
         updatedProfiles[member.id] = saved;
         details.push(...memberOrphans);
       }
     } catch (error) {
       console.warn(`[Orphan Reconcile] Không thể đối chiếu raw_files của ${member.name}:`, error);
+      errors.push(
+        `Không thể đối chiếu thư mục Drive của ${member.name}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
     }
   }
 
   return {
     recoveredCount: details.length,
+    deduplicatedCount: deduplicatedFileIds.length,
+    deduplicatedFileIds,
+    errors,
     updatedProfiles,
     details,
   };

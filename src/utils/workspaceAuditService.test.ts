@@ -301,6 +301,60 @@ describe('cleanupWorkspaceDuplicates', () => {
     expect(deleteFile).not.toHaveBeenCalled();
   });
 
+  it('keeps OCR-contained sources retryable when Drive denies deletion', async () => {
+    const sharedText = 'Phiếu khám tổng quát bệnh nhân Nguyễn Văn An ngày 10 tháng 3 năm 2026. ' +
+      'Glucose 5.2 mmol/L HbA1c 5.4 phần trăm Creatinin 78 micromol trên lít; bác sĩ hướng dẫn theo dõi.';
+    let profile = createProfile([
+      {
+        ...makeSource('file-parent'),
+        totalPages: 1,
+        processedPages: 1,
+        contentIndexComplete: true,
+        contentIndexPages: [`${sharedText} Nội dung bổ sung của tài liệu đầy đủ hơn.`],
+      },
+      {
+        ...makeSource('file-child'),
+        totalPages: 1,
+        processedPages: 1,
+        contentIndexComplete: true,
+        contentIndexPages: [sharedText],
+      },
+    ]);
+    profile.timeline[0].sourceFileId = 'file-parent';
+    profile.timeline[0].sourceFileName = 'parent.pdf';
+    profile.timeline.push({
+      ...profile.timeline[0],
+      id: 'event-child',
+      sourceFileId: 'file-child',
+      sourceFileName: 'child.pdf',
+    });
+    const saveProfile = vi.fn(async (_fileId: string, value: HealthProfile) => {
+      profile = value;
+      return value;
+    });
+    const rawFiles: DriveFile[] = [
+      { id: 'file-parent', name: 'parent.pdf', mimeType: 'application/pdf', createdTime: '2026-03-10', md5Checksum: 'a'.repeat(32) },
+      { id: 'file-child', name: 'child.pdf', mimeType: 'application/pdf', createdTime: '2026-03-11', md5Checksum: 'b'.repeat(32) },
+    ];
+
+    const result = await cleanupWorkspaceDuplicates(
+      workspace,
+      async () => profile,
+      saveProfile,
+      async () => rawFiles,
+      async () => 'permission_denied',
+    );
+
+    const childSource = profile.sources.find((source) => source.driveFileId === 'file-child');
+    expect(result.errors).toBe(1);
+    expect(result.deletedRawFiles).toBe(0);
+    expect(childSource?.rawDeletedAt).toBeUndefined();
+    expect(childSource?.mergedIntoFileId).toBeUndefined();
+    expect(profile.sources.find((source) => source.driveFileId === 'file-parent')?.sourceContributions)
+      .toEqual(expect.arrayContaining([expect.objectContaining({ sourceDriveFileId: 'file-child' })]));
+    expect(saveProfile).toHaveBeenCalledTimes(1);
+  });
+
   it('merges events with structured containment but preserves raw when OCR text cannot prove file containment', async () => {
     const rawFiles: DriveFile[] = [
       { id: 'file-lab', name: 'xet-nghiem-08-06.pdf', mimeType: 'application/pdf', createdTime: '2026-06-08T10:00:00Z', md5Checksum: 'c'.repeat(32) },
@@ -472,7 +526,7 @@ describe('cleanupWorkspaceDuplicates', () => {
     ).toBe('ev-rx-main');
   });
 
-  it('retains non-identical contained documents as linked event sources', async () => {
+  it('cleans a complete source whose OCR content is safely contained in a fuller document', async () => {
     const rawFiles: DriveFile[] = [
       { id: 'file-full', name: 'full.pdf', mimeType: 'application/pdf', createdTime: '2026-03-10', size: '200', md5Checksum: 'a'.repeat(32) },
       { id: 'file-sub', name: 'sub.pdf', mimeType: 'application/pdf', createdTime: '2026-03-11', size: '100', md5Checksum: 'b'.repeat(32) },
@@ -526,7 +580,7 @@ describe('cleanupWorkspaceDuplicates', () => {
       },
     ];
 
-    const deleteFile = vi.fn(async () => 'permission_denied' as const);
+    const deleteFile = vi.fn(async () => 'trashed' as const);
     const restoreFile = vi.fn();
 
     const result = await cleanupWorkspaceDuplicates(
@@ -541,12 +595,22 @@ describe('cleanupWorkspaceDuplicates', () => {
       restoreFile,
     );
 
-    expect(result.deletedRawFiles).toBe(0);
-    expect(deleteFile).not.toHaveBeenCalled();
+    expect(result.deletedRawFiles).toBe(1);
+    expect(deleteFile).toHaveBeenCalledWith('file-sub');
     expect(restoreFile).not.toHaveBeenCalled();
     const mergedSub = profile.sources.find((s) => s.driveFileId === 'file-sub');
-    expect(mergedSub?.mergedIntoFileId).toBeUndefined();
-    expect(mergedSub?.rawDeletedAt).toBeUndefined();
+    expect(mergedSub).toMatchObject({
+      mergedIntoFileId: 'file-full',
+      mergedDisposition: 'included',
+      rawDeletedAt: expect.any(String),
+    });
+    expect(profile.sources.find((s) => s.driveFileId === 'file-full')?.sourceContributions)
+      .toEqual(expect.arrayContaining([
+        expect.objectContaining({
+          sourceDriveFileId: 'file-sub',
+          disposition: 'included',
+        }),
+      ]));
   });
 });
 

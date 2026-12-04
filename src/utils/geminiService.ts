@@ -1806,6 +1806,7 @@ function normalizeExtractedEvent(value: Record<string, unknown>, fileName?: stri
 
   return {
     title: optionalString(value.title),
+    documentIssuedDate: isIsoDate(value.documentIssuedDate) ? value.documentIssuedDate : undefined,
     date: isIsoDate(value.date) ? value.date : undefined,
     type: classifyHealthEventType(value as Partial<HealthEvent> & Record<string, unknown>, fileName),
     facility: optionalString(value.facility),

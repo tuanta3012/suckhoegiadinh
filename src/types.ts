@@ -119,6 +119,7 @@ export interface HealthEvent {
   additionalSources?: Array<{ driveFileId: string; fileName: string }>;
   type: 'medical_report' | 'prescription' | 'test_result' | 'vaccination' | 'discharge' | 'comprehensive_exam' | 'imaging' | 'other';
   title: string;
+  documentIssuedDate?: string;
   date: string;
   facility?: string;
   doctorName?: string;
@@ -163,6 +164,7 @@ export interface HealthSource {
   relocatedToMemberId?: string;
   fileSize?: number;
   fileHash?: string;
+  originalFileHash?: string;
   totalPages?: number;
   processedPages?: number;
   contentIndexPages?: string[];
@@ -174,6 +176,7 @@ export interface HealthSource {
   sourceContributions?: Array<{
     fileName: string;
     fileHash: string;
+    originalFileHash?: string;
     hashAlgorithm: 'sha256' | 'md5';
     uploadedAt: string;
     disposition: 'included' | 'duplicate';

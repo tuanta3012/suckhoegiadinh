@@ -319,6 +319,25 @@ describe('Deduplication Service', () => {
       expect(match?.linkedEvent?.title).toBe('Khám tai mũi họng');
     });
 
+    it('detects the same original document when PDF preprocessing changes its stored hash', () => {
+      const originalHash = 'abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd';
+      const profileWithOriginalHash: HealthProfile = {
+        ...mockProfile,
+        sources: [{ ...mockProfile.sources[0], originalFileHash: originalHash }],
+      };
+
+      const match = detectDuplicateFile(
+        { name: 'document-copy.pdf', size: 102400 },
+        '1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef',
+        profileWithOriginalHash,
+        undefined,
+        originalHash,
+      );
+
+      expect(match?.existingSource.driveFileId).toBe('file_drive_1');
+      expect(match?.isExactContentMatch).toBe(true);
+    });
+
     it('prefers the processed linked source among same-hash copies', () => {
       const hash = 'abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890';
       const pendingSource = {

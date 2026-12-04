@@ -1093,6 +1093,7 @@ export function mergeExtractedBatches(
   merged.contentIndexComplete = contentIndexComplete;
   for (const key of [
     'title',
+    'documentIssuedDate',
     'type',
     'patientBirthDate',
     'patientGender',

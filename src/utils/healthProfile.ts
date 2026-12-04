@@ -316,6 +316,7 @@ function isHealthSource(value: unknown): value is HealthSource {
       (value.fileSize === undefined ||
         (typeof value.fileSize === 'number' && Number.isFinite(value.fileSize))) &&
       (value.fileHash === undefined || typeof value.fileHash === 'string') &&
+      (value.originalFileHash === undefined || typeof value.originalFileHash === 'string') &&
       (value.totalPages === undefined || typeof value.totalPages === 'number') &&
       (value.processedPages === undefined || typeof value.processedPages === 'number') &&
       (value.contentIndexPages === undefined ||
@@ -331,6 +332,7 @@ function isHealthSource(value: unknown): value is HealthSource {
             isJsonRecord(contribution) &&
             typeof contribution.fileName === 'string' &&
             typeof contribution.fileHash === 'string' &&
+            (contribution.originalFileHash === undefined || typeof contribution.originalFileHash === 'string') &&
             (contribution.hashAlgorithm === 'sha256' || contribution.hashAlgorithm === 'md5') &&
             typeof contribution.uploadedAt === 'string' &&
             (contribution.disposition === 'included' || contribution.disposition === 'duplicate') &&
@@ -2429,6 +2431,7 @@ function sanitizeTimelineEvent(raw: any): HealthEvent | null {
     ...(additionalSources.length > 0 ? { additionalSources } : {}),
     type,
     title: String(raw.title || 'Kết quả khám y tế'),
+    documentIssuedDate: raw.documentIssuedDate ? String(raw.documentIssuedDate) : undefined,
     date: typeof raw.date === 'string' ? raw.date : '',
     diagnoses: Array.isArray(raw.diagnoses) ? raw.diagnoses.map(String) : [],
     medications: Array.isArray(raw.medications) ? raw.medications : [],
@@ -2478,6 +2481,7 @@ function sanitizeHealthSource(raw: any): HealthSource | null {
     relocatedToMemberId: raw.relocatedToMemberId ? String(raw.relocatedToMemberId) : undefined,
     fileSize: typeof raw.fileSize === 'number' ? raw.fileSize : undefined,
     fileHash: raw.fileHash ? String(raw.fileHash) : undefined,
+    originalFileHash: raw.originalFileHash ? String(raw.originalFileHash) : undefined,
     totalPages: typeof raw.totalPages === 'number' ? raw.totalPages : undefined,
     processedPages: typeof raw.processedPages === 'number' ? raw.processedPages : undefined,
     contentIndexPages: Array.isArray(raw.contentIndexPages)
@@ -2503,6 +2507,9 @@ function sanitizeHealthSource(raw: any): HealthSource | null {
           ) as NonNullable<HealthSource['sourceContributions']>).map((contribution) => ({
             fileName: contribution.fileName,
             fileHash: contribution.fileHash,
+            ...(typeof contribution.originalFileHash === 'string'
+              ? { originalFileHash: contribution.originalFileHash }
+              : {}),
             hashAlgorithm: contribution.hashAlgorithm,
             uploadedAt: contribution.uploadedAt,
             disposition: contribution.disposition,

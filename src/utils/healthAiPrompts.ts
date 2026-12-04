@@ -61,6 +61,7 @@ export const HEALTH_DOCUMENT_EXTRACTION_RESPONSE_SCHEMA = {
   type: Type.OBJECT,
   properties: {
     title: { type: Type.STRING },
+    documentIssuedDate: { type: Type.STRING, nullable: true },
     date: { type: Type.STRING },
     type: {
       type: Type.STRING,
@@ -299,6 +300,7 @@ NGUYÊN TẮC BẮT BUỘC CỦA BƯỚC 1 (RAW OCR EXTRACTION — TUYỆT ĐỐ
    - Tách ngày "Tái khám/Hẹn khám" vào "nextFollowUp"; ngày dự kiến có/trả kết quả (như giải phẫu bệnh, sinh thiết) vào "expectedResultDate" và mô tả hạng mục vào "expectedResultDescription". Không dùng ngày trả kết quả làm ngày tái khám.
 
 5. XÁC ĐỊNH NGÀY KHÁM ("date") & LOẠI TÀI LIỆU ("type"):
+   - "documentIssuedDate": Ngày tài liệu chính thức được phát hành/ký/duyệt/in (YYYY-MM-DD); không dùng ngày khám/lấy mẫu thay thế. Với phiếu xét nghiệm, dùng ngày trả kết quả trong "lab_metadata.report_time" nếu đó là ngày phát hành. Nếu tài liệu không ghi ngày phát hành thì để null.
    - Chọn mốc ngày thực tế lấy mẫu / khám / xét nghiệm phổ biến nhất ("YYYY-MM-DD"), KHÔNG lấy ngày sinh (${memberBirth}), KHÔNG lấy ngày in bìa năm cũ nếu phiếu bên trong ghi năm thực tế mới hơn. Nếu tên tệp có năm ("${fileName || ''}"), ưu tiên ngày khớp năm đó trừ khi nội dung ghi rõ khác.
    - Phân biệt tên phòng khám với loại tài liệu: đơn thuốc in tại phòng khám đa khoa vẫn là "prescription"; phiếu xét nghiệm là "test_result"; kết quả siêu âm/X-quang/CT/MRI/ECG là "imaging"; giấy ra viện nội trú là "discharge"; sổ tiêm chủng là "vaccination"; hồ sơ khám định kỳ tổng quát nhiều chuyên khoa là "comprehensive_exam".
    - Nếu tài liệu là tiếng nước ngoài, dịch các đoạn mô tả ("diagnoses", "imagingResults", "recommendations", "advice", "notes") sang tiếng Việt chuẩn y khoa.

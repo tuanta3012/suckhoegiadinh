@@ -50,6 +50,7 @@ describe('mergeExtractedBatches', () => {
         lastPage: 3,
         extracted: {
           title: 'Kết quả khám',
+          documentIssuedDate: '2026-10-11',
           date: '2026-10-10',
           diagnoses: ['Viêm họng', ' viêm họng.'],
           medications: [{ name: 'Thuốc A 10 mg', dosage: '1 viên' }],
@@ -71,6 +72,7 @@ describe('mergeExtractedBatches', () => {
     ]);
 
     expect(merged.diagnoses).toEqual(['Viêm họng', 'Sốt']);
+    expect(merged.documentIssuedDate).toBe('2026-10-11');
     expect(merged.medications).toHaveLength(1);
     expect(merged.medications).toEqual([
       { name: 'Thuốc A 10 mg', dosage: '1 viên', frequency: '2 lần/ngày', duration: undefined },

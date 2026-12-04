@@ -1250,12 +1250,17 @@ export function detectDuplicateFile(
   file: { name: string; size: number },
   fileHash: string,
   profile: HealthProfile,
-  member?: FamilyMember
+  member?: FamilyMember,
+  originalFileHash?: string,
 ): FileDuplicateMatch | null {
   if (!profile.sources || profile.sources.length === 0) return null;
 
-  const isSha256 = Boolean(fileHash && /^[a-f0-9]{64}$/i.test(fileHash));
-  if (!isSha256) return null;
+  const hashes = new Set(
+    [fileHash, originalFileHash]
+      .filter((hash): hash is string => Boolean(hash && /^[a-f0-9]{64}$/i.test(hash)))
+      .map((hash) => hash.toLowerCase()),
+  );
+  if (hashes.size === 0) return null;
 
   const findLinkedEvent = (source: HealthSource): HealthEvent | undefined => {
     const targetIds = new Set<string>([source.driveFileId]);
@@ -1283,8 +1288,8 @@ export function detectDuplicateFile(
   const directMatches = profile.sources
     .filter((source) =>
       !source.relocatedToMemberId &&
-      /^[a-f0-9]{64}$/i.test(source.fileHash || '') &&
-      source.fileHash?.toLowerCase() === fileHash.toLowerCase(),
+      [source.fileHash, source.originalFileHash]
+        .some((hash) => Boolean(hash && hashes.has(hash.toLowerCase()))),
     )
     .sort(sourceOrder);
   const directMatch = directMatches[0];
@@ -1309,8 +1314,8 @@ export function detectDuplicateFile(
       (source.sourceContributions || [])
         .filter((contribution) =>
           contribution.hashAlgorithm === 'sha256' &&
-          /^[a-f0-9]{64}$/i.test(contribution.fileHash) &&
-          contribution.fileHash.toLowerCase() === fileHash.toLowerCase(),
+          [contribution.fileHash, contribution.originalFileHash]
+            .some((hash) => Boolean(hash && /^[a-f0-9]{64}$/i.test(hash) && hashes.has(hash.toLowerCase()))),
         )
         .map((contribution) => ({ source, contribution })),
     )
@@ -1341,11 +1346,12 @@ export function detectCrossMemberDuplicateFile(
   file: { name: string; size: number },
   fileHash: string,
   profiles: Record<string, HealthProfile>,
-  currentMemberId: string
+  currentMemberId: string,
+  originalFileHash?: string,
 ): FileDuplicateMatch | null {
   for (const [memberId, profile] of Object.entries(profiles)) {
     if (memberId === currentMemberId) continue;
-    const match = detectDuplicateFile(file, fileHash, profile);
+    const match = detectDuplicateFile(file, fileHash, profile, undefined, originalFileHash);
     if (match && match.isExactContentMatch) {
       return {
         ...match,
@@ -2031,6 +2037,7 @@ export function mergeHealthEvents(
     sourceFileId: primary.sourceFileId || secondary.sourceFileId,
     sourceFileName: primary.sourceFileName || secondary.sourceFileName,
     title: resolvedTitle,
+    documentIssuedDate: primary.documentIssuedDate || secondary.documentIssuedDate,
     date: primary.date || secondary.date,
     type: resolvedType,
     facility: pickBetterFacility(primary.facility, secondary.facility),

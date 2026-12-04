@@ -89,6 +89,7 @@ export async function cleanupWorkspaceDuplicates(
       const rawFiles = await listRawFilesFn(member);
       let profile = parseHealthProfile(await loadProfileFn(member.profileFileId), member);
       if (profile.syncPending) continue;
+      const cleanupBlockedIds = new Set<string>();
       const hashGroups = new Map<string, DriveFile[]>();
       for (const file of rawFiles) {
         const checksum = file.md5Checksum?.toLowerCase();
@@ -208,6 +209,12 @@ export async function cleanupWorkspaceDuplicates(
             if (rawOutcome === 'unlinked' || rawOutcome === 'permission_denied') {
               cleanupOutcome = rawOutcome;
             }
+            if (cleanupOutcome === 'permission_denied') {
+              cleanupBlockedIds.add(duplicate.id);
+              errors++;
+              console.warn(`[Cleanup Raw] Không đủ quyền dọn raw ${duplicate.id} khỏi Google Drive.`);
+              continue;
+            }
             const markedProfile: HealthProfile = {
               ...prepared,
               sources: prepared.sources.map((source) =>
@@ -232,12 +239,12 @@ export async function cleanupWorkspaceDuplicates(
             if (saved.syncPending) {
               prepared = saved;
               profile = saved;
-              if (cleanupOutcome !== 'permission_denied') deletedRawFiles++;
+              deletedRawFiles++;
               continue;
             }
             prepared = saved;
             profile = saved;
-            if (cleanupOutcome !== 'permission_denied') deletedRawFiles++;
+            deletedRawFiles++;
           } catch (error) {
             if (restoreFileFn && rawDeletionCompleted && cleanupOutcome === 'trashed') {
               try {
@@ -263,6 +270,7 @@ export async function cleanupWorkspaceDuplicates(
         !source.rawDeletedAt &&
         !source.mergedIntoFileId &&
         !source.relocatedToMemberId &&
+        !cleanupBlockedIds.has(source.driveFileId) &&
         Boolean(source.digitizedAt) &&
         profile.timeline.some((event) =>
           event.sourceFileId === source.driveFileId ||
@@ -273,12 +281,12 @@ export async function cleanupWorkspaceDuplicates(
       for (let leftIdx = 0; leftIdx < activeProcessedSourceIds.length; leftIdx++) {
         let leftSource = profile.sources.find((source) => source.driveFileId === activeProcessedSourceIds[leftIdx]);
         if (!leftSource) continue;
-        if (removedRedundantIds.has(leftSource.driveFileId)) continue;
+        if (removedRedundantIds.has(leftSource.driveFileId) || cleanupBlockedIds.has(leftSource.driveFileId)) continue;
         for (let rightIdx = leftIdx + 1; rightIdx < activeProcessedSourceIds.length; rightIdx++) {
           leftSource = profile.sources.find((source) => source.driveFileId === activeProcessedSourceIds[leftIdx]);
           const rightSource = profile.sources.find((source) => source.driveFileId === activeProcessedSourceIds[rightIdx]);
           if (!leftSource || !rightSource) continue;
-          if (removedRedundantIds.has(rightSource.driveFileId)) continue;
+          if (removedRedundantIds.has(rightSource.driveFileId) || cleanupBlockedIds.has(rightSource.driveFileId)) continue;
           if (
             leftSource.rawDeletedAt ||
             leftSource.mergedIntoFileId ||
@@ -287,9 +295,13 @@ export async function cleanupWorkspaceDuplicates(
           ) continue;
 
           let containmentRelation: 'left_contains_right' | 'right_contains_left' | 'equivalent' | null = null;
-          const leftHash = leftSource.fileHash?.trim().toLowerCase();
-          const rightHash = rightSource.fileHash?.trim().toLowerCase();
-          if (leftHash && rightHash && /^[a-f0-9]{64}$/.test(leftHash) && leftHash === rightHash) {
+          const leftHashes = [leftSource.fileHash, leftSource.originalFileHash]
+            .map((hash) => hash?.trim().toLowerCase())
+            .filter((hash): hash is string => Boolean(hash && /^[a-f0-9]{64}$/.test(hash)));
+          const rightHashes = [rightSource.fileHash, rightSource.originalFileHash]
+            .map((hash) => hash?.trim().toLowerCase())
+            .filter((hash): hash is string => Boolean(hash && /^[a-f0-9]{64}$/.test(hash)));
+          if (leftHashes.some((hash) => rightHashes.includes(hash))) {
             containmentRelation = 'equivalent';
           } else {
             const leftIndex = createDocumentContentIndex(leftSource.contentIndexPages);
@@ -324,11 +336,16 @@ export async function cleanupWorkspaceDuplicates(
           }
 
           if (!containmentRelation) continue;
-          if (containmentRelation !== 'equivalent') continue;
 
           let canonical = leftSource;
           let redundant = rightSource;
-          if (compareHealthSourceRetention(leftSource, rightSource) > 0) {
+          if (containmentRelation === 'right_contains_left') {
+            canonical = rightSource;
+            redundant = leftSource;
+          } else if (
+            containmentRelation === 'equivalent' &&
+            compareHealthSourceRetention(leftSource, rightSource) > 0
+          ) {
             canonical = rightSource;
             redundant = leftSource;
           }
@@ -342,6 +359,9 @@ export async function cleanupWorkspaceDuplicates(
           const contribution = {
             fileName: redundant.fileName,
             fileHash: redundant.fileHash || '',
+            ...(redundant.originalFileHash
+              ? { originalFileHash: redundant.originalFileHash }
+              : {}),
             hashAlgorithm: /^[a-f0-9]{32}$/i.test(redundant.fileHash || '') ? 'md5' as const : 'sha256' as const,
             uploadedAt: redundant.uploadedAt,
             disposition,
@@ -410,6 +430,14 @@ export async function cleanupWorkspaceDuplicates(
             if (rawOutcome === 'unlinked' || rawOutcome === 'permission_denied') {
               cleanupOutcome = rawOutcome;
             }
+            if (cleanupOutcome === 'permission_denied') {
+              cleanupBlockedIds.add(redundant.driveFileId);
+              errors++;
+              console.warn(
+                `[Cleanup Raw] Không đủ quyền dọn tệp trùng nội dung ${redundant.driveFileId} khỏi Google Drive.`,
+              );
+              continue;
+            }
             const deleteTime = new Date().toISOString();
             const markedProfile: HealthProfile = {
               ...prepared,
@@ -432,7 +460,7 @@ export async function cleanupWorkspaceDuplicates(
             const savedAfterTrash = await saveProfileFn(member.profileFileId, markedProfile);
             profile = savedAfterTrash;
             removedRedundantIds.add(redundant.driveFileId);
-            if (cleanupOutcome !== 'permission_denied') deletedRawFiles++;
+            deletedRawFiles++;
           } catch (error) {
             if (restoreFileFn && rawDeletionCompleted && cleanupOutcome === 'trashed') {
               try {

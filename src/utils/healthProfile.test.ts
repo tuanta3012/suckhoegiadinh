@@ -47,6 +47,15 @@ const event: HealthEvent = {
 };
 
 describe('health profile', () => {
+  it('retains the OCR document issue date in the saved profile JSON', () => {
+    const profile = createHealthProfile(member);
+    profile.timeline = [{ ...event, documentIssuedDate: '2026-03-11' }];
+
+    const parsed = parseHealthProfile(JSON.parse(JSON.stringify(profile)), member);
+
+    expect(parsed.timeline[0].documentIssuedDate).toBe('2026-03-11');
+  });
+
   it('applies member updates while retaining members added concurrently on another device', () => {
     const updatedMember = { ...member, name: 'Mẹ mới', email: 'me@example.com', avatarUrl: 'avatar.png' };
     const remotelyUpdatedMember = { ...member, gender: 'female' as const };
@@ -484,6 +493,7 @@ describe('health profile', () => {
         {
           fileName: 'Xet nghiem mau 2026 tuanta.pdf',
           fileHash: 'a'.repeat(64),
+          originalFileHash: 'b'.repeat(64),
           hashAlgorithm: 'sha256' as const,
           uploadedAt: '2026-03-10T08:05:00.000Z',
           disposition: 'included' as const,
@@ -520,6 +530,7 @@ describe('health profile', () => {
       fileSize: 338503,
       totalPages: 3,
       mergedIntoEventId: 'event-1',
+      originalFileHash: 'b'.repeat(64),
     });
     expect(parsed.sources[1]).toMatchObject({
       mergedIntoFileId: 'source-main',

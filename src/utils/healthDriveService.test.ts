@@ -1036,6 +1036,145 @@ describe('resolveSingleFamilyManifestFile', () => {
       expect(reconciledSources.some((s) => s.driveFileId === 'orphan-file-99' && s.status === 'pending')).toBe(true);
       expect(savedBodyText).toContain('orphan-file-99');
     });
+
+    it('trashes an untracked raw file only when Drive MD5 and size match a tracked source', async () => {
+      const md5 = 'a'.repeat(32);
+      const originalHash = 'b'.repeat(64);
+      const existingProfile = {
+        ...createHealthProfile(workspace.family.members[0]),
+        sources: [{
+          driveFileId: 'tracked-file-1',
+          fileName: 'canonical.pdf',
+          mimeType: 'application/pdf',
+          uploadedAt: '2026-11-10T08:00:00.000Z',
+          status: 'processed' as const,
+          originalFileHash: originalHash,
+        }, {
+          driveFileId: 'tracked-file-duplicate',
+          fileName: 'same-original-different-compression.pdf',
+          mimeType: 'application/pdf',
+          uploadedAt: '2026-11-11T08:00:00.000Z',
+          status: 'processed' as const,
+          originalFileHash: originalHash,
+        }],
+        timeline: [{
+          id: 'event-1',
+          sourceFileId: 'tracked-file-1',
+          sourceFileName: 'canonical.pdf',
+          type: 'test_result' as const,
+          title: 'Kết quả xét nghiệm',
+          date: '2026-11-10',
+          diagnoses: [],
+          medications: [],
+          metrics: [],
+          recordedAt: '2026-11-10T08:00:00.000Z',
+        }],
+      };
+      let savedProfileText = '';
+      const trashRequests: string[] = [];
+      globalThis.fetch = vi.fn().mockImplementation(async (rawUrl: string, init?: RequestInit) => {
+        const url = new URL(rawUrl);
+        if (url.pathname.endsWith('/files') && url.searchParams.has('q')) {
+          return new Response(JSON.stringify({
+            files: [
+              {
+                id: 'tracked-file-1',
+                name: 'canonical.pdf',
+                mimeType: 'application/pdf',
+                createdTime: '2026-11-10T08:00:00.000Z',
+                size: '1200',
+                md5Checksum: md5,
+              },
+              {
+                id: 'duplicate-file-2',
+                name: 'duplicate.pdf',
+                mimeType: 'application/pdf',
+                createdTime: '2026-11-11T08:00:00.000Z',
+                size: '1200',
+                md5Checksum: md5,
+              },
+              {
+                id: 'tracked-file-duplicate',
+                name: 'same-original-different-compression.pdf',
+                mimeType: 'application/pdf',
+                createdTime: '2026-11-11T08:00:00.000Z',
+                size: '1250',
+                md5Checksum: 'c'.repeat(32),
+              },
+              {
+                id: 'different-size-file-3',
+                name: 'different-size.pdf',
+                mimeType: 'application/pdf',
+                createdTime: '2026-11-12T08:00:00.000Z',
+                size: '1300',
+                md5Checksum: md5,
+              },
+            ],
+          }), { status: 200 });
+        }
+        if (
+          ['/duplicate-file-2', '/tracked-file-duplicate'].some((id) => url.pathname.endsWith(id)) &&
+          init?.method === 'PATCH'
+        ) {
+          trashRequests.push(url.pathname);
+          return new Response(JSON.stringify({ trashed: true }), { status: 200 });
+        }
+        if (url.pathname.endsWith('/profile-file-1') && url.searchParams.get('alt') === 'media') {
+          return new Response(JSON.stringify(existingProfile), {
+            status: 200,
+            headers: { etag: '"etag-1"' },
+          });
+        }
+        if (url.pathname.endsWith('/profile-file-1') && init?.method === 'PATCH') {
+          savedProfileText = typeof init.body === 'string'
+            ? init.body
+            : init.body instanceof Blob
+              ? await init.body.text()
+              : '';
+          return new Response(JSON.stringify({
+            id: 'profile-file-1',
+            name: 'member-1.json',
+            mimeType: 'application/json',
+            createdTime: '2026-11-10T08:00:00.000Z',
+          }), { status: 200 });
+        }
+        return new Response('Not found', { status: 404 });
+      });
+
+      const result = await reconcileOrphanRawFilesForWorkspace(workspace, {
+        'member-1': existingProfile,
+      });
+
+      expect(result.deduplicatedCount).toBe(2);
+      expect(result.deduplicatedFileIds).toEqual(
+        expect.arrayContaining(['duplicate-file-2', 'tracked-file-duplicate']),
+      );
+      expect(trashRequests).toHaveLength(2);
+      expect(result.updatedProfiles['member-1'].sources).toContainEqual(
+        expect.objectContaining({
+          driveFileId: 'duplicate-file-2',
+          rawDeletedAt: expect.any(String),
+          mergedIntoFileId: 'tracked-file-1',
+          mergedDisposition: 'duplicate',
+        }),
+      );
+      expect(result.updatedProfiles['member-1'].sources).toContainEqual(
+        expect.objectContaining({
+          driveFileId: 'different-size-file-3',
+          status: 'pending',
+        }),
+      );
+      expect(result.updatedProfiles['member-1'].sources).toContainEqual(
+        expect.objectContaining({
+          driveFileId: 'tracked-file-duplicate',
+          rawDeletedAt: expect.any(String),
+          mergedIntoFileId: 'tracked-file-1',
+          mergedDisposition: 'duplicate',
+        }),
+      );
+      expect(trashRequests).not.toContain('/files/different-size-file-3');
+      expect(savedProfileText).toContain('duplicate-file-2');
+    });
   });
 
   describe('trashOrUnlinkDriveFile', () => {
