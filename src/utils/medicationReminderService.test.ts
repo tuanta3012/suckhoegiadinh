@@ -8,8 +8,12 @@ import {
   extractAdministrationInstructions,
   extractMedicationPlansFromTimeline,
   formatCompactMedicationName,
+  formatPrescriptionTreatmentTitle,
+  groupTrackedMedicationsByPrescription,
   isSlotWithinPreWindow,
+  parseDoseVisualSpec,
   parseDurationDaysFromText,
+  parseMealTimingType,
   parseMedicationSlotsAndDoses,
 } from './medicationReminderService';
 
@@ -351,4 +355,111 @@ describe('medicationReminderService', () => {
     expect(onStartDate.activeMedications[0].effectiveEndDate).toBe('2026-12-11');
     expect(onStartDate.activeMedications[0].daysRemaining).toBe(5);
   });
+
+  it('builds concise treatment-goal titles and groups tracked medications by prescription', () => {
+    expect(
+      formatPrescriptionTreatmentTitle({
+        title: 'Đơn thuốc khám nội',
+        diagnoses: ['Tiểu đường (E11.9)'],
+      }),
+    ).toBe('Điều trị tiểu đường');
+
+    expect(
+      formatPrescriptionTreatmentTitle({
+        title: 'Đơn thuốc khám tiêu hóa',
+        diagnoses: ['Nhiễm virus H.P'],
+      }),
+    ).toBe('Điều trị virus H.P');
+
+    expect(
+      formatPrescriptionTreatmentTitle({
+        title: 'Đơn thuốc điều trị viêm họng cấp',
+        diagnoses: [],
+      }),
+    ).toBe('Điều trị viêm họng cấp');
+
+    expect(
+      formatPrescriptionTreatmentTitle({
+        title: 'Đơn thuốc ngoại trú',
+        diagnoses: [],
+      }),
+    ).toBe('Đơn thuốc ngoại trú');
+
+    const evtDiabetes = createPrescriptionEvent({
+      id: 'evt-dm',
+      date: '2026-12-03',
+      title: 'Đơn thuốc nội tiết',
+      diagnoses: ['Đái tháo đường không phụ thuộc insuline (E11)'],
+      medications: [
+        { name: 'Metformin 500mg', frequency: 'Sáng 1 viên, Tối 1 viên', duration: '14 ngày' },
+        { name: 'Glimepirid 2mg', frequency: 'Sáng 1 viên', duration: '14 ngày' },
+      ],
+    });
+
+    const evtHp = createPrescriptionEvent({
+      id: 'evt-hp',
+      date: '2026-12-04',
+      title: 'Đơn thuốc tiêu hóa',
+      diagnoses: ['Nhiễm virus H.P', 'Viêm dạ dày'],
+      medications: [
+        { name: 'Nexium 40mg', frequency: 'Sáng 1 viên', duration: '14 ngày' },
+      ],
+    });
+
+    const schedule = buildDailyMedicationSchedule(
+      { timeline: [evtDiabetes, evtHp] },
+      { todayIso: '2026-12-04', nowHHmm: '08:00' },
+    );
+
+    const groups = groupTrackedMedicationsByPrescription(schedule.trackedMedications);
+    expect(groups).toHaveLength(2);
+    expect(groups[0].eventId).toBe('evt-hp');
+    expect(groups[0].groupTitle).toBe('Điều trị virus H.P, viêm dạ dày');
+    expect(groups[0].medications.map((m) => m.name)).toEqual(['Nexium 40mg']);
+
+    expect(groups[1].eventId).toBe('evt-dm');
+    expect(groups[1].groupTitle).toBe('Điều trị đái tháo đường');
+    expect(groups[1].medications.map((m) => m.name)).toEqual(['Metformin 500mg', 'Glimepirid 2mg']);
+  });
+
+  it('parses dose counts/units and meal timing into structured visual icon specs', () => {
+    expect(parseDoseVisualSpec('2 viên')).toEqual({
+      unit: 'tablet',
+      fullCount: 2,
+      hasHalf: false,
+      numericAmount: 2,
+    });
+    expect(parseDoseVisualSpec('1/2 viên')).toEqual({
+      unit: 'tablet',
+      fullCount: 0,
+      hasHalf: true,
+      numericAmount: 0.5,
+    });
+    expect(parseDoseVisualSpec('1.5 viên')).toEqual({
+      unit: 'tablet',
+      fullCount: 1,
+      hasHalf: true,
+      numericAmount: 1.5,
+    });
+    expect(parseDoseVisualSpec('1 gói')).toEqual({
+      unit: 'sachet',
+      fullCount: 1,
+      hasHalf: false,
+      numericAmount: 1,
+    });
+    expect(parseDoseVisualSpec('10 ml')).toEqual({
+      unit: 'liquid',
+      fullCount: 1,
+      hasHalf: false,
+      numericAmount: 10,
+      displayFallback: '10ml',
+    });
+
+    expect(parseMealTimingType('Trước bữa ăn')).toBe('before');
+    expect(parseMealTimingType('Uống lúc đói')).toBe('before');
+    expect(parseMealTimingType('Sau bữa ăn')).toBe('after');
+    expect(parseMealTimingType('Trong bữa ăn')).toBe('during');
+    expect(parseMealTimingType('Uống với nhiều nước')).toBeUndefined();
+  });
 });
+

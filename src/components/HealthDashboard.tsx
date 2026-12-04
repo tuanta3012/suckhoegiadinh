@@ -76,7 +76,6 @@ import type {
   HealthSource,
   HealthSummary,
   JsonValue,
-  MedicationDoseLog,
   MedicationOverride,
   MedicationScheduleSettings,
   MenstrualCycleEntry,
@@ -151,7 +150,6 @@ import {
   isNarrativeSummaryCurrent,
   removeHealthSource,
   removeHealthSourceContribution,
-  sanitizeMedicationLogs,
   summarizeTimeline,
   updateTimelineEventInProfile,
   upsertDeletionTombstones,
@@ -273,8 +271,12 @@ import {
   buildDoseKey,
 } from '../utils/medicationReminderService';
 import {
+  buildFollowUpDismissKey,
+  filterVisibleFollowUpReminders,
   formatFollowUpConditions,
   getFollowUpRemindersForSignedInMember,
+  readDismissedFollowUpKeys,
+  saveDismissedFollowUpKeys,
 } from '../utils/followUpReminders';
 import {
   CalendarApiDisabledError,
@@ -3404,9 +3406,20 @@ export function HealthDashboard({
     return { keywordMatchedTimeline: keywordMatched, filteredTimeline: filtered };
   }, [selectedProfile, timelineFilter, timelineKeyword, selectedMember?.gender]);
   // Follow-up reminders belong to the member profile linked to the signed-in account.
+  const [dismissedFollowUpKeys, setDismissedFollowUpKeys] = useState<string[]>(() =>
+    readDismissedFollowUpKeys(),
+  );
+  const handleDismissFollowUp = useCallback((eventId: string, followUpDate: string) => {
+    const key = buildFollowUpDismissKey(eventId, followUpDate);
+    setDismissedFollowUpKeys((prev) => saveDismissedFollowUpKeys([...prev, key]));
+  }, []);
   const upcomingFollowUps = useMemo(
-    () => getFollowUpRemindersForSignedInMember(members, profiles, userEmail),
-    [members, profiles, userEmail],
+    () =>
+      filterVisibleFollowUpReminders(
+        getFollowUpRemindersForSignedInMember(members, profiles, userEmail),
+        dismissedFollowUpKeys,
+      ),
+    [members, profiles, userEmail, dismissedFollowUpKeys],
   );
   useEffect(() => {
     if (!Capacitor.isNativePlatform()) return;
@@ -8896,36 +8909,6 @@ export function HealthDashboard({
     await persistTask;
   }
 
-  async function handleToggleMedicationDose(
-    memberId: string,
-    dateIso: string,
-    doseKey: string,
-    nextTaken: boolean,
-  ) {
-    await persistMedicationProfileUpdate(memberId, (currentProfile, nowIso) => {
-      const currentDayLogs = currentProfile.medicationLogs?.[dateIso] || {};
-      const nextEntry: MedicationDoseLog = {
-        taken: nextTaken,
-        ...(nextTaken ? { takenAt: nowIso } : {}),
-        updatedAt: nowIso,
-      };
-      const rawNextLogs: Record<string, Record<string, MedicationDoseLog>> = {
-        ...(currentProfile.medicationLogs || {}),
-        [dateIso]: {
-          ...currentDayLogs,
-          [doseKey]: nextEntry,
-        },
-      };
-      const prunedLogs = sanitizeMedicationLogs(rawNextLogs, nowIso);
-      const { medicationLogs: _oldLogs, ...restProfile } = currentProfile;
-      return {
-        ...restProfile,
-        ...(prunedLogs ? { medicationLogs: prunedLogs } : {}),
-        updatedAt: nowIso,
-      };
-    });
-  }
-
   async function handleSaveMedicationSettings(
     memberId: string,
     nextSettings: MedicationScheduleSettings,
@@ -9016,7 +8999,7 @@ export function HealthDashboard({
       onTouchCancel={() => {
         swipeTouchStartRef.current = null;
       }}
-      className="h-[100dvh] min-h-0 overflow-hidden bg-slate-50 text-slate-900 flex flex-col font-sans selection:bg-emerald-100 selection:text-emerald-900"
+      className="h-full min-h-0 overflow-hidden bg-slate-50 text-slate-900 flex flex-col font-sans selection:bg-emerald-100 selection:text-emerald-900"
     >
       {/* 1. TOP BAR CONTRACT: One row, clean zones, thumb-friendly safe area */}
       <header className="sticky top-0 z-30 shrink-0 bg-white/95 backdrop-blur-md border-b border-slate-200/80 safe-area-header shadow-xs">
@@ -9368,8 +9351,14 @@ export function HealthDashboard({
       <main
         ref={mainContentRef}
         className={activeTab === 'assistant'
-          ? 'flex-1 min-h-0 max-w-6xl w-full mx-auto px-3 sm:px-4 pt-2 sm:pt-3 assistant-viewport-content overflow-hidden flex flex-col'
-          : 'flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-y-contain max-w-6xl w-full mx-auto px-4 py-4 sm:py-6 pb-[calc(10rem+env(safe-area-inset-bottom,0px))]'}>
+          ? 'flex-1 min-h-0 max-w-6xl w-full mx-auto px-3 sm:px-4 pt-2 sm:pt-3 pb-2 sm:pb-3 overflow-hidden flex flex-col'
+          : 'main-scroll-container flex-1 min-h-0 w-full overflow-y-auto overflow-x-hidden overscroll-y-contain'}
+      >
+        <div
+          className={activeTab === 'assistant'
+            ? 'flex-1 min-h-0 flex flex-col'
+            : 'max-w-6xl w-full mx-auto px-4 pt-4 sm:pt-6 pb-8 sm:pb-10'}
+        >
         {isCurrentWorkspaceUnavailable && (
           <section
             role="status"
@@ -9595,30 +9584,47 @@ export function HealthDashboard({
                 )}
                 {/* Upcoming Follow-ups Alert Strip */}
                 {upcomingFollowUps.length > 0 && (
-                  <div className="w-full min-w-0 overflow-hidden rounded-2xl border border-slate-200/80 bg-white p-3.5 shadow-2xs space-y-2.5">
-                    <div className="flex items-center gap-2 text-slate-900 font-extrabold text-xs">
-                      <Calendar className="w-4 h-4 text-emerald-600 shrink-0" />
+                  <div className="w-full min-w-0 overflow-hidden rounded-2xl border border-slate-200/80 bg-white px-3.5 py-2.5 shadow-2xs space-y-2">
+                    <div className="flex items-center gap-1.5 text-slate-900 font-extrabold text-xs">
+                      <Calendar className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                       <span>Lịch tái khám</span>
                     </div>
-                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 min-w-0">
-                      {upcomingFollowUps.slice(0, 2).map((item, idx) => (
-                        <div
-                          key={idx}
-                          className="min-w-0 w-full overflow-hidden bg-slate-50/70 p-3 rounded-2xl border border-slate-200/60 space-y-1.5 text-xs"
-                        >
-                          <div className="min-w-0 font-extrabold text-emerald-700 text-xs sm:text-sm leading-snug tracking-tight break-words">
-                            {formatFollowUpConditions(item.event.diagnoses, item.event.title)}
+                    <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 min-w-0">
+                      {upcomingFollowUps.slice(0, 2).map((item) => {
+                        const metaParts = [
+                          formatDateVN(item.followUpDate),
+                          item.daysRemaining === 0
+                            ? 'Hôm nay'
+                            : item.daysRemaining > 0
+                              ? `Còn ${item.daysRemaining} ngày`
+                              : null,
+                          item.event.facility?.trim() || null,
+                        ].filter(Boolean);
+                        return (
+                          <div
+                            key={`${item.event.id}::${item.followUpDate}`}
+                            className="min-w-0 w-full overflow-hidden bg-slate-50/80 px-2.5 py-2 rounded-xl border border-slate-200/60 space-y-0.5 text-xs"
+                          >
+                            <div className="flex items-center justify-between gap-1.5 min-w-0">
+                              <div className="min-w-0 flex-1 truncate font-extrabold text-emerald-700 text-xs leading-tight">
+                                {formatFollowUpConditions(item.event.diagnoses, item.event.title, 2)}
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => handleDismissFollowUp(item.event.id, item.followUpDate)}
+                                aria-label="Đóng lịch tái khám này"
+                                title="Ẩn lịch tái khám này"
+                                className="shrink-0 inline-flex items-center justify-center min-w-[28px] min-h-[28px] -mr-1 -my-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/60 transition-colors"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                            <div className="min-w-0 truncate text-[11px] text-slate-600 tabular-nums leading-tight">
+                              {metaParts.join(' · ')}
+                            </div>
                           </div>
-                          <div className="min-w-0 text-[11px] text-slate-600 flex items-start gap-1.5 leading-snug">
-                            <span className="shrink-0">📍</span>
-                            <span className="min-w-0 flex-1 break-words">{item.event.facility || 'Cơ sở y tế'}</span>
-                          </div>
-                          <div className="min-w-0 text-[11px] font-semibold text-slate-800 flex items-center gap-1.5">
-                            <span className="shrink-0">⏰</span>
-                            <span className="min-w-0 break-words">Hẹn ngày: {formatDateVN(item.followUpDate)}</span>
-                          </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
                 )}
@@ -9635,14 +9641,6 @@ export function HealthDashboard({
                             signedInMedicationMember &&
                               selectedMember.id === signedInMedicationMember.id,
                           )}
-                          onToggleDose={(doseKey, nextTaken) => {
-                            void handleToggleMedicationDose(
-                              selectedMember.id,
-                              selectedMedicationSchedule.dateIso,
-                              doseKey,
-                              nextTaken,
-                            );
-                          }}
                           onSaveSettings={(nextSettings) => {
                             void handleSaveMedicationSettings(selectedMember.id, nextSettings);
                           }}
@@ -11261,6 +11259,12 @@ export function HealthDashboard({
             )}
           </>
         )}
+          {activeTab !== 'assistant' &&
+            (Boolean(queueStatus) ||
+              (!trackerState.isOpen && ocrRecoveryJobs.some((job) => job.status !== 'processing'))) && (
+              <div className="h-36 shrink-0" aria-hidden="true" />
+            )}
+        </div>
         {/* Hidden File Input for Image/PDF Document Upload */}
         <input
           ref={fileInputRef}
@@ -11413,8 +11417,8 @@ export function HealthDashboard({
           </div>
         )}
       </main>
-      {/* 2. FIXED BOTTOM TAB BAR (Thumb navigation, Mobile Pattern 1) */}
-      <nav className="fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200/90 safe-area-bottom shadow-lg">
+      {/* 2. BOTTOM TAB BAR (Docked flex footer so main content always scrolls completely above it) */}
+      <nav className="relative z-40 shrink-0 w-full bg-white/95 backdrop-blur-md border-t border-slate-200/90 safe-area-bottom shadow-lg">
         <div className="max-w-md md:max-w-xl mx-auto grid grid-cols-5 items-center h-16 px-2">
           <button
             type="button"

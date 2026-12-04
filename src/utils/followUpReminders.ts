@@ -129,3 +129,49 @@ export function getFollowUpRemindersForSignedInMember(
     .sort((left, right) => left.daysRemaining - right.daysRemaining);
 }
 
+const DISMISSED_FOLLOW_UPS_STORAGE_KEY = 'health_dismissed_follow_ups_v1';
+
+export function buildFollowUpDismissKey(eventId: string, followUpDate: string): string {
+  return `${eventId}::${followUpDate}`;
+}
+
+export function readDismissedFollowUpKeys(storage: Storage | null | undefined = typeof localStorage !== 'undefined' ? localStorage : null): string[] {
+  if (!storage) return [];
+  try {
+    const raw = storage.getItem(DISMISSED_FOLLOW_UPS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === 'string' && item.includes('::'))
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveDismissedFollowUpKeys(
+  keys: Iterable<string>,
+  storage: Storage | null | undefined = typeof localStorage !== 'undefined' ? localStorage : null,
+): string[] {
+  const unique = Array.from(new Set(Array.from(keys).filter((k) => typeof k === 'string' && k.includes('::')))).slice(-100);
+  if (storage) {
+    try {
+      storage.setItem(DISMISSED_FOLLOW_UPS_STORAGE_KEY, JSON.stringify(unique));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+  return unique;
+}
+
+export function filterVisibleFollowUpReminders(
+  reminders: FollowUpReminder[],
+  dismissedKeys: Iterable<string>,
+): FollowUpReminder[] {
+  const dismissedSet = dismissedKeys instanceof Set ? dismissedKeys : new Set(dismissedKeys);
+  if (dismissedSet.size === 0) return reminders;
+  return reminders.filter(
+    (item) => !dismissedSet.has(buildFollowUpDismissKey(item.event.id, item.followUpDate)),
+  );
+}
+

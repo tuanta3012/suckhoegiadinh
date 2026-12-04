@@ -1,9 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import type { FamilyMember, HealthEvent, HealthProfile } from '../types';
 import {
+  buildFollowUpDismissKey,
+  filterVisibleFollowUpReminders,
   formatConciseDiagnosis,
   formatFollowUpConditions,
   getFollowUpRemindersForSignedInMember,
+  readDismissedFollowUpKeys,
+  saveDismissedFollowUpKeys,
 } from './followUpReminders';
 
 function makeMember(id: string, email: string): FamilyMember {
@@ -118,4 +122,60 @@ describe('formatFollowUpConditions', () => {
     expect(formatFollowUpConditions([], 'Khám định kỳ')).toBe('Khám định kỳ');
   });
 });
+
+describe('follow-up dismissal persistence', () => {
+  it('builds keys, stores unique keys cleanly, and filters dismissed follow-up dates', () => {
+    const store = new Map<string, string>();
+    const memoryStorage = {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        store.set(key, value);
+      },
+    } as unknown as Storage;
+
+    const saved = saveDismissedFollowUpKeys(
+      [
+        buildFollowUpDismissKey('evt-1', '2026-12-14'),
+        buildFollowUpDismissKey('evt-1', '2026-12-14'),
+        'invalid-key',
+      ],
+      memoryStorage,
+    );
+
+    expect(saved).toEqual(['evt-1::2026-12-14']);
+    expect(readDismissedFollowUpKeys(memoryStorage)).toEqual(['evt-1::2026-12-14']);
+
+    const member = makeMember('member-a', 'a@example.com');
+    const reminders = [
+      {
+        member,
+        event: makeEvent('evt-1', '2026-12-14'),
+        followUpDate: '2026-12-14',
+        daysRemaining: 4,
+      },
+      {
+        member,
+        event: makeEvent('evt-1', '2026-12-28'),
+        followUpDate: '2026-12-28',
+        daysRemaining: 18,
+      },
+      {
+        member,
+        event: makeEvent('evt-2', '2026-12-16'),
+        followUpDate: '2026-12-16',
+        daysRemaining: 6,
+      },
+    ];
+
+    const visible = filterVisibleFollowUpReminders(
+      reminders,
+      readDismissedFollowUpKeys(memoryStorage),
+    );
+    expect(visible.map((item) => `${item.event.id}::${item.followUpDate}`)).toEqual([
+      'evt-1::2026-12-28',
+      'evt-2::2026-12-16',
+    ]);
+  });
+});
+
 

@@ -2,14 +2,15 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   Bell,
   BellOff,
-  Check,
   ChevronDown,
   ChevronUp,
   Clock,
+  Droplets,
   Pencil,
   Pill,
   RotateCcw,
   SlidersHorizontal,
+  Wind,
   X,
 } from 'lucide-react';
 import type {
@@ -24,15 +25,300 @@ import {
   DEFAULT_MEDICATION_SLOT_TIMES,
   MEDICATION_SLOTS,
   formatCompactMedicationName,
+  groupTrackedMedicationsByPrescription,
+  parseDoseVisualSpec,
+  parseMealTimingType,
   type DailyMedicationSchedule,
+  type DoseVisualSpec,
+  type MealTimingVisualType,
   type TrackedMedicationItem,
 } from '../utils/medicationReminderService';
+
+function TabletIcon({ half = false }: { half?: boolean }) {
+  if (half) {
+    return (
+      <svg viewBox="0 0 16 16" className="w-4 h-4 shrink-0" aria-hidden="true">
+        <path
+          d="M8 2 A6 6 0 0 0 8 14 Z"
+          fill="#D1FAE5"
+          stroke="#059669"
+          strokeWidth="1.6"
+          strokeLinejoin="round"
+        />
+        <path
+          d="M8 2 A6 6 0 0 1 8 14"
+          fill="none"
+          stroke="#CBD5E1"
+          strokeWidth="1.3"
+          strokeDasharray="2 2"
+          strokeLinecap="round"
+        />
+      </svg>
+    );
+  }
+  return (
+    <svg viewBox="0 0 16 16" className="w-4 h-4 shrink-0" aria-hidden="true">
+      <circle cx="8" cy="8" r="6" fill="#D1FAE5" stroke="#059669" strokeWidth="1.6" />
+      <line
+        x1="4.7"
+        y1="11.3"
+        x2="11.3"
+        y2="4.7"
+        stroke="#059669"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
+function SachetIcon() {
+  return (
+    <svg viewBox="0 0 16 16" className="w-4 h-4 shrink-0" aria-hidden="true">
+      <rect
+        x="3"
+        y="2.5"
+        width="10"
+        height="11"
+        rx="1.8"
+        fill="#E0F2FE"
+        stroke="#0284C7"
+        strokeWidth="1.5"
+      />
+      <line x1="3.5" y1="5.2" x2="12.5" y2="5.2" stroke="#0284C7" strokeWidth="1.2" />
+    </svg>
+  );
+}
+
+function DoseCountVisual({ spec, rawLabel }: { spec: DoseVisualSpec; rawLabel: string }) {
+  const maxRepeatedIcons = 4;
+
+  if (spec.unit === 'tablet') {
+    if (spec.displayFallback) {
+      return (
+        <span
+          className="inline-flex items-center gap-1 shrink-0 text-[11px] font-bold text-emerald-700 tabular-nums"
+          title={rawLabel}
+        >
+          <TabletIcon half={spec.hasHalf} />
+          <span>{spec.displayFallback}</span>
+        </span>
+      );
+    }
+
+    if (spec.fullCount > maxRepeatedIcons) {
+      return (
+        <span
+          className="inline-flex items-center gap-0.5 shrink-0 text-[11px] font-bold text-emerald-700 tabular-nums"
+          title={rawLabel}
+        >
+          <TabletIcon />
+          <span>×{spec.fullCount}{spec.hasHalf ? '.5' : ''}</span>
+        </span>
+      );
+    }
+
+    const totalIcons = spec.fullCount + (spec.hasHalf ? 1 : 0);
+    if (totalIcons === 0) {
+      return (
+        <span className="inline-flex items-center shrink-0" title={rawLabel}>
+          <TabletIcon />
+        </span>
+      );
+    }
+
+    return (
+      <span className="inline-flex items-center gap-0.5 shrink-0" title={rawLabel}>
+        {Array.from({ length: spec.fullCount }).map((_, idx) => (
+          <TabletIcon key={`full-${idx}`} />
+        ))}
+        {spec.hasHalf && <TabletIcon half />}
+      </span>
+    );
+  }
+
+  if (spec.unit === 'sachet') {
+    if (!spec.displayFallback && spec.fullCount > 0 && spec.fullCount <= maxRepeatedIcons) {
+      return (
+        <span className="inline-flex items-center gap-0.5 shrink-0" title={rawLabel}>
+          {Array.from({ length: spec.fullCount }).map((_, idx) => (
+            <SachetIcon key={`sachet-${idx}`} />
+          ))}
+        </span>
+      );
+    }
+    return (
+      <span
+        className="inline-flex items-center gap-0.5 shrink-0 text-[11px] font-bold text-sky-700 tabular-nums"
+        title={rawLabel}
+      >
+        <SachetIcon />
+        <span>{spec.displayFallback || `×${spec.fullCount}`}</span>
+      </span>
+    );
+  }
+
+  if (spec.unit === 'drops') {
+    if (!spec.displayFallback && spec.fullCount > 0 && spec.fullCount <= maxRepeatedIcons) {
+      return (
+        <span className="inline-flex items-center gap-0.5 shrink-0 text-sky-600" title={rawLabel}>
+          {Array.from({ length: spec.fullCount }).map((_, idx) => (
+            <Droplets key={`drop-${idx}`} className="w-3.5 h-3.5" aria-hidden="true" />
+          ))}
+        </span>
+      );
+    }
+    return (
+      <span
+        className="inline-flex items-center gap-0.5 shrink-0 text-[11px] font-bold text-sky-700 tabular-nums"
+        title={rawLabel}
+      >
+        <Droplets className="w-3.5 h-3.5" aria-hidden="true" />
+        <span>{spec.displayFallback || `×${spec.fullCount}`}</span>
+      </span>
+    );
+  }
+
+  if (spec.unit === 'spray') {
+    return (
+      <span
+        className="inline-flex items-center gap-0.5 shrink-0 text-[11px] font-bold text-teal-700 tabular-nums"
+        title={rawLabel}
+      >
+        <Wind className="w-3.5 h-3.5" aria-hidden="true" />
+        <span>{spec.displayFallback || (spec.fullCount > 1 ? `×${spec.fullCount}` : '1')}</span>
+      </span>
+    );
+  }
+
+  if (spec.unit === 'liquid') {
+    if (!spec.displayFallback && spec.fullCount > 0 && spec.fullCount <= maxRepeatedIcons) {
+      return (
+        <span className="inline-flex items-center gap-0.5 shrink-0 text-sky-600" title={rawLabel}>
+          {Array.from({ length: spec.fullCount }).map((_, idx) => (
+            <Droplets key={`liq-${idx}`} className="w-3.5 h-3.5" aria-hidden="true" />
+          ))}
+        </span>
+      );
+    }
+    return (
+      <span
+        className="inline-flex items-center gap-0.5 shrink-0 text-[11px] font-bold text-sky-700 tabular-nums"
+        title={rawLabel}
+      >
+        <Droplets className="w-3.5 h-3.5" aria-hidden="true" />
+        <span>{spec.displayFallback || `×${spec.fullCount}`}</span>
+      </span>
+    );
+  }
+
+  return (
+    <span className="text-[11px] font-semibold text-slate-500 tabular-nums shrink-0" title={rawLabel}>
+      {spec.displayFallback || rawLabel}
+    </span>
+  );
+}
+
+function RiceBowlSvg({ offsetX, stroke, fill }: { offsetX: number; stroke: string; fill: string }) {
+  return (
+    <g transform={`translate(${offsetX}, 0)`}>
+      <line x1="7" y1="7" x2="10.8" y2="2.2" stroke={stroke} strokeWidth="1.4" strokeLinecap="round" />
+      <line x1="9.3" y1="7.4" x2="12.5" y2="3.5" stroke={stroke} strokeWidth="1.4" strokeLinecap="round" />
+      <path
+        d="M 0.6 8.5 H 11.4 C 11.4 13.4, 8.8 15.8, 6 15.8 C 3.2 15.8, 0.6 13.4, 0.6 8.5 Z"
+        fill={fill}
+        stroke={stroke}
+        strokeWidth="1.5"
+        strokeLinejoin="round"
+      />
+      <line x1="3.6" y1="17.2" x2="8.4" y2="17.2" stroke={stroke} strokeWidth="1.4" strokeLinecap="round" />
+    </g>
+  );
+}
+
+function CapsuleSvg({ centerX, stroke }: { centerX: number; stroke: string }) {
+  return (
+    <g transform={`translate(${centerX}, 10.2) rotate(-25)`}>
+      <rect
+        x="-3"
+        y="-5.6"
+        width="6"
+        height="11.2"
+        rx="3"
+        fill="#FFFFFF"
+        stroke={stroke}
+        strokeWidth="1.5"
+      />
+      <path d="M -3 0 H 3 V 2.6 A 3 3 0 0 1 -3 2.6 Z" fill={stroke} />
+    </g>
+  );
+}
+
+function MealTimingIcon({ type }: { type: MealTimingVisualType }) {
+  if (type === 'before') {
+    const stroke = '#D97706';
+    return (
+      <svg
+        viewBox="0 0 38 20"
+        className="w-[36px] h-[19px] shrink-0"
+        aria-label="Uống trước bữa ăn"
+      >
+        <title>Trước bữa ăn</title>
+        <CapsuleSvg centerX={5} stroke={stroke} />
+        <path
+          d="M 11.5 10 H 18.2 M 15.8 7.5 L 18.5 10 L 15.8 12.5"
+          fill="none"
+          stroke={stroke}
+          strokeWidth="1.6"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+        <RiceBowlSvg offsetX={22.5} stroke={stroke} fill="#FEF3C7" />
+      </svg>
+    );
+  }
+
+  if (type === 'after') {
+    const stroke = '#0284C7';
+    return (
+      <svg
+        viewBox="0 0 38 20"
+        className="w-[36px] h-[19px] shrink-0"
+        aria-label="Uống sau bữa ăn"
+      >
+        <title>Sau bữa ăn</title>
+        <RiceBowlSvg offsetX={2} stroke={stroke} fill="#E0F2FE" />
+        <path
+          d="M 18 10 H 24.7 M 22.3 7.5 L 25 10 L 22.3 12.5"
+          fill="none"
+          stroke={stroke}
+          strokeWidth="1.6"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+        <CapsuleSvg centerX={32} stroke={stroke} />
+      </svg>
+    );
+  }
+
+  const stroke = '#4F46E5';
+  return (
+    <svg
+      viewBox="0 0 28 20"
+      className="w-[27px] h-[19px] shrink-0"
+      aria-label="Uống trong bữa ăn"
+    >
+      <title>Trong bữa ăn</title>
+      <RiceBowlSvg offsetX={2} stroke={stroke} fill="#E0E7FF" />
+      <CapsuleSvg centerX={21.5} stroke={stroke} />
+    </svg>
+  );
+}
 
 interface MedicationReminderCardProps {
   member: FamilyMember;
   schedule: DailyMedicationSchedule;
   isSignedInMember?: boolean;
-  onToggleDose: (doseKey: string, nextTaken: boolean) => void;
   onSaveSettings: (nextSettings: MedicationScheduleSettings) => void;
   onSaveOverride: (
     medicationKey: string,
@@ -45,7 +331,6 @@ export function MedicationReminderCard({
   member,
   schedule,
   isSignedInMember = true,
-  onToggleDose,
   onSaveSettings,
   onSaveOverride,
 }: MedicationReminderCardProps) {
@@ -82,12 +367,14 @@ export function MedicationReminderCard({
     [schedule.slots],
   );
 
+  const prescriptionGroups = useMemo(
+    () => groupTrackedMedicationsByPrescription(schedule.trackedMedications),
+    [schedule.trackedMedications],
+  );
+
   if (schedule.trackedMedications.length === 0) {
     return null;
   }
-
-  const progressPct =
-    schedule.totalDoses > 0 ? Math.round((schedule.takenDoses / schedule.totalDoses) * 100) : 0;
 
   const isSlotExpanded = (slotId: MedicationSlotId, isDefaultExpanded: boolean) => {
     const manual = expandedSlots[slotId];
@@ -183,7 +470,7 @@ export function MedicationReminderCard({
             <span className="text-[11px] text-slate-500 tabular-nums truncate">
               ·{' '}
               {schedule.totalDoses > 0
-                ? `${schedule.takenDoses}/${schedule.totalDoses}`
+                ? `${schedule.activeMedications.length} thuốc`
                 : earliestUpcomingStart
                   ? `Từ ${formatDateVN(earliestUpcomingStart).slice(0, 5)}`
                   : 'Tạm ngưng'}{' '}
@@ -200,16 +487,6 @@ export function MedicationReminderCard({
             <span>Quản lý</span>
           </button>
         </div>
-
-        {/* Slim Progress Line */}
-        {schedule.totalDoses > 0 && (
-          <div className="w-full h-1 rounded-full bg-slate-100 overflow-hidden">
-            <div
-              className="h-full rounded-full bg-emerald-600 transition-all duration-200"
-              style={{ width: `${progressPct}%` }}
-            />
-          </div>
-        )}
 
         {/* Active 4-Slot Schedule or Compact Upcoming / Paused Row */}
         {nonEmptySlots.length === 0 ? (
@@ -231,115 +508,108 @@ export function MedicationReminderCard({
             </button>
           </div>
         ) : (
-          <div className="divide-y divide-slate-100 border-t border-slate-100">
-            {nonEmptySlots.map((slot) => {
-              const expanded = isSlotExpanded(slot.id, slot.isDefaultExpanded);
-              const dueNow = !slot.allTaken && slot.isPastTime;
+          <>
+            <div className="divide-y divide-slate-100 border-t border-slate-100">
+              {nonEmptySlots.map((slot) => {
+                const expanded = isSlotExpanded(slot.id, slot.isDefaultExpanded);
 
-              return (
-                <div key={slot.id} className="py-1 first:pt-1.5 last:pb-0">
-                  <button
-                    type="button"
-                    onClick={() => toggleSlotExpand(slot.id, expanded)}
-                    aria-expanded={expanded}
-                    className="w-full min-h-[36px] flex items-center justify-between gap-2 text-left rounded-lg px-1.5 -mx-1.5 hover:bg-slate-50 transition-colors cursor-pointer"
-                  >
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <Clock
-                        className={`w-3.5 h-3.5 shrink-0 ${
-                          slot.allTaken
-                            ? 'text-emerald-600'
-                            : dueNow
-                              ? 'text-amber-600'
-                              : 'text-slate-400'
-                        }`}
-                      />
-                      <span className="text-xs font-extrabold text-slate-900 whitespace-nowrap">
-                        {slot.label}
-                      </span>
-                      <span className="text-[11px] text-slate-500 tabular-nums whitespace-nowrap">
-                        {slot.time}
-                      </span>
-                    </div>
+                return (
+                  <div key={slot.id} className="py-1 first:pt-1.5 last:pb-0">
+                    <button
+                      type="button"
+                      onClick={() => toggleSlotExpand(slot.id, expanded)}
+                      aria-expanded={expanded}
+                      className="w-full min-h-[36px] flex items-center justify-between gap-2 text-left rounded-lg px-1.5 -mx-1.5 hover:bg-slate-50 transition-colors cursor-pointer"
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <Clock
+                          className={`w-3.5 h-3.5 shrink-0 ${
+                            slot.isDefaultExpanded
+                              ? 'text-emerald-600'
+                              : slot.isPastTime
+                                ? 'text-slate-400'
+                                : 'text-slate-500'
+                          }`}
+                        />
+                        <span className="text-xs font-extrabold text-slate-900 whitespace-nowrap">
+                          {slot.label}
+                        </span>
+                        <span className="text-[11px] text-slate-500 tabular-nums whitespace-nowrap">
+                          {slot.time}
+                        </span>
+                      </div>
 
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <span
-                        className={`text-[11px] font-semibold tabular-nums whitespace-nowrap ${
-                          slot.allTaken
-                            ? 'text-emerald-700'
-                            : dueNow
-                              ? 'text-amber-700'
-                              : 'text-slate-500'
-                        }`}
-                      >
-                        {slot.allTaken
-                          ? `✓ ${slot.takenCount}/${slot.totalCount}`
-                          : dueNow
-                            ? `Đến giờ · ${slot.takenCount}/${slot.totalCount}`
-                            : `${slot.takenCount}/${slot.totalCount}`}
-                      </span>
-                      {expanded ? (
-                        <ChevronUp className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                      ) : (
-                        <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                      )}
-                    </div>
-                  </button>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <span
+                          className={`text-[11px] font-semibold tabular-nums whitespace-nowrap ${
+                            slot.isDefaultExpanded ? 'text-emerald-700' : 'text-slate-500'
+                          }`}
+                        >
+                          {slot.totalCount} thuốc
+                        </span>
+                        {expanded ? (
+                          <ChevronUp className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                        ) : (
+                          <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                        )}
+                      </div>
+                    </button>
 
-                  {expanded && (
-                    <div className="divide-y divide-slate-100/70 pl-0.5">
-                      {slot.doses.map((dose) => {
-                        const shortName = formatCompactMedicationName(dose.name, dose.dosage);
-                        const detailText = dose.instructions
-                          ? `${dose.dosePerIntake} · ${dose.instructions}`
-                          : dose.dosePerIntake;
+                    {expanded && (
+                      <ul className="divide-y divide-slate-100/70 pl-1">
+                        {slot.doses.map((dose) => {
+                          const shortName = formatCompactMedicationName(dose.name, dose.dosage);
+                          const doseVisual = parseDoseVisualSpec(dose.dosePerIntake);
+                          const mealTiming = parseMealTimingType(dose.instructions);
+                          const ariaSummary = [
+                            shortName,
+                            dose.dosePerIntake,
+                            dose.instructions,
+                          ]
+                            .filter(Boolean)
+                            .join(' · ');
 
-                        return (
-                          <button
-                            key={dose.doseKey}
-                            type="button"
-                            onClick={() => onToggleDose(dose.doseKey, !dose.taken)}
-                            aria-label={
-                              dose.taken
-                                ? `Bỏ đánh dấu đã uống ${shortName}`
-                                : `Đánh dấu đã uống ${shortName}`
-                            }
-                            className="w-full min-h-[40px] py-1 flex items-center gap-2.5 text-left rounded-lg px-1 -mx-1 hover:bg-slate-50/80 active:scale-[0.99] transition-all cursor-pointer"
-                          >
-                            <span
-                              className={`w-5 h-5 rounded-full border-2 flex items-center justify-center shrink-0 transition-colors ${
-                                dose.taken
-                                  ? 'bg-emerald-600 border-emerald-600 text-white'
-                                  : 'border-slate-300 bg-white text-transparent'
-                              }`}
+                          return (
+                            <li
+                              key={dose.doseKey}
+                              aria-label={ariaSummary}
+                              title={ariaSummary}
+                              className="min-h-[34px] py-1 flex items-center justify-between gap-2.5 px-1 -mx-1"
                             >
-                              <Check className="w-3 h-3 stroke-[3]" />
-                            </span>
+                              <span className="flex-1 min-w-0 text-[13px] font-semibold text-slate-900 leading-tight truncate">
+                                {shortName}
+                              </span>
 
-                            <span
-                              className={`flex-1 min-w-0 text-[13px] font-semibold leading-tight truncate ${
-                                dose.taken ? 'line-through text-slate-400' : 'text-slate-900'
-                              }`}
-                            >
-                              {shortName}
-                            </span>
+                              <div className="flex items-center gap-2 shrink-0">
+                                <DoseCountVisual spec={doseVisual} rawLabel={dose.dosePerIntake} />
+                                {mealTiming && <MealTimingIcon type={mealTiming} />}
+                              </div>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
 
-                            <span
-                              className={`text-[11px] tabular-nums text-right truncate max-w-[46%] shrink-0 ${
-                                dose.taken ? 'text-slate-400' : 'text-slate-500'
-                              }`}
-                            >
-                              {detailText}
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
+            {/* Quiet 1-line Visual Icon Key */}
+            <div className="pt-1.5 border-t border-slate-100 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-slate-500">
+              <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                <TabletIcon />
+                <span>1 viên</span>
+              </span>
+              <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                <MealTimingIcon type="before" />
+                <span>Trước ăn</span>
+              </span>
+              <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                <MealTimingIcon type="after" />
+                <span>Sau ăn</span>
+              </span>
+            </div>
+          </>
         )}
       </section>
 
@@ -397,7 +667,7 @@ export function MedicationReminderCard({
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  Đơn thuốc ({schedule.trackedMedications.length})
+                  Đơn thuốc ({prescriptionGroups.length})
                 </button>
                 <button
                   type="button"
@@ -414,33 +684,47 @@ export function MedicationReminderCard({
             </div>
 
             {/* Sheet Body */}
-            <div className="flex-1 overflow-y-auto px-4 py-2 space-y-1">
+            <div className="flex-1 overflow-y-auto px-4 py-2.5 space-y-2.5">
               {managerTab === 'meds' ? (
-                <div className="divide-y divide-slate-100">
-                  {schedule.trackedMedications.map((med) => {
-                    const isEditing = editingMedKey === med.medicationKey;
-                    const shortName = formatCompactMedicationName(med.name, med.dosage);
-                    const slotLabels = med.effectiveSlots
-                      .map((id) => MEDICATION_SLOTS.find((s) => s.id === id)?.label || id)
-                      .join(', ');
-                    const shortStartDate = formatDateVN(med.effectiveStartDate).slice(0, 5);
-                    const sameEventMedCount = schedule.trackedMedications.filter(
-                      (item) => item.eventId === med.eventId,
-                    ).length;
-                    const statusLabel = med.isPaused
-                      ? 'Tạm ngưng'
-                      : med.isUpcoming
-                        ? `Bắt đầu ${shortStartDate}`
-                        : med.isMaintenance
-                          ? 'Duy trì'
-                          : med.isExpired
-                            ? 'Hết hạn'
-                            : typeof med.daysRemaining === 'number'
-                              ? `Còn ${med.daysRemaining} ngày`
-                              : 'Đang uống';
+                <div className="space-y-3">
+                  {prescriptionGroups.map((group) => (
+                    <div
+                      key={group.eventId}
+                      className="rounded-2xl border border-slate-200/90 bg-white overflow-hidden"
+                    >
+                      {/* Compact Prescription Treatment Goal Header */}
+                      <div className="px-3 py-2 bg-slate-50/90 border-b border-slate-100 flex items-center justify-between gap-2 min-w-0">
+                        <h4 className="text-xs font-extrabold text-slate-900 truncate min-w-0">
+                          {group.groupTitle}
+                        </h4>
+                        <span className="text-[11px] font-medium text-slate-500 tabular-nums whitespace-nowrap shrink-0">
+                          Kê {formatDateVN(group.eventDate).slice(0, 5)} · {group.medications.length} thuốc
+                        </span>
+                      </div>
 
-                    return (
-                      <div key={med.medicationKey} className="py-2 space-y-1">
+                      <div className="divide-y divide-slate-100 px-3">
+                        {group.medications.map((med) => {
+                          const isEditing = editingMedKey === med.medicationKey;
+                          const shortName = formatCompactMedicationName(med.name, med.dosage);
+                          const slotLabels = med.effectiveSlots
+                            .map((id) => MEDICATION_SLOTS.find((s) => s.id === id)?.label || id)
+                            .join(', ');
+                          const shortStartDate = formatDateVN(med.effectiveStartDate).slice(0, 5);
+                          const sameEventMedCount = group.medications.length;
+                          const statusLabel = med.isPaused
+                            ? 'Tạm ngưng'
+                            : med.isUpcoming
+                              ? `Bắt đầu ${shortStartDate}`
+                              : med.isMaintenance
+                                ? 'Duy trì'
+                                : med.isExpired
+                                  ? 'Hết hạn'
+                                  : typeof med.daysRemaining === 'number'
+                                    ? `Còn ${med.daysRemaining} ngày`
+                                    : 'Đang uống';
+
+                          return (
+                            <div key={med.medicationKey} className="py-2 space-y-1">
                         <div className="flex items-baseline justify-between gap-2 min-w-0">
                           <p className="text-[13px] font-bold text-slate-900 truncate">
                             {shortName}
@@ -562,8 +846,11 @@ export function MedicationReminderCard({
                           </div>
                         )}
                       </div>
-                    );
-                  })}
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))}
                 </div>
               ) : (
                 <div className="space-y-3 py-1">

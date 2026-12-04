@@ -8,6 +8,7 @@ import type {
   MedicationSlotId,
 } from '../types';
 import { cleanAndDeduplicateMedications } from './deduplicationService';
+import { formatConciseDiagnosis } from './followUpReminders';
 import { addDaysToIso, diffDaysIso, formatToIsoDate } from './menstrualCycleService';
 
 export const DEFAULT_MEDICATION_SLOT_TIMES: Record<MedicationSlotId, string> = {
@@ -33,6 +34,8 @@ export interface ParsedMedicationPlan {
   eventId: string;
   eventDate: string;
   eventTitle: string;
+  eventDiagnoses?: string[];
+  prescriptionGroupTitle: string;
   name: string;
   dosage?: string;
   quantity?: string;
@@ -48,6 +51,14 @@ export interface ParsedMedicationPlan {
   daysRemaining?: number;
   autoMaintenance: boolean;
   isWithinActiveWindow: boolean;
+}
+
+export interface PrescriptionMedicationGroup {
+  eventId: string;
+  eventDate: string;
+  eventTitle: string;
+  groupTitle: string;
+  medications: TrackedMedicationItem[];
 }
 
 export interface TrackedMedicationItem extends ParsedMedicationPlan {
@@ -307,21 +318,146 @@ export function formatCompactMedicationName(rawName: string, dosage?: string): s
   return cleaned || original;
 }
 
-export function extractMealTimingNote(rawText?: string): string | undefined {
+export type DoseVisualUnit = 'tablet' | 'sachet' | 'liquid' | 'drops' | 'spray' | 'other';
+
+export interface DoseVisualSpec {
+  unit: DoseVisualUnit;
+  fullCount: number;
+  hasHalf: boolean;
+  numericAmount?: number;
+  displayFallback?: string;
+}
+
+export type MealTimingVisualType = 'before' | 'after' | 'during';
+
+export function parseMealTimingType(rawText?: string): MealTimingVisualType | undefined {
   if (!rawText || typeof rawText !== 'string') return undefined;
   const ascii = normalizeAsciiText(rawText);
   if (!ascii) return undefined;
 
   if (/\btruoc\s*(?:khi\s*)?(?:bua\s*)?an\b|\bluc\s*doi\b/.test(ascii)) {
-    return 'Trước bữa ăn';
+    return 'before';
   }
   if (/\bsau\s*(?:khi\s*)?(?:bua\s*)?an\b/.test(ascii)) {
-    return 'Sau bữa ăn';
+    return 'after';
   }
   if (/\btrong\s*(?:khi\s*)?(?:bua\s*)?an\b|\bcung\s*(?:bua\s*an|thuc\s*an)\b/.test(ascii)) {
-    return 'Trong bữa ăn';
+    return 'during';
   }
   return undefined;
+}
+
+export function extractMealTimingNote(rawText?: string): string | undefined {
+  const mealType = parseMealTimingType(rawText);
+  if (mealType === 'before') return 'Trước bữa ăn';
+  if (mealType === 'after') return 'Sau bữa ăn';
+  if (mealType === 'during') return 'Trong bữa ăn';
+  return undefined;
+}
+
+export function parseDoseVisualSpec(dosePerIntake?: string): DoseVisualSpec {
+  const raw = (dosePerIntake || '').trim();
+  const ascii = normalizeAsciiText(raw);
+  if (!ascii) {
+    return { unit: 'tablet', fullCount: 1, hasHalf: false, numericAmount: 1 };
+  }
+
+  let unit: DoseVisualUnit = 'other';
+  if (/\b(?:vien|v|lieu)\b/.test(ascii)) {
+    unit = 'tablet';
+  } else if (/\bgoi\b/.test(ascii)) {
+    unit = 'sachet';
+  } else if (/\b(?:ong|ml|muong|thia)\b/.test(ascii)) {
+    unit = 'liquid';
+  } else if (/\bgiot\b/.test(ascii)) {
+    unit = 'drops';
+  } else if (/\b(?:nhat|xit)\b/.test(ascii)) {
+    unit = 'spray';
+  }
+
+  if (/\bnua\b/.test(ascii)) {
+    return {
+      unit: unit === 'other' ? 'tablet' : unit,
+      fullCount: 0,
+      hasHalf: true,
+      numericAmount: 0.5,
+    };
+  }
+
+  const mixedFractionMatch = ascii.match(/(\d+)\s+(\d+)\s*\/\s*(\d+)/);
+  if (mixedFractionMatch) {
+    const whole = Number(mixedFractionMatch[1]);
+    const frac = Number(mixedFractionMatch[2]) / Math.max(1, Number(mixedFractionMatch[3]));
+    const numericAmount = whole + frac;
+    const isHalf = Math.abs(frac - 0.5) < 0.05;
+    return {
+      unit,
+      fullCount: whole,
+      hasHalf: isHalf,
+      numericAmount,
+      ...(isHalf
+        ? {}
+        : { displayFallback: `${mixedFractionMatch[1]} ${mixedFractionMatch[2]}/${mixedFractionMatch[3]}` }),
+    };
+  }
+
+  const rangeMatch = ascii.match(/(\d+)\s*[-–]\s*(\d+)/);
+  if (rangeMatch) {
+    return {
+      unit,
+      fullCount: Number(rangeMatch[2]),
+      hasHalf: false,
+      displayFallback: `${rangeMatch[1]}-${rangeMatch[2]}`,
+    };
+  }
+
+  const fractionMatch = ascii.match(/(\d+)\s*\/\s*(\d+)/);
+  if (fractionMatch) {
+    const num = Number(fractionMatch[1]);
+    const den = Math.max(1, Number(fractionMatch[2]));
+    const numericAmount = num / den;
+    const whole = Math.floor(numericAmount);
+    const remainder = numericAmount - whole;
+    const isHalf = Math.abs(remainder - 0.5) < 0.05;
+    return {
+      unit,
+      fullCount: whole,
+      hasHalf: isHalf || (whole === 0 && remainder > 0),
+      numericAmount,
+      ...(isHalf || remainder === 0 ? {} : { displayFallback: `${num}/${den}` }),
+    };
+  }
+
+  const decimalMatch = ascii.match(/(\d+(?:[.,]\d+)?)/);
+  if (decimalMatch) {
+    const numericAmount = Number(decimalMatch[1].replace(',', '.'));
+    if (/\bml\b/.test(ascii)) {
+      return {
+        unit: 'liquid',
+        fullCount: 1,
+        hasHalf: false,
+        numericAmount,
+        displayFallback: `${decimalMatch[1].replace(',', '.')}ml`,
+      };
+    }
+    const whole = Math.floor(numericAmount);
+    const remainder = numericAmount - whole;
+    const isHalf = Math.abs(remainder - 0.5) < 0.05;
+    return {
+      unit,
+      fullCount: whole,
+      hasHalf: isHalf,
+      numericAmount,
+      ...(unit === 'other' ? { displayFallback: raw } : {}),
+    };
+  }
+
+  return {
+    unit,
+    fullCount: 1,
+    hasHalf: false,
+    displayFallback: unit === 'tablet' ? undefined : raw,
+  };
 }
 
 export function extractAdministrationInstructions(med: Medication): string | undefined {
@@ -507,12 +643,19 @@ export function extractMedicationPlansFromTimeline(
       const endDate = addDaysToIso(eventDate, effectiveDurationDays - 1);
       const daysRemaining = diffDaysIso(endDate, todayIso) + 1;
       const isWithinActiveWindow = todayIso >= eventDate && todayIso <= endDate;
+      const prescriptionGroupTitle = formatPrescriptionTreatmentTitle({
+        title: event.title,
+        diagnoses: event.diagnoses,
+        notes: event.notes,
+      });
 
       plans.push({
         medicationKey,
         eventId: event.id,
         eventDate,
         eventTitle: event.title,
+        eventDiagnoses: event.diagnoses,
+        prescriptionGroupTitle,
         name: item.med.name,
         dosage: item.med.dosage,
         quantity: item.med.quantity,
@@ -756,4 +899,123 @@ export function applyMedicationOverrideUpdate(options: {
   };
 
   return nextOverrides;
+}
+
+const GENERIC_PRESCRIPTION_TITLE_RE =
+  /^(?:don\s*thuoc(?:\s+(?:kham\s*(?:benh|noi|ngoai|nhi|chuyen\s*khoa)?|ngoai\s*tru|noi\s*tru|moi|so\s*\d+))?|toa\s*thuoc(?:\s+(?:kham\s*benh|ngoai\s*tru))?|kham\s*(?:benh|noi|ngoai|tong\s*quat|suc\s*khoe|lai|dinh\s*ky)|tai\s*kham|phieu\s*(?:kham|ke\s*don)|so\s*kham(?:\s*benh)?|ho\s*so\s*(?:kham\s*benh|y\s*te)|ket\s*qua\s*kham)$/i;
+
+function lowercaseConditionLead(phrase: string): string {
+  const trimmed = phrase.trim();
+  if (!trimmed) return '';
+  const firstWord = trimmed.split(/\s+/)[0] || '';
+  if (/^[A-ZĐ]{2,}/.test(firstWord) || /^[A-Z]\.[A-Z]/.test(firstWord)) {
+    return trimmed;
+  }
+  return trimmed.charAt(0).toLowerCase() + trimmed.slice(1);
+}
+
+function cleanConditionForTreatmentGoal(raw: string): string {
+  let concise = formatConciseDiagnosis(raw);
+  if (!concise) return '';
+
+  // Condense leading "Nhiễm virus/vi khuẩn ..." -> "virus/vi khuẩn ..."
+  concise = concise
+    .replace(/^nhiễm\s+(?=(?:virus|vi\s*khuẩn|vi\s*rút|h\.?\s*pylori|h\.?p\b))/i, '')
+    .replace(/^(?:điều\s*trị|hỗ\s*trợ\s*điều\s*trị|phác\s*đồ\s*điều\s*trị|dự\s*phòng)\s+/i, '')
+    .replace(/\bhelicobacter\s*pylori\b/gi, 'H.P')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  return concise;
+}
+
+export function formatPrescriptionTreatmentTitle(options: {
+  title?: string;
+  diagnoses?: string[];
+  notes?: string;
+}): string {
+  const seen = new Set<string>();
+  const cleanedConditions: string[] = [];
+
+  for (const rawDiag of options.diagnoses || []) {
+    const cleaned = cleanConditionForTreatmentGoal(rawDiag);
+    if (!cleaned) continue;
+    const ascii = normalizeAsciiText(cleaned);
+    if (!ascii || GENERIC_PRESCRIPTION_TITLE_RE.test(ascii) || seen.has(ascii)) continue;
+    seen.add(ascii);
+    cleanedConditions.push(cleaned);
+  }
+
+  if (cleanedConditions.length > 0) {
+    const shown = cleanedConditions.slice(0, 2).map(lowercaseConditionLead);
+    const extra = cleanedConditions.length > 2 ? ` (+${cleanedConditions.length - 2})` : '';
+    return `Điều trị ${shown.join(', ')}${extra}`;
+  }
+
+  const rawTitle = (options.title || '').trim();
+  if (rawTitle) {
+    if (/^(?:đơn\s*thuốc\s+|toa\s*thuốc\s+|phác\s*đồ\s+)?điều\s*trị\s+/i.test(rawTitle)) {
+      const stripped = rawTitle
+        .replace(/^(?:đơn\s*thuốc|toa\s*thuốc|phác\s*đồ)\s+/i, '')
+        .replace(/^điều\s*trị\s+/i, '')
+        .trim();
+      const cleaned = cleanConditionForTreatmentGoal(stripped);
+      if (cleaned) {
+        return `Điều trị ${lowercaseConditionLead(cleaned)}`;
+      }
+    }
+
+    const strippedTitle = rawTitle
+      .replace(/^(?:đơn\s*thuốc|toa\s*thuốc|phiếu\s*(?:khám|kê\s*đơn)|kết\s*quả\s*khám)(?:\s+(?:ngoại\s*trú|nội\s*trú|khám\s*bệnh))?[\s:\-–]*/i, '')
+      .trim();
+
+    if (strippedTitle && !GENERIC_PRESCRIPTION_TITLE_RE.test(normalizeAsciiText(strippedTitle))) {
+      const cleanedFromTitle = cleanConditionForTreatmentGoal(strippedTitle);
+      if (cleanedFromTitle) {
+        return `Điều trị ${lowercaseConditionLead(cleanedFromTitle)}`;
+      }
+    }
+  }
+
+  if (options.notes && typeof options.notes === 'string') {
+    const noteMatch = options.notes.match(
+      /(?:điều\s*trị|chẩn\s*đoán|phác\s*đồ)\s*[:\-]?\s*([^\n.;,]{3,48})/i,
+    );
+    if (noteMatch?.[1]) {
+      const cleanedNote = cleanConditionForTreatmentGoal(noteMatch[1]);
+      if (cleanedNote && !GENERIC_PRESCRIPTION_TITLE_RE.test(normalizeAsciiText(cleanedNote))) {
+        return `Điều trị ${lowercaseConditionLead(cleanedNote)}`;
+      }
+    }
+  }
+
+  return rawTitle || 'Đơn thuốc';
+}
+
+export function groupTrackedMedicationsByPrescription(
+  trackedMedications: TrackedMedicationItem[],
+): PrescriptionMedicationGroup[] {
+  const groups = new Map<string, PrescriptionMedicationGroup>();
+
+  for (const med of trackedMedications) {
+    let existing = groups.get(med.eventId);
+    if (!existing) {
+      existing = {
+        eventId: med.eventId,
+        eventDate: med.eventDate,
+        eventTitle: med.eventTitle,
+        groupTitle:
+          med.prescriptionGroupTitle ||
+          formatPrescriptionTreatmentTitle({
+            title: med.eventTitle,
+            diagnoses: med.eventDiagnoses,
+          }),
+        medications: [],
+      };
+      groups.set(med.eventId, existing);
+    }
+    existing.medications.push(med);
+  }
+
+  return Array.from(groups.values());
 }
