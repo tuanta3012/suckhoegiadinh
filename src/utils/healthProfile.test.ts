@@ -17,6 +17,7 @@ import {
   isNarrativeSummaryCurrent,
   removeHealthSource,
   removeHealthSourceContribution,
+  sanitizeMedicationLogs,
   summarizeTimeline,
   updateTimelineEventInProfile,
 } from './healthProfile';
@@ -2117,5 +2118,102 @@ describe('health profile', () => {
     expect(parsedTwice.timelineUpdatedAt).toBe(parsedOnce.timelineUpdatedAt);
     expect(isNarrativeSummaryCurrent(parsedTwice)).toBe(true);
   });
+
+  it('preserves and merges medicationSettings, medicationOverrides, and 35-day rolling medicationLogs without invalidating AI analysis', () => {
+    const base: HealthProfile = {
+      ...createHealthProfile(member, '2026-12-01T08:00:00.000Z'),
+      timeline: [event],
+      timelineUpdatedAt: '2026-12-01T08:00:00.000Z',
+      summary: {
+        latestDiagnoses: ['Thiếu máu'],
+        latestMetrics: {},
+        narrative: 'Tóm tắt ổn định.',
+        narrativeUpdatedAt: '2026-12-01T09:00:00.000Z',
+      },
+      aiAnalysis: {
+        analyzedAt: '2026-12-01T09:00:00.000Z',
+        overviewSummary: 'Phân tích AI',
+      },
+    };
+
+    const pruned = sanitizeMedicationLogs(
+      {
+        '2026-10-01': { 'evt::med::morning': { taken: true, updatedAt: '2026-10-01T08:00:00.000Z' } },
+        '2026-12-04': { 'evt::med::morning': { taken: true, updatedAt: '2026-12-04T08:00:00.000Z' } },
+      },
+      '2026-12-04T12:00:00.000Z',
+    );
+    expect(pruned?.['2026-10-01']).toBeUndefined();
+    expect(pruned?.['2026-12-04']?.['evt::med::morning']?.taken).toBe(true);
+
+    const localEdited: HealthProfile = {
+      ...base,
+      medicationSettings: {
+        reminderEnabled: true,
+        slotTimes: {
+          morning: '06:45',
+          noon: '11:30',
+          afternoon: '17:30',
+          evening: '21:15',
+        },
+        updatedAt: '2026-12-04T07:00:00.000Z',
+      },
+      medicationOverrides: {
+        'evt-1::losartan': {
+          medicationKey: 'evt-1::losartan',
+          isMaintenance: true,
+          startDate: '2026-12-06',
+          updatedAt: '2026-12-04T07:10:00.000Z',
+        },
+      },
+      medicationLogs: {
+        '2026-12-04': {
+          'evt-1::losartan::morning': {
+            taken: true,
+            takenAt: '2026-12-04T07:15:00.000Z',
+            updatedAt: '2026-12-04T07:15:00.000Z',
+          },
+        },
+      },
+    };
+
+    const parsed = parseHealthProfile(localEdited, member);
+    expect(parsed.medicationSettings?.slotTimes.morning).toBe('06:45');
+    expect(parsed.medicationOverrides?.['evt-1::losartan']?.isMaintenance).toBe(true);
+    expect(parsed.medicationOverrides?.['evt-1::losartan']?.startDate).toBe('2026-12-06');
+    expect(parsed.medicationLogs?.['2026-12-04']?.['evt-1::losartan::morning']?.taken).toBe(true);
+    expect(createNarrativeSummarySourceSnapshot(parsed)).toBe(createNarrativeSummarySourceSnapshot(base));
+    expect(isNarrativeSummaryCurrent(parsed)).toBe(true);
+
+    const remoteOlder: HealthProfile = {
+      ...base,
+      medicationSettings: {
+        reminderEnabled: false,
+        slotTimes: {
+          morning: '08:00',
+          noon: '12:00',
+          afternoon: '18:00',
+          evening: '22:00',
+        },
+        updatedAt: '2026-12-03T07:00:00.000Z',
+      },
+      medicationLogs: {
+        '2026-12-04': {
+          'evt-1::losartan::evening': {
+            taken: true,
+            takenAt: '2026-12-04T21:00:00.000Z',
+            updatedAt: '2026-12-04T21:00:00.000Z',
+          },
+        },
+      },
+    };
+
+    const merged = mergeHealthProfiles(remoteOlder, parsed, '2026-12-04T21:05:00.000Z');
+    expect(merged.medicationSettings?.slotTimes.morning).toBe('06:45');
+    expect(merged.medicationLogs?.['2026-12-04']?.['evt-1::losartan::morning']?.taken).toBe(true);
+    expect(merged.medicationLogs?.['2026-12-04']?.['evt-1::losartan::evening']?.taken).toBe(true);
+    expect(merged.aiAnalysisInvalidatedAt).toBeUndefined();
+  });
 });
+
 

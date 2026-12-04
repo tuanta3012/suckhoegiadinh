@@ -8,6 +8,10 @@ import type {
   HealthSource,
   HealthSummaryExtractedEntry,
   JsonValue,
+  MedicationDoseLog,
+  MedicationOverride,
+  MedicationScheduleSettings,
+  MedicationSlotId,
 } from '../types';
 import {
   cleanAndDeduplicateDiagnoses,
@@ -67,10 +71,183 @@ function isMedication(value: unknown): boolean {
   return Boolean(
     isJsonRecord(value) &&
       isNonEmptyString(value.name) &&
-      ['dosage', 'frequency', 'duration'].every(
+      ['dosage', 'quantity', 'frequency', 'timing', 'duration', 'instructions'].every(
         (key) => value[key] === undefined || typeof value[key] === 'string',
       ),
   );
+}
+
+const VALID_MEDICATION_SLOTS = new Set<MedicationSlotId>(['morning', 'noon', 'afternoon', 'evening']);
+const DEFAULT_MEDICATION_SLOT_TIMES: Record<MedicationSlotId, string> = {
+  morning: '07:00',
+  noon: '11:30',
+  afternoon: '17:30',
+  evening: '21:00',
+};
+
+function isValidTimeHHmm(value: unknown): value is string {
+  return typeof value === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value.trim());
+}
+
+function sanitizeMedicationScheduleSettings(raw: unknown): MedicationScheduleSettings | undefined {
+  if (!isJsonRecord(raw)) return undefined;
+  const rawTimes = isJsonRecord(raw.slotTimes) ? raw.slotTimes : {};
+  return {
+    reminderEnabled: raw.reminderEnabled !== false,
+    slotTimes: {
+      morning: isValidTimeHHmm(rawTimes.morning) ? rawTimes.morning.trim() : DEFAULT_MEDICATION_SLOT_TIMES.morning,
+      noon: isValidTimeHHmm(rawTimes.noon) ? rawTimes.noon.trim() : DEFAULT_MEDICATION_SLOT_TIMES.noon,
+      afternoon: isValidTimeHHmm(rawTimes.afternoon) ? rawTimes.afternoon.trim() : DEFAULT_MEDICATION_SLOT_TIMES.afternoon,
+      evening: isValidTimeHHmm(rawTimes.evening) ? rawTimes.evening.trim() : DEFAULT_MEDICATION_SLOT_TIMES.evening,
+    },
+    updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt.trim()
+      ? raw.updatedAt
+      : new Date().toISOString(),
+  };
+}
+
+function sanitizeMedicationOverrides(raw: unknown): Record<string, MedicationOverride> | undefined {
+  if (!isJsonRecord(raw)) return undefined;
+  const result: Record<string, MedicationOverride> = {};
+  for (const [key, item] of Object.entries(raw)) {
+    if (!key.trim() || !isJsonRecord(item)) continue;
+    const medicationKey =
+      typeof item.medicationKey === 'string' && item.medicationKey.trim()
+        ? item.medicationKey.trim()
+        : key.trim();
+    const slots = Array.isArray(item.slots)
+      ? Array.from(
+          new Set(
+            item.slots.filter(
+              (slot): slot is MedicationSlotId =>
+                typeof slot === 'string' && VALID_MEDICATION_SLOTS.has(slot as MedicationSlotId),
+            ),
+          ),
+        )
+      : undefined;
+    const startDate =
+      typeof item.startDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(item.startDate.trim())
+        ? item.startDate.trim()
+        : undefined;
+    result[medicationKey] = {
+      medicationKey,
+      ...(typeof item.paused === 'boolean' ? { paused: item.paused } : {}),
+      ...(typeof item.isMaintenance === 'boolean' ? { isMaintenance: item.isMaintenance } : {}),
+      ...(slots && slots.length > 0 ? { slots } : {}),
+      ...(typeof item.dosePerIntake === 'string' && item.dosePerIntake.trim()
+        ? { dosePerIntake: item.dosePerIntake.trim() }
+        : {}),
+      ...(typeof item.instructions === 'string' && item.instructions.trim()
+        ? { instructions: item.instructions.trim() }
+        : {}),
+      ...(startDate ? { startDate } : {}),
+      updatedAt:
+        typeof item.updatedAt === 'string' && item.updatedAt.trim()
+          ? item.updatedAt
+          : new Date().toISOString(),
+    };
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
+export function sanitizeMedicationLogs(
+  raw: unknown,
+  referenceNow = new Date().toISOString(),
+): Record<string, Record<string, MedicationDoseLog>> | undefined {
+  if (!isJsonRecord(raw)) return undefined;
+  const refEpoch = Date.parse(referenceNow);
+  const cutoffEpoch = Number.isFinite(refEpoch) ? refEpoch - 35 * 86400000 : Date.now() - 35 * 86400000;
+  const result: Record<string, Record<string, MedicationDoseLog>> = {};
+  for (const [dateKey, dayRaw] of Object.entries(raw)) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey) || !isJsonRecord(dayRaw)) continue;
+    const dayEpoch = Date.parse(`${dateKey}T12:00:00.000Z`);
+    if (Number.isFinite(dayEpoch) && dayEpoch < cutoffEpoch) continue;
+    const cleanedDay: Record<string, MedicationDoseLog> = {};
+    for (const [doseKey, entry] of Object.entries(dayRaw)) {
+      if (!doseKey.trim() || !isJsonRecord(entry) || typeof entry.taken !== 'boolean') continue;
+      cleanedDay[doseKey] = {
+        taken: entry.taken,
+        ...(typeof entry.takenAt === 'string' && entry.takenAt.trim() ? { takenAt: entry.takenAt } : {}),
+        updatedAt:
+          typeof entry.updatedAt === 'string' && entry.updatedAt.trim()
+            ? entry.updatedAt
+            : entry.takenAt && typeof entry.takenAt === 'string'
+              ? entry.takenAt
+              : new Date().toISOString(),
+      };
+    }
+    if (Object.keys(cleanedDay).length > 0) {
+      result[dateKey] = cleanedDay;
+    }
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
+function mergeMedicationScheduleSettings(
+  current?: MedicationScheduleSettings,
+  incoming?: MedicationScheduleSettings,
+): MedicationScheduleSettings | undefined {
+  const cleanCurrent = sanitizeMedicationScheduleSettings(current);
+  const cleanIncoming = sanitizeMedicationScheduleSettings(incoming);
+  if (!cleanCurrent) return cleanIncoming;
+  if (!cleanIncoming) return cleanCurrent;
+  return isTimestampStrictlyAfter(cleanCurrent.updatedAt, cleanIncoming.updatedAt)
+    ? cleanCurrent
+    : cleanIncoming;
+}
+
+function mergeMedicationOverrides(
+  current?: Record<string, MedicationOverride>,
+  incoming?: Record<string, MedicationOverride>,
+): Record<string, MedicationOverride> | undefined {
+  const cleanCurrent = sanitizeMedicationOverrides(current) || {};
+  const cleanIncoming = sanitizeMedicationOverrides(incoming) || {};
+  const keys = new Set([...Object.keys(cleanCurrent), ...Object.keys(cleanIncoming)]);
+  const merged: Record<string, MedicationOverride> = {};
+  for (const key of keys) {
+    const left = cleanCurrent[key];
+    const right = cleanIncoming[key];
+    if (!left) {
+      merged[key] = right;
+    } else if (!right) {
+      merged[key] = left;
+    } else {
+      merged[key] = isTimestampStrictlyAfter(left.updatedAt, right.updatedAt) ? left : right;
+    }
+  }
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
+function mergeMedicationLogs(
+  current?: Record<string, Record<string, MedicationDoseLog>>,
+  incoming?: Record<string, Record<string, MedicationDoseLog>>,
+  now = new Date().toISOString(),
+): Record<string, Record<string, MedicationDoseLog>> | undefined {
+  const cleanCurrent = sanitizeMedicationLogs(current, now) || {};
+  const cleanIncoming = sanitizeMedicationLogs(incoming, now) || {};
+  const dateKeys = new Set([...Object.keys(cleanCurrent), ...Object.keys(cleanIncoming)]);
+  const merged: Record<string, Record<string, MedicationDoseLog>> = {};
+  for (const dateKey of dateKeys) {
+    const leftDay = cleanCurrent[dateKey] || {};
+    const rightDay = cleanIncoming[dateKey] || {};
+    const doseKeys = new Set([...Object.keys(leftDay), ...Object.keys(rightDay)]);
+    const mergedDay: Record<string, MedicationDoseLog> = {};
+    for (const doseKey of doseKeys) {
+      const left = leftDay[doseKey];
+      const right = rightDay[doseKey];
+      if (!left) {
+        mergedDay[doseKey] = right;
+      } else if (!right) {
+        mergedDay[doseKey] = left;
+      } else {
+        mergedDay[doseKey] = isTimestampStrictlyAfter(left.updatedAt, right.updatedAt) ? left : right;
+      }
+    }
+    if (Object.keys(mergedDay).length > 0) {
+      merged[dateKey] = mergedDay;
+    }
+  }
+  return Object.keys(merged).length > 0 ? merged : undefined;
 }
 
 function isImagingResult(value: unknown): boolean {
@@ -705,6 +882,20 @@ export function mergeHealthProfiles(
     incoming.lastOcrCompletedAt,
   );
 
+  const nextMedicationSettings = mergeMedicationScheduleSettings(
+    current.medicationSettings,
+    incoming.medicationSettings,
+  );
+  const nextMedicationOverrides = mergeMedicationOverrides(
+    current.medicationOverrides,
+    incoming.medicationOverrides,
+  );
+  const nextMedicationLogs = mergeMedicationLogs(
+    current.medicationLogs,
+    incoming.medicationLogs,
+    now,
+  );
+
   const mergedProfile: HealthProfile = {
     schemaVersion: 2,
     member: resolvedMember,
@@ -722,6 +913,9 @@ export function mergeHealthProfiles(
     ...(mergedCycles.length > 0 ? { cycles: mergedCycles } : {}),
     ...(nextCycleSettings ? { cycleSettings: nextCycleSettings } : {}),
     ...(nextCycleSettingsUpdatedAt ? { cycleSettingsUpdatedAt: nextCycleSettingsUpdatedAt } : {}),
+    ...(nextMedicationSettings ? { medicationSettings: nextMedicationSettings } : {}),
+    ...(nextMedicationOverrides ? { medicationOverrides: nextMedicationOverrides } : {}),
+    ...(nextMedicationLogs ? { medicationLogs: nextMedicationLogs } : {}),
     aiAnalysis: nextAiAnalysis,
     aiDeepAnalysis: nextAiDeepAnalysis,
     ...(nextInvalidatedAt ? { aiAnalysisInvalidatedAt: nextInvalidatedAt } : {}),
@@ -2814,6 +3008,15 @@ export function parseHealthProfile(value: unknown, member: FamilyMember): Health
     ...(typeof data.cycleSettingsUpdatedAt === 'string'
       ? { cycleSettingsUpdatedAt: data.cycleSettingsUpdatedAt }
       : {}),
+    ...(sanitizeMedicationScheduleSettings(data.medicationSettings)
+      ? { medicationSettings: sanitizeMedicationScheduleSettings(data.medicationSettings) }
+      : {}),
+    ...(sanitizeMedicationOverrides(data.medicationOverrides)
+      ? { medicationOverrides: sanitizeMedicationOverrides(data.medicationOverrides) }
+      : {}),
+    ...(sanitizeMedicationLogs(data.medicationLogs)
+      ? { medicationLogs: sanitizeMedicationLogs(data.medicationLogs) }
+      : {}),
     aiAnalysis: data.aiAnalysis,
     aiDeepAnalysis: data.aiDeepAnalysis,
     ...(typeof data.aiAnalysisInvalidatedAt === 'string'
@@ -3042,6 +3245,31 @@ export function mergeDuplicateMemberProfiles(
           medicalHistoryUpdatedAt: resolveLatestIsoTimestamp(
             primaryProfile.medicalHistoryUpdatedAt,
             duplicateProfile.medicalHistoryUpdatedAt,
+            now,
+          ),
+        }
+      : {}),
+    ...(mergeMedicationScheduleSettings(primaryProfile.medicationSettings, duplicateProfile.medicationSettings)
+      ? {
+          medicationSettings: mergeMedicationScheduleSettings(
+            primaryProfile.medicationSettings,
+            duplicateProfile.medicationSettings,
+          ),
+        }
+      : {}),
+    ...(mergeMedicationOverrides(primaryProfile.medicationOverrides, duplicateProfile.medicationOverrides)
+      ? {
+          medicationOverrides: mergeMedicationOverrides(
+            primaryProfile.medicationOverrides,
+            duplicateProfile.medicationOverrides,
+          ),
+        }
+      : {}),
+    ...(mergeMedicationLogs(primaryProfile.medicationLogs, duplicateProfile.medicationLogs, now)
+      ? {
+          medicationLogs: mergeMedicationLogs(
+            primaryProfile.medicationLogs,
+            duplicateProfile.medicationLogs,
             now,
           ),
         }

@@ -230,6 +230,31 @@ export interface MenstrualCycleSettings {
   reminderEnabled?: boolean;
 }
 
+export type MedicationSlotId = 'morning' | 'noon' | 'afternoon' | 'evening';
+
+export interface MedicationScheduleSettings {
+  reminderEnabled: boolean;
+  slotTimes: Record<MedicationSlotId, string>; // HH:mm
+  updatedAt: string;
+}
+
+export interface MedicationOverride {
+  medicationKey: string; // `${eventId}::${normalizedName}`
+  paused?: boolean;
+  isMaintenance?: boolean;
+  slots?: MedicationSlotId[];
+  dosePerIntake?: string;
+  instructions?: string;
+  startDate?: string; // YYYY-MM-DD
+  updatedAt: string;
+}
+
+export interface MedicationDoseLog {
+  taken: boolean;
+  takenAt?: string;
+  updatedAt: string;
+}
+
 export interface MenstrualCycleSummary {
   lastPeriodStart?: string;
   currentCycleDay?: number;
@@ -337,6 +362,9 @@ export interface HealthProfile {
   cyclesUpdatedAt?: string;
   cycleSettings?: MenstrualCycleSettings;
   cycleSettingsUpdatedAt?: string;
+  medicationSettings?: MedicationScheduleSettings;
+  medicationOverrides?: Record<string, MedicationOverride>;
+  medicationLogs?: Record<string, Record<string, MedicationDoseLog>>;
   aiDeepAnalysis?: AiDeepAnalysisResult;
   aiAnalysis?: AiAnalysisBlock;
   aiAnalysisInvalidatedAt?: string;

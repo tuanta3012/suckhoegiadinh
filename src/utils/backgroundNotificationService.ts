@@ -385,3 +385,193 @@ export async function scheduleMenstrualNotification(options: {
     console.warn('[NotificationService] Failed to schedule menstrual notification:', error);
   }
 }
+
+const MEDICATION_NOTIFICATION_STORAGE_KEY = 'health_medication_notification_ids_v1';
+const MEDICATION_NOTIFICATION_ID_BASE = 400000000;
+const MEDICATION_LEAD_MINUTES = 15;
+export const MEDICATION_NOTIFICATION_CHANNEL_ID = 'medication_reminder_alert_v1';
+
+export interface MedicationNotificationSlotInput {
+  slotId: 'morning' | 'noon' | 'afternoon' | 'evening';
+  label: string;
+  time: string; // HH:mm
+  allTakenToday: boolean;
+  items: Array<{
+    name: string;
+    dosePerIntake: string;
+    isMaintenance: boolean;
+    startDate?: string;
+    endDate?: string;
+    takenToday: boolean;
+  }>;
+}
+
+export interface MedicationNotificationPlanItem {
+  id: number;
+  title: string;
+  body: string;
+  at: Date;
+}
+
+function formatLocalIsoDate(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function createMedicationNotificationId(value: string, usedIds: Set<number>): number {
+  let hash = 2166136261;
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  let id = MEDICATION_NOTIFICATION_ID_BASE + ((hash >>> 0) % 100000000);
+  while (usedIds.has(id)) id += 1;
+  usedIds.add(id);
+  return id;
+}
+
+export function buildMedicationNotificationPlan(options: {
+  memberId: string;
+  memberName: string;
+  enabled: boolean;
+  slots: MedicationNotificationSlotInput[];
+  now?: Date;
+  horizonDays?: number;
+}): MedicationNotificationPlanItem[] {
+  if (!options.enabled || !options.memberId || options.slots.length === 0) return [];
+  const now = options.now || new Date();
+  const horizonDays = Math.max(1, Math.min(14, options.horizonDays ?? 7));
+  const todayIso = formatLocalIsoDate(now);
+  const plans: MedicationNotificationPlanItem[] = [];
+  const usedIds = new Set<number>();
+
+  for (let offset = 0; offset < horizonDays; offset += 1) {
+    const day = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset);
+    const dayIso = formatLocalIsoDate(day);
+    const isToday = dayIso === todayIso;
+
+    for (const slot of options.slots) {
+      const timeMatch = slot.time.match(/^(\d{2}):(\d{2})$/);
+      if (!timeMatch) continue;
+      const hours = Number(timeMatch[1]);
+      const minutes = Number(timeMatch[2]);
+      const slotAt = new Date(day.getFullYear(), day.getMonth(), day.getDate(), hours, minutes, 0, 0);
+      const at = new Date(slotAt.getTime() - MEDICATION_LEAD_MINUTES * 60 * 1000);
+      if (at.getTime() <= now.getTime()) continue;
+      if (isToday && slot.allTakenToday) continue;
+
+      const dueItems = slot.items.filter((item) => {
+        if (isToday && item.takenToday) return false;
+        if (item.startDate && dayIso < item.startDate) return false;
+        if (item.isMaintenance) return true;
+        return !item.endDate || dayIso <= item.endDate;
+      });
+      if (dueItems.length === 0) continue;
+
+      const id = createMedicationNotificationId(
+        `${options.memberId}:${dayIso}:${slot.slotId}`,
+        usedIds,
+      );
+
+      plans.push({
+        id,
+        title: `Nhắc uống thuốc ${slot.label.toLowerCase()} (${slot.time})`,
+        body: 'Uống thuốc ngay',
+        at,
+      });
+    }
+  }
+
+  return plans.sort((a, b) => a.at.getTime() - b.at.getTime());
+}
+
+async function ensureMedicationNotificationChannel(): Promise<void> {
+  try {
+    if (typeof LocalNotifications.createChannel !== 'function') return;
+    await LocalNotifications.createChannel({
+      id: MEDICATION_NOTIFICATION_CHANNEL_ID,
+      name: 'Nhắc lịch uống thuốc',
+      description: 'Thông báo nhắc uống thuốc trước 15 phút có âm thanh',
+      importance: 4,
+      vibration: true,
+      lights: true,
+    });
+  } catch (error) {
+    console.warn('[NotificationService] Failed to create medication notification channel:', error);
+  }
+}
+
+function readScheduledMedicationNotificationIds(): number[] {
+  try {
+    const raw = localStorage.getItem(MEDICATION_NOTIFICATION_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((id): id is number => Number.isInteger(id) && id >= MEDICATION_NOTIFICATION_ID_BASE)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function scheduleMedicationNotifications(options: {
+  memberId: string;
+  memberName: string;
+  enabled: boolean;
+  slots: MedicationNotificationSlotInput[];
+}): Promise<{ scheduled: number; permissionGranted: boolean }> {
+  if (!Capacitor.isNativePlatform()) return { scheduled: 0, permissionGranted: false };
+
+  const plan = buildMedicationNotificationPlan(options);
+  const previousIds = readScheduledMedicationNotificationIds();
+
+  if (plan.length > 0) {
+    const hasPermission = isPermissionGranted || (await requestNotificationPermission());
+    if (!hasPermission) {
+      try {
+        if (previousIds.length > 0) {
+          await LocalNotifications.cancel({
+            notifications: previousIds.map((id) => ({ id })),
+          });
+        }
+        localStorage.setItem(MEDICATION_NOTIFICATION_STORAGE_KEY, '[]');
+      } catch {
+        // ignore cleanup failures
+      }
+      return { scheduled: 0, permissionGranted: false };
+    }
+  }
+
+  try {
+    if (plan.length > 0) {
+      await ensureMedicationNotificationChannel();
+      await LocalNotifications.schedule({
+        notifications: plan.map(({ id, title, body, at }) => ({
+          id,
+          title,
+          body,
+          schedule: { at, allowWhileIdle: true },
+          channelId: MEDICATION_NOTIFICATION_CHANNEL_ID,
+          smallIcon: 'ic_stat_savings',
+          iconColor: '#06B46F',
+          autoCancel: true,
+        })),
+      });
+    }
+    const nextIds = new Set(plan.map(({ id }) => id));
+    const staleIds = previousIds.filter((id) => !nextIds.has(id));
+    if (staleIds.length > 0) {
+      await LocalNotifications.cancel({
+        notifications: staleIds.map((id) => ({ id })),
+      });
+    }
+    localStorage.setItem(MEDICATION_NOTIFICATION_STORAGE_KEY, JSON.stringify([...nextIds]));
+    return { scheduled: plan.length, permissionGranted: plan.length > 0 || isPermissionGranted };
+  } catch (error) {
+    console.warn('[NotificationService] Failed to schedule medication notifications:', error);
+    return { scheduled: 0, permissionGranted: isPermissionGranted };
+  }
+}
+

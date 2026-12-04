@@ -67,6 +67,7 @@ import { MultiPageCaptureModal } from './MultiPageCaptureModal';
 import { UnresolvedSubjectModal } from './UnresolvedSubjectModal';
 import HealthMetricsChart from './HealthMetricsChart';
 import { MenstrualCycleCard } from './MenstrualCycleCard';
+import { MedicationReminderCard } from './MedicationReminderCard';
 import { buildCycleSummaryForAi, sortCyclesDesc } from '../utils/menstrualCycleService';
 import type {
   FamilyMember,
@@ -75,6 +76,9 @@ import type {
   HealthSource,
   HealthSummary,
   JsonValue,
+  MedicationDoseLog,
+  MedicationOverride,
+  MedicationScheduleSettings,
   MenstrualCycleEntry,
   MenstrualCycleSettings,
 } from '../types';
@@ -147,6 +151,7 @@ import {
   isNarrativeSummaryCurrent,
   removeHealthSource,
   removeHealthSourceContribution,
+  sanitizeMedicationLogs,
   summarizeTimeline,
   updateTimelineEventInProfile,
   upsertDeletionTombstones,
@@ -259,8 +264,14 @@ import {
   updateBatchNotificationComplete,
   requestNotificationPermission,
   scheduleFollowUpNotifications,
+  scheduleMedicationNotifications,
   scheduleMenstrualNotification,
 } from '../utils/backgroundNotificationService';
+import {
+  applyMedicationOverrideUpdate,
+  buildDailyMedicationSchedule,
+  buildDoseKey,
+} from '../utils/medicationReminderService';
 import {
   formatFollowUpConditions,
   getFollowUpRemindersForSignedInMember,
@@ -1213,6 +1224,8 @@ export function HealthDashboard({
   const cycleSaveSeqRef = useRef<Record<string, number>>({});
   const cycleSaveQueueRef = useRef<Record<string, Promise<void>>>({});
   const cycleCalendarSyncTimerRef = useRef<number | null>(null);
+  const medicationSaveSeqRef = useRef<Record<string, number>>({});
+  const medicationSaveQueueRef = useRef<Record<string, Promise<void>>>({});
   const [queueElapsedSeconds, setQueueElapsedSeconds] = useState(0);
   const queueStartedAtRef = useRef<number | null>(null);
   const updateQueueStatus = useCallback((next: { current: number; total: number } | null) => {
@@ -3406,6 +3419,93 @@ export function HealthDashboard({
       })),
     );
   }, [upcomingFollowUps]);
+  const [medicationClockTick, setMedicationClockTick] = useState(0);
+  useEffect(() => {
+    const refreshTick = () => setMedicationClockTick((prev) => prev + 1);
+    const intervalId = window.setInterval(refreshTick, 60_000);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        refreshTick();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, []);
+  const signedInMedicationMember = useMemo(
+    () => findMemberForEmail(members, userEmail) || null,
+    [members, userEmail],
+  );
+  const signedInMedicationProfile = signedInMedicationMember
+    ? profiles[signedInMedicationMember.id] || null
+    : null;
+  const dailyMedicationSchedule = useMemo(() => {
+    void medicationClockTick;
+    return buildDailyMedicationSchedule(signedInMedicationProfile);
+  }, [signedInMedicationProfile, medicationClockTick]);
+  const selectedMedicationSchedule = useMemo(() => {
+    void medicationClockTick;
+    if (!selectedMember || !selectedProfile) return null;
+    if (signedInMedicationMember && selectedMember.id === signedInMedicationMember.id) {
+      return dailyMedicationSchedule;
+    }
+    return buildDailyMedicationSchedule(selectedProfile);
+  }, [
+    selectedMember,
+    selectedProfile,
+    signedInMedicationMember,
+    dailyMedicationSchedule,
+    medicationClockTick,
+  ]);
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    if (!signedInMedicationMember || !signedInMedicationProfile) {
+      void scheduleMedicationNotifications({
+        memberId: '',
+        memberName: '',
+        enabled: false,
+        slots: [],
+      });
+      return;
+    }
+    const todayLogs = signedInMedicationProfile.medicationLogs?.[dailyMedicationSchedule.dateIso] || {};
+    const schedulableMeds = dailyMedicationSchedule.trackedMedications.filter(
+      (med) => !med.isPaused && !med.isExpired,
+    );
+    void scheduleMedicationNotifications({
+      memberId: signedInMedicationMember.id,
+      memberName: signedInMedicationMember.name,
+      enabled: dailyMedicationSchedule.settings.reminderEnabled && schedulableMeds.length > 0,
+      slots: dailyMedicationSchedule.slots.map((slot) => {
+        const slotItems = schedulableMeds
+          .filter((med) => med.effectiveSlots.includes(slot.id))
+          .map((med) => {
+            const doseKey = buildDoseKey(med.medicationKey, slot.id);
+            const doseText =
+              med.override?.dosePerIntake?.trim() ||
+              med.slotDoses[slot.id] ||
+              med.effectiveDosePerIntake;
+            return {
+              name: med.name,
+              dosePerIntake: doseText,
+              isMaintenance: med.isMaintenance,
+              startDate: med.effectiveStartDate,
+              endDate: med.effectiveEndDate,
+              takenToday: Boolean(todayLogs[doseKey]?.taken),
+            };
+          });
+        return {
+          slotId: slot.id,
+          label: slot.label,
+          time: slot.time,
+          allTakenToday: slot.allTaken,
+          items: slotItems,
+        };
+      }),
+    });
+  }, [signedInMedicationMember, signedInMedicationProfile, dailyMedicationSchedule]);
   const totalTimelineEvents = useMemo(() => {
     return Object.values(profiles).reduce((sum, p) => sum + (p?.timeline?.length || 0), 0);
   }, [profiles]);
@@ -8755,6 +8855,111 @@ export function HealthDashboard({
     await persistTask;
   }
 
+  async function persistMedicationProfileUpdate(
+    memberId: string,
+    buildNextProfile: (currentProfile: HealthProfile, nowIso: string) => HealthProfile,
+  ) {
+    const member = members.find((m) => m.id === memberId);
+    const profile = profilesRef.current[memberId] || profiles[memberId];
+    if (!member || !profile) return;
+
+    const now = new Date().toISOString();
+    const updatedProfile = buildNextProfile(profile, now);
+
+    const nextSeq = (medicationSaveSeqRef.current[memberId] || 0) + 1;
+    medicationSaveSeqRef.current[memberId] = nextSeq;
+    const optimisticProfiles = { ...profilesRef.current, [memberId]: updatedProfile };
+    profilesRef.current = optimisticProfiles;
+    setProfiles(optimisticProfiles);
+
+    const previousSave = medicationSaveQueueRef.current[memberId] || Promise.resolve();
+    const persistTask = previousSave
+      .catch(() => undefined)
+      .then(async () => {
+        try {
+          const saved = await saveHealthProfile(member.profileFileId, updatedProfile);
+          if (medicationSaveSeqRef.current[memberId] === nextSeq) {
+            const latestProfiles = { ...profilesRef.current, [memberId]: saved };
+            profilesRef.current = latestProfiles;
+            setProfiles(latestProfiles);
+          }
+        } catch (error) {
+          console.error('[MedicationReminder] Lỗi lưu lịch uống thuốc:', error);
+          if (medicationSaveSeqRef.current[memberId] === nextSeq) {
+            const rollbackProfiles = { ...profilesRef.current, [memberId]: profile };
+            profilesRef.current = rollbackProfiles;
+            setProfiles(rollbackProfiles);
+          }
+        }
+      });
+    medicationSaveQueueRef.current[memberId] = persistTask;
+    await persistTask;
+  }
+
+  async function handleToggleMedicationDose(
+    memberId: string,
+    dateIso: string,
+    doseKey: string,
+    nextTaken: boolean,
+  ) {
+    await persistMedicationProfileUpdate(memberId, (currentProfile, nowIso) => {
+      const currentDayLogs = currentProfile.medicationLogs?.[dateIso] || {};
+      const nextEntry: MedicationDoseLog = {
+        taken: nextTaken,
+        ...(nextTaken ? { takenAt: nowIso } : {}),
+        updatedAt: nowIso,
+      };
+      const rawNextLogs: Record<string, Record<string, MedicationDoseLog>> = {
+        ...(currentProfile.medicationLogs || {}),
+        [dateIso]: {
+          ...currentDayLogs,
+          [doseKey]: nextEntry,
+        },
+      };
+      const prunedLogs = sanitizeMedicationLogs(rawNextLogs, nowIso);
+      const { medicationLogs: _oldLogs, ...restProfile } = currentProfile;
+      return {
+        ...restProfile,
+        ...(prunedLogs ? { medicationLogs: prunedLogs } : {}),
+        updatedAt: nowIso,
+      };
+    });
+  }
+
+  async function handleSaveMedicationSettings(
+    memberId: string,
+    nextSettings: MedicationScheduleSettings,
+  ) {
+    await persistMedicationProfileUpdate(memberId, (currentProfile, nowIso) => ({
+      ...currentProfile,
+      medicationSettings: {
+        ...nextSettings,
+        updatedAt: nowIso,
+      },
+      updatedAt: nowIso,
+    }));
+  }
+
+  async function handleSaveMedicationOverride(
+    memberId: string,
+    medicationKey: string,
+    nextOverride: MedicationOverride,
+    syncPrescriptionStartDate?: { eventId: string; startDate: string },
+  ) {
+    await persistMedicationProfileUpdate(memberId, (currentProfile, nowIso) => ({
+      ...currentProfile,
+      medicationOverrides: applyMedicationOverrideUpdate({
+        currentOverrides: currentProfile.medicationOverrides,
+        timeline: currentProfile.timeline,
+        medicationKey,
+        nextOverride,
+        syncPrescriptionStartDate,
+        nowIso,
+      }),
+      updatedAt: nowIso,
+    }));
+  }
+
   const handleRootTouchStart = (event: React.TouchEvent<HTMLDivElement>) => {
     if (event.touches.length !== 1) {
       swipeTouchStartRef.current = null;
@@ -9419,6 +9624,42 @@ export function HealthDashboard({
                 )}
                 {selectedProfile && (
                   <div className="space-y-5">
+                    {/* Daily Medication Reminder & Checklist for the selected member */}
+                    {selectedMember &&
+                      selectedMedicationSchedule &&
+                      selectedMedicationSchedule.trackedMedications.length > 0 && (
+                        <MedicationReminderCard
+                          member={selectedMember}
+                          schedule={selectedMedicationSchedule}
+                          isSignedInMember={Boolean(
+                            signedInMedicationMember &&
+                              selectedMember.id === signedInMedicationMember.id,
+                          )}
+                          onToggleDose={(doseKey, nextTaken) => {
+                            void handleToggleMedicationDose(
+                              selectedMember.id,
+                              selectedMedicationSchedule.dateIso,
+                              doseKey,
+                              nextTaken,
+                            );
+                          }}
+                          onSaveSettings={(nextSettings) => {
+                            void handleSaveMedicationSettings(selectedMember.id, nextSettings);
+                          }}
+                          onSaveOverride={(
+                            medicationKey,
+                            nextOverride,
+                            syncPrescriptionStartDate,
+                          ) => {
+                            void handleSaveMedicationOverride(
+                              selectedMember.id,
+                              medicationKey,
+                              nextOverride,
+                              syncPrescriptionStartDate,
+                            );
+                          }}
+                        />
+                      )}
                     <AiDeepAnalysisCard
                       memberName={selectedMember?.name || 'Thành viên'}
                       analysis={selectedProfile.aiDeepAnalysis}

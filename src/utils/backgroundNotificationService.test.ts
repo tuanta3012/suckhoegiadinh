@@ -19,6 +19,7 @@ import {
   buildBatchCompleteNotificationContent,
   buildBatchProgressNotificationContent,
   buildFollowUpNotificationPlan,
+  buildMedicationNotificationPlan,
 } from './backgroundNotificationService';
 
 describe('buildBatchProgressNotificationContent', () => {
@@ -150,4 +151,131 @@ describe('buildBatchCompleteNotificationContent', () => {
     });
   });
 });
+
+describe('buildMedicationNotificationPlan', () => {
+  it('plans 7-day grouped reminders 15 minutes before each slot, skipping past slots, completed-today slots, postponed starts, and expired meds', () => {
+    const now = new Date(2026, 11, 4, 11, 20, 0); // 2026-12-04 11:20 (noon 11:30 - 15m = 11:15 already passed)
+    const plan = buildMedicationNotificationPlan({
+      memberId: 'member-1',
+      memberName: 'Tuấn',
+      enabled: true,
+      now,
+      horizonDays: 3,
+      slots: [
+        {
+          slotId: 'morning',
+          label: 'Sáng',
+          time: '07:00', // fires 06:45 -> already passed today
+          allTakenToday: false,
+          items: [
+            {
+              name: 'Losartan 50mg',
+              dosePerIntake: '1 viên',
+              isMaintenance: true,
+              takenToday: false,
+            },
+          ],
+        },
+        {
+          slotId: 'noon',
+          label: 'Trưa',
+          time: '11:30', // fires 11:15 -> already passed at 11:20
+          allTakenToday: false,
+          items: [
+            {
+              name: 'Vitamin D3',
+              dosePerIntake: '1 viên',
+              isMaintenance: false,
+              startDate: '2026-12-05', // delayed start tomorrow
+              endDate: '2026-12-05', // valid on 12-05 only
+              takenToday: false,
+            },
+          ],
+        },
+        {
+          slotId: 'evening',
+          label: 'Tối',
+          time: '21:00', // fires 20:45
+          allTakenToday: false,
+          items: [
+            {
+              name: 'Atorvastatin 20mg',
+              dosePerIntake: '1 viên',
+              isMaintenance: true,
+              takenToday: false,
+            },
+          ],
+        },
+      ],
+    });
+
+    // Day 0 (2026-12-04): morning & noon passed -> only evening at 20:45
+    // Day 1 (2026-12-05): morning (06:45), noon (11:15 - Vitamin D3 starts & ends 12-05), evening (20:45)
+    // Day 2 (2026-12-06): morning (06:45), evening (20:45) (Vitamin D3 expired after 12-05)
+    expect(plan).toHaveLength(6);
+    expect(plan[0].title).toBe('Nhắc uống thuốc tối (21:00)');
+    expect(plan[0].body).toBe('Uống thuốc ngay');
+    expect(plan[0].at).toEqual(new Date(2026, 11, 4, 20, 45, 0));
+    expect(plan.some((item) => item.at.getDate() === 5 && item.title.includes('trưa'))).toBe(true);
+    expect(plan.some((item) => item.at.getDate() === 6 && item.title.includes('trưa'))).toBe(false);
+    expect(new Set(plan.map((item) => item.id)).size).toBe(6);
+  });
+
+  it('skips today slot when allTakenToday is true while keeping future days', () => {
+    const now = new Date(2026, 11, 4, 6, 0, 0);
+    const plan = buildMedicationNotificationPlan({
+      memberId: 'member-1',
+      memberName: 'Tuấn',
+      enabled: true,
+      now,
+      horizonDays: 2,
+      slots: [
+        {
+          slotId: 'morning',
+          label: 'Sáng',
+          time: '07:00',
+          allTakenToday: true,
+          items: [
+            {
+              name: 'Losartan 50mg',
+              dosePerIntake: '1 viên',
+              isMaintenance: true,
+              takenToday: true,
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(plan).toHaveLength(1);
+    expect(plan[0].at).toEqual(new Date(2026, 11, 5, 6, 45, 0));
+    expect(plan[0].body).toBe('Uống thuốc ngay');
+  });
+
+  it('returns empty plan when reminder is disabled', () => {
+    const plan = buildMedicationNotificationPlan({
+      memberId: 'member-1',
+      memberName: 'Tuấn',
+      enabled: false,
+      slots: [
+        {
+          slotId: 'evening',
+          label: 'Tối',
+          time: '21:00',
+          allTakenToday: false,
+          items: [
+            {
+              name: 'Atorvastatin',
+              dosePerIntake: '1 viên',
+              isMaintenance: true,
+              takenToday: false,
+            },
+          ],
+        },
+      ],
+    });
+    expect(plan).toEqual([]);
+  });
+});
+
 
