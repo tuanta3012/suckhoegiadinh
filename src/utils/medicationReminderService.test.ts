@@ -10,6 +10,7 @@ import {
   formatCompactMedicationName,
   formatPrescriptionTreatmentTitle,
   groupTrackedMedicationsByPrescription,
+  hasVisibleMedicationSchedule,
   isSlotWithinPreWindow,
   parseDoseVisualSpec,
   parseDurationDaysFromText,
@@ -461,5 +462,47 @@ describe('medicationReminderService', () => {
     expect(parseMealTimingType('Trong bữa ăn')).toBe('during');
     expect(parseMealTimingType('Uống với nhiều nước')).toBeUndefined();
   });
+
+  it('auto-hides the medication reminder card when no active or upcoming doses remain', () => {
+    const expiredEvt = createPrescriptionEvent({
+      id: 'evt-done',
+      date: '2026-11-20',
+      medications: [{ name: 'Paracetamol 500mg', frequency: 'Sáng 1 viên', duration: '5 ngày' }],
+    });
+    const activeEvt = createPrescriptionEvent({
+      id: 'evt-now',
+      date: '2026-12-03',
+      medications: [{ name: 'Vitamin C', frequency: 'Sáng 1 viên', duration: '5 ngày' }],
+    });
+
+    const expiredSchedule = buildDailyMedicationSchedule(
+      { timeline: [expiredEvt] },
+      { todayIso: '2026-12-04', nowHHmm: '08:00' },
+    );
+    expect(hasVisibleMedicationSchedule(expiredSchedule)).toBe(false);
+
+    const activeSchedule = buildDailyMedicationSchedule(
+      { timeline: [activeEvt] },
+      { todayIso: '2026-12-04', nowHHmm: '08:00' },
+    );
+    expect(hasVisibleMedicationSchedule(activeSchedule)).toBe(true);
+
+    const pausedKey = buildMedicationKey('evt-now', 'Vitamin C');
+    const pausedSchedule = buildDailyMedicationSchedule(
+      {
+        timeline: [activeEvt],
+        medicationOverrides: {
+          [pausedKey]: {
+            medicationKey: pausedKey,
+            paused: true,
+            updatedAt: '2026-12-04T07:00:00.000Z',
+          },
+        },
+      },
+      { todayIso: '2026-12-04', nowHHmm: '08:00' },
+    );
+    expect(hasVisibleMedicationSchedule(pausedSchedule)).toBe(false);
+  });
 });
+
 

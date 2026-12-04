@@ -269,6 +269,7 @@ import {
   applyMedicationOverrideUpdate,
   buildDailyMedicationSchedule,
   buildDoseKey,
+  hasVisibleMedicationSchedule,
 } from '../utils/medicationReminderService';
 import {
   buildFollowUpDismissKey,
@@ -9630,10 +9631,10 @@ export function HealthDashboard({
                 )}
                 {selectedProfile && (
                   <div className="space-y-5">
-                    {/* Daily Medication Reminder & Checklist for the selected member */}
+                    {/* Daily Medication Reminder list for the selected member */}
                     {selectedMember &&
                       selectedMedicationSchedule &&
-                      selectedMedicationSchedule.trackedMedications.length > 0 && (
+                      hasVisibleMedicationSchedule(selectedMedicationSchedule) && (
                         <MedicationReminderCard
                           member={selectedMember}
                           schedule={selectedMedicationSchedule}

@@ -827,6 +827,16 @@ export function buildDailyMedicationSchedule(
   };
 }
 
+export function hasVisibleMedicationSchedule(
+  schedule: DailyMedicationSchedule | null | undefined,
+): boolean {
+  if (!schedule) return false;
+  if (schedule.totalDoses > 0 || schedule.activeMedications.length > 0) {
+    return true;
+  }
+  return schedule.trackedMedications.some((item) => item.isUpcoming && !item.isPaused);
+}
+
 function parseHHmmToMinutes(value: string): number | undefined {
   const match = value.match(/^(\d{2}):(\d{2})$/);
   if (!match) return undefined;

@@ -26,6 +26,7 @@ import {
   MEDICATION_SLOTS,
   formatCompactMedicationName,
   groupTrackedMedicationsByPrescription,
+  hasVisibleMedicationSchedule,
   parseDoseVisualSpec,
   parseMealTimingType,
   type DailyMedicationSchedule,
@@ -372,7 +373,7 @@ export function MedicationReminderCard({
     [schedule.trackedMedications],
   );
 
-  if (schedule.trackedMedications.length === 0) {
+  if (!hasVisibleMedicationSchedule(schedule)) {
     return null;
   }
 
@@ -473,7 +474,7 @@ export function MedicationReminderCard({
                 ? `${schedule.activeMedications.length} thuốc`
                 : earliestUpcomingStart
                   ? `Từ ${formatDateVN(earliestUpcomingStart).slice(0, 5)}`
-                  : 'Tạm ngưng'}{' '}
+                  : `${schedule.activeMedications.length} thuốc`}{' '}
               · {member.name}
             </span>
           </div>
@@ -488,13 +489,11 @@ export function MedicationReminderCard({
           </button>
         </div>
 
-        {/* Active 4-Slot Schedule or Compact Upcoming / Paused Row */}
-        {nonEmptySlots.length === 0 ? (
+        {/* Active 4-Slot Schedule or Compact Upcoming Start Row */}
+        {nonEmptySlots.length === 0 && earliestUpcomingStart ? (
           <div className="pt-1.5 border-t border-slate-100 flex items-center justify-between gap-2 text-xs text-slate-500">
             <span className="truncate">
-              {earliestUpcomingStart
-                ? `Đơn thuốc sẽ bắt đầu từ ${formatDateVN(earliestUpcomingStart)}.`
-                : 'Các thuốc hiện đang tạm ngưng.'}
+              Đơn thuốc sẽ bắt đầu từ {formatDateVN(earliestUpcomingStart)}.
             </span>
             <button
               type="button"
