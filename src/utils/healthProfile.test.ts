@@ -1699,6 +1699,31 @@ describe('health profile', () => {
     expect(acknowledgedProfile.timeline[0].reviewedAt).toBe('2026-07-03T10:00:00.000Z');
   });
 
+  it('extracts vitals review alerts including weightKg, bloodPressure, temperatureC, spo2Percent, and respiratoryRate', () => {
+    const vitalsFlaggedEvent: HealthEvent = {
+      ...event,
+      needsReview: true,
+      reviewNote:
+        'Sinh hiệu weightKg trong nguồn document_d7f900f4-0e2a-4949-9625-6e72011c77e6.pdf (160) khác giá trị đã trích xuất (60.3); cần đối chiếu. Sinh hiệu bloodPressure trong nguồn kham.pdf (136/84) khác giá trị đã trích xuất (120/80); cần đối chiếu. Sinh hiệu temperatureC trong nguồn vien.pdf (38.5) khác giá trị đã trích xuất (36.8); cần đối chiếu.',
+      physicalExam: {
+        weight_kg: 60.3,
+        bp_mmHg: '120/80',
+        temperature_c: 36.8,
+      },
+    };
+
+    const alerts = extractEventReviewAlerts(vitalsFlaggedEvent);
+    expect(alerts.hasAnyAlert).toBe(true);
+    expect(alerts.hasPhysicalAlert).toBe(true);
+    expect(alerts.hasAdminOrPhysicalAlert).toBe(true);
+    expect(alerts.weightReason).toContain('Sinh hiệu weightKg');
+    expect(alerts.weightReason).toContain('160');
+    expect(alerts.weightReason).toContain('60.3');
+    expect(alerts.bpReason).toContain('Sinh hiệu bloodPressure');
+    expect(alerts.temperatureReason).toContain('Sinh hiệu temperatureC');
+    expect(alerts.generalReasons).toEqual([]);
+  });
+
   it('repairs split-recoverable legacy collisions and flags overwritten eAG-as-Glucose and missing-RBC-with-NRBC until reviewed', () => {
     const owner: FamilyMember = {
       ...member,

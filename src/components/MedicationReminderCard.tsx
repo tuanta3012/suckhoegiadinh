@@ -490,22 +490,24 @@ export function MedicationReminderCard({
         </div>
 
         {/* Active 4-Slot Schedule or Compact Upcoming Start Row */}
-        {nonEmptySlots.length === 0 && earliestUpcomingStart ? (
-          <div className="pt-1.5 border-t border-slate-100 flex items-center justify-between gap-2 text-xs text-slate-500">
-            <span className="truncate">
-              Đơn thuốc sẽ bắt đầu từ {formatDateVN(earliestUpcomingStart)}.
-            </span>
-            <button
-              type="button"
-              onClick={() => {
-                setManagerTab('meds');
-                setIsManagerOpen(true);
-              }}
-              className="min-h-[36px] px-2.5 -mr-1 rounded-lg text-emerald-700 hover:bg-emerald-50 text-xs font-bold whitespace-nowrap shrink-0 transition-colors cursor-pointer"
-            >
-              Mở quản lý
-            </button>
-          </div>
+        {nonEmptySlots.length === 0 ? (
+          earliestUpcomingStart ? (
+            <div className="pt-1.5 border-t border-slate-100 flex items-center justify-between gap-2 text-xs text-slate-500">
+              <span className="truncate">
+                Đơn thuốc sẽ bắt đầu từ {formatDateVN(earliestUpcomingStart)}.
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setManagerTab('meds');
+                  setIsManagerOpen(true);
+                }}
+                className="min-h-[36px] px-2.5 -mr-1 rounded-lg text-emerald-700 hover:bg-emerald-50 text-xs font-bold whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+              >
+                Mở quản lý
+              </button>
+            </div>
+          ) : null
         ) : (
           <>
             <div className="divide-y divide-slate-100 border-t border-slate-100">

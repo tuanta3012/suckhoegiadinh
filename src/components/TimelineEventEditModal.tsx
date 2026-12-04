@@ -50,11 +50,17 @@ interface EditableMedicationRow {
 
 export interface EventReviewAlerts {
   hasAnyAlert: boolean;
+  patientNameReason?: string;
   birthDateReason?: string;
   genderReason?: string;
   weightReason?: string;
   heightReason?: string;
   bmiReason?: string;
+  bpReason?: string;
+  pulseReason?: string;
+  temperatureReason?: string;
+  spo2Reason?: string;
+  respiratoryRateReason?: string;
   generalReasons: string[];
   hasAdminAlert: boolean;
   hasPhysicalAlert: boolean;
@@ -119,11 +125,17 @@ export function extractEventReviewAlerts(event: HealthEvent): EventReviewAlerts 
     ),
   );
 
+  let patientNameReason: string | undefined;
   let birthDateReason: string | undefined;
   let genderReason: string | undefined;
   let weightReason: string | undefined;
   let heightReason: string | undefined;
   let bmiReason: string | undefined;
+  let bpReason: string | undefined;
+  let pulseReason: string | undefined;
+  let temperatureReason: string | undefined;
+  let spo2Reason: string | undefined;
+  let respiratoryRateReason: string | undefined;
   const generalReasons: string[] = [];
 
   const metricPrefixes = (event.metrics || [])
@@ -132,16 +144,66 @@ export function extractEventReviewAlerts(event: HealthEvent): EventReviewAlerts 
     .map((name) => `${name}:`);
 
   for (const seg of combinedSegments) {
-    if (/^(?:năm sinh|ngày sinh) trên phiếu/i.test(seg)) {
-      birthDateReason = birthDateReason ? `${birthDateReason} ${seg}` : seg;
-    } else if (/^giới tính trên phiếu/i.test(seg)) {
-      genderReason = genderReason ? `${genderReason} ${seg}` : seg;
-    } else if (/^bmi\b/i.test(seg) || /bmi ghi nhận/i.test(seg)) {
-      bmiReason = bmiReason ? `${bmiReason} ${seg}` : seg;
-    } else if (/^cân nặng\b/i.test(seg)) {
-      weightReason = weightReason ? `${weightReason} ${seg}` : seg;
-    } else if (/^chiều cao\b/i.test(seg)) {
-      heightReason = heightReason ? `${heightReason} ${seg}` : seg;
+    if (
+      /^(?:năm sinh|ngày sinh) trên phiếu/i.test(seg) ||
+      (/(?:năm sinh|ngày sinh|birthdate)/i.test(seg) &&
+        /(?:trên phiếu|khác|lệch|hồ sơ|thành viên|đối chiếu)/i.test(seg))
+    ) {
+      birthDateReason = birthDateReason ? `${birthDateReason}; ${seg}` : seg;
+    } else if (
+      /^giới tính trên phiếu/i.test(seg) ||
+      (/(?:giới tính|gender)/i.test(seg) &&
+        /(?:trên phiếu|khác|lệch|hồ sơ|thành viên|đối chiếu)/i.test(seg))
+    ) {
+      genderReason = genderReason ? `${genderReason}; ${seg}` : seg;
+    } else if (
+      /^họ tên trên phiếu/i.test(seg) ||
+      (/(?:họ tên|tên bệnh nhân|patientname)/i.test(seg) &&
+        /(?:trên phiếu|khác|lệch|hồ sơ|thành viên|đối chiếu)/i.test(seg))
+    ) {
+      patientNameReason = patientNameReason ? `${patientNameReason}; ${seg}` : seg;
+    } else if (
+      /(?:sinh hiệu\s+bmi|^bmi\b|bmi ghi nhận|bmi.*(?:khác|lệch|đối chiếu))/i.test(seg)
+    ) {
+      bmiReason = bmiReason ? `${bmiReason}; ${seg}` : seg;
+    } else if (
+      /(?:sinh hiệu\s+weightkg|weightkg|^cân nặng\b|cân nặng\s*\(|cân nặng.*(?:khác|lệch|đối chiếu))/i.test(
+        seg,
+      )
+    ) {
+      weightReason = weightReason ? `${weightReason}; ${seg}` : seg;
+    } else if (
+      /(?:sinh hiệu\s+heightcm|heightcm|^chiều cao\b|chiều cao\s*\(|chiều cao.*(?:khác|lệch|đối chiếu))/i.test(
+        seg,
+      )
+    ) {
+      heightReason = heightReason ? `${heightReason}; ${seg}` : seg;
+    } else if (
+      /(?:sinh hiệu\s+bloodpressure|bloodpressure|^huyết áp\b|huyết áp\s*\(|huyết áp.*(?:khác|lệch|đối chiếu))/i.test(
+        seg,
+      )
+    ) {
+      bpReason = bpReason ? `${bpReason}; ${seg}` : seg;
+    } else if (
+      /(?:sinh hiệu\s+pulsebpm|pulsebpm|^mạch\b|mạch\s*\(|^nhịp tim\b|nhịp tim.*(?:khác|lệch|đối chiếu))/i.test(
+        seg,
+      )
+    ) {
+      pulseReason = pulseReason ? `${pulseReason}; ${seg}` : seg;
+    } else if (
+      /(?:sinh hiệu\s+temperaturec|temperaturec|^nhiệt độ\b|^thân nhiệt\b|nhiệt độ.*(?:khác|lệch|đối chiếu)|thân nhiệt.*(?:khác|lệch|đối chiếu))/i.test(
+        seg,
+      )
+    ) {
+      temperatureReason = temperatureReason ? `${temperatureReason}; ${seg}` : seg;
+    } else if (/(?:sinh hiệu\s+spo2percent|spo2percent|\bspo2\b)/i.test(seg)) {
+      spo2Reason = spo2Reason ? `${spo2Reason}; ${seg}` : seg;
+    } else if (
+      /(?:sinh hiệu\s+respiratoryratepermin|respiratoryratepermin|^nhịp thở\b|nhịp thở\s*\(|nhịp thở.*(?:khác|lệch|đối chiếu))/i.test(
+        seg,
+      )
+    ) {
+      respiratoryRateReason = respiratoryRateReason ? `${respiratoryRateReason}; ${seg}` : seg;
     } else if (
       metricPrefixes.some((prefix) => seg.toLowerCase().startsWith(prefix)) &&
       (event.metrics || []).some((m) => m.needsReview || m.reviewNote)
@@ -157,9 +219,17 @@ export function extractEventReviewAlerts(event: HealthEvent): EventReviewAlerts 
     (m) => Boolean(m.needsReview || findMetricInlineNote(event, m)),
   ).length;
 
-  const hasAdminAlert = Boolean(birthDateReason || genderReason);
+  const hasAdminAlert = Boolean(patientNameReason || birthDateReason || genderReason);
   const hasPhysicalAlert = Boolean(
-    weightReason || heightReason || bmiReason || event.physicalExam?.needsReview,
+    weightReason ||
+      heightReason ||
+      bmiReason ||
+      bpReason ||
+      pulseReason ||
+      temperatureReason ||
+      spo2Reason ||
+      respiratoryRateReason ||
+      event.physicalExam?.needsReview,
   );
   const hasAdminOrPhysicalAlert = hasAdminAlert || hasPhysicalAlert;
   const hasAnyAlert = Boolean(
@@ -171,11 +241,17 @@ export function extractEventReviewAlerts(event: HealthEvent): EventReviewAlerts 
 
   return {
     hasAnyAlert,
+    patientNameReason,
     birthDateReason,
     genderReason,
     weightReason,
     heightReason,
     bmiReason,
+    bpReason,
+    pulseReason,
+    temperatureReason,
+    spo2Reason,
+    respiratoryRateReason,
     generalReasons,
     hasAdminAlert,
     hasPhysicalAlert,
@@ -200,10 +276,14 @@ export function TimelineEventEditModal({
   const [facility, setFacility] = useState(event.facility || '');
   const [doctorName, setDoctorName] = useState(event.doctorName || '');
 
-  // Thông tin hành chính & Thể lực (cho phép sửa trực tiếp các trường có cảnh báo)
-  const [showAdminAndVitals, setShowAdminAndVitals] = useState<boolean>(
-    reviewAlerts.hasAdminOrPhysicalAlert,
-  );
+  // Thông tin hành chính & Chỉ số sinh hiệu (tự động mở khi có bất kỳ cảnh báo nào cần đối chiếu)
+  const [showAdminAndVitals, setShowAdminAndVitals] = useState<boolean>(() => {
+    return (
+      reviewAlerts.hasAdminOrPhysicalAlert ||
+      reviewAlerts.hasAnyAlert ||
+      Boolean(event.needsReview)
+    );
+  });
   const [patientName, setPatientName] = useState(
     event.patientName || event.patientInfo?.name || '',
   );
@@ -222,16 +302,46 @@ export function TimelineEventEditModal({
     return typeof val === 'number' && Number.isFinite(val) ? String(val) : '';
   });
   const [bmi, setBmi] = useState(() => {
-    const val = event.physicalExam?.bmi;
+    const val = event.physicalExam?.bmi ?? event.vitals?.bmi;
     return typeof val === 'number' && Number.isFinite(val) ? String(val) : '';
   });
   const [bpMmHg, setBpMmHg] = useState(
     event.physicalExam?.bp_mmHg || event.vitals?.bloodPressure || '',
   );
   const [pulseBpm, setPulseBpm] = useState(() => {
-    const val = event.physicalExam?.pulse_bpm;
+    const val = event.physicalExam?.pulse_bpm ?? event.vitals?.pulseBpm;
     return typeof val === 'number' && Number.isFinite(val) ? String(val) : '';
   });
+  const [temperatureC, setTemperatureC] = useState(() => {
+    const val = event.physicalExam?.temperature_c ?? event.vitals?.temperatureC;
+    return typeof val === 'number' && Number.isFinite(val) ? String(val) : '';
+  });
+  const [spo2Percent, setSpo2Percent] = useState(() => {
+    const val = event.physicalExam?.spo2_percent ?? event.vitals?.spo2Percent;
+    return typeof val === 'number' && Number.isFinite(val) ? String(val) : '';
+  });
+  const [respiratoryRatePerMin, setRespiratoryRatePerMin] = useState(() => {
+    const val =
+      event.physicalExam?.respiratory_rate_per_min ?? event.vitals?.respiratoryRatePerMin;
+    return typeof val === 'number' && Number.isFinite(val) ? String(val) : '';
+  });
+
+  const displayAlertItems = useMemo(() => {
+    const list: string[] = [];
+    if (reviewAlerts.patientNameReason) list.push(reviewAlerts.patientNameReason);
+    if (reviewAlerts.birthDateReason) list.push(reviewAlerts.birthDateReason);
+    if (reviewAlerts.genderReason) list.push(reviewAlerts.genderReason);
+    if (reviewAlerts.heightReason) list.push(reviewAlerts.heightReason);
+    if (reviewAlerts.weightReason) list.push(reviewAlerts.weightReason);
+    if (reviewAlerts.bmiReason) list.push(reviewAlerts.bmiReason);
+    if (reviewAlerts.bpReason) list.push(reviewAlerts.bpReason);
+    if (reviewAlerts.pulseReason) list.push(reviewAlerts.pulseReason);
+    if (reviewAlerts.temperatureReason) list.push(reviewAlerts.temperatureReason);
+    if (reviewAlerts.spo2Reason) list.push(reviewAlerts.spo2Reason);
+    if (reviewAlerts.respiratoryRateReason) list.push(reviewAlerts.respiratoryRateReason);
+    list.push(...reviewAlerts.generalReasons);
+    return Array.from(new Set(list));
+  }, [reviewAlerts]);
 
   const [diagnoses, setDiagnoses] = useState<string[]>(
     event.diagnoses && event.diagnoses.length > 0 ? [...event.diagnoses] : [],
@@ -370,6 +480,9 @@ export function TimelineEventEditModal({
     const nextBmi = parseOptionalPositiveNumber(bmi);
     const nextBp = bpMmHg.trim() || undefined;
     const nextPulseBpm = parseOptionalPositiveNumber(pulseBpm);
+    const nextTemperatureC = parseOptionalPositiveNumber(temperatureC);
+    const nextSpo2Percent = parseOptionalPositiveNumber(spo2Percent);
+    const nextRespiratoryRatePerMin = parseOptionalPositiveNumber(respiratoryRatePerMin);
 
     const nextPhysicalExamCandidate: PhysicalExam = {
       ...(nextHeightCm !== undefined ? { height_cm: nextHeightCm } : {}),
@@ -377,14 +490,10 @@ export function TimelineEventEditModal({
       ...(nextBmi !== undefined ? { bmi: nextBmi } : {}),
       ...(nextBp ? { bp_mmHg: nextBp } : {}),
       ...(nextPulseBpm !== undefined ? { pulse_bpm: nextPulseBpm } : {}),
-      ...(event.physicalExam?.temperature_c !== undefined
-        ? { temperature_c: event.physicalExam.temperature_c }
-        : {}),
-      ...(event.physicalExam?.spo2_percent !== undefined
-        ? { spo2_percent: event.physicalExam.spo2_percent }
-        : {}),
-      ...(event.physicalExam?.respiratory_rate_per_min !== undefined
-        ? { respiratory_rate_per_min: event.physicalExam.respiratory_rate_per_min }
+      ...(nextTemperatureC !== undefined ? { temperature_c: nextTemperatureC } : {}),
+      ...(nextSpo2Percent !== undefined ? { spo2_percent: nextSpo2Percent } : {}),
+      ...(nextRespiratoryRatePerMin !== undefined
+        ? { respiratory_rate_per_min: nextRespiratoryRatePerMin }
         : {}),
       ...(event.physicalExam?.classification
         ? { classification: event.physicalExam.classification }
@@ -397,24 +506,22 @@ export function TimelineEventEditModal({
       nextBp ||
         nextHeightCm !== undefined ||
         nextWeightKg !== undefined ||
-        event.vitals?.pulseBpm != null ||
-        event.vitals?.bmi != null ||
-        event.vitals?.temperatureC != null ||
-        event.vitals?.spo2Percent != null ||
-        event.vitals?.respiratoryRatePerMin != null,
+        nextBmi !== undefined ||
+        nextPulseBpm !== undefined ||
+        nextTemperatureC !== undefined ||
+        nextSpo2Percent !== undefined ||
+        nextRespiratoryRatePerMin !== undefined,
     );
     const nextVitals: VitalsSnapshot | undefined = hasAnyVital
       ? {
           bloodPressure: nextBp ?? null,
           heightCm: nextHeightCm ?? null,
           weightKg: nextWeightKg ?? null,
-          ...(event.vitals?.pulseBpm != null ? { pulseBpm: event.vitals.pulseBpm } : {}),
-          ...(event.vitals?.bmi != null ? { bmi: event.vitals.bmi } : {}),
-          ...(event.vitals?.temperatureC != null ? { temperatureC: event.vitals.temperatureC } : {}),
-          ...(event.vitals?.spo2Percent != null ? { spo2Percent: event.vitals.spo2Percent } : {}),
-          ...(event.vitals?.respiratoryRatePerMin != null
-            ? { respiratoryRatePerMin: event.vitals.respiratoryRatePerMin }
-            : {}),
+          pulseBpm: nextPulseBpm ?? null,
+          bmi: nextBmi ?? null,
+          temperatureC: nextTemperatureC ?? null,
+          spo2Percent: nextSpo2Percent ?? null,
+          respiratoryRatePerMin: nextRespiratoryRatePerMin ?? null,
         }
       : undefined;
 
@@ -608,9 +715,9 @@ export function TimelineEventEditModal({
                   cảnh báo sau khi lưu; nếu giữ nguyên ghi chú, nhấn <strong>Lưu</strong> để xác nhận
                   đã đối chiếu và tắt cảnh báo.
                 </p>
-                {reviewAlerts.generalReasons.length > 0 && (
+                {displayAlertItems.length > 0 && (
                   <ul className="list-disc list-inside text-[11px] text-amber-900 space-y-0.5 pt-0.5">
-                    {reviewAlerts.generalReasons.map((reason, i) => (
+                    {displayAlertItems.map((reason, i) => (
                       <li key={i}>{reason}</li>
                     ))}
                   </ul>
@@ -687,7 +794,7 @@ export function TimelineEventEditModal({
             </label>
           </div>
 
-          {/* Thông tin hành chính trên phiếu & Sinh hiệu / Thể lực */}
+          {/* Thông tin hành chính trên phiếu & Sinh hiệu */}
           <div
             className={`rounded-2xl border p-2.5 space-y-2.5 min-w-0 ${
               reviewAlerts.hasAdminOrPhysicalAlert
@@ -703,7 +810,7 @@ export function TimelineEventEditModal({
             >
               <div className="flex items-center gap-1.5 flex-wrap min-w-0">
                 <span className="font-bold text-slate-800">
-                  Thông tin trên phiếu & Thể lực
+                  Sinh hiệu & Thông tin trên phiếu
                 </span>
                 {reviewAlerts.hasAdminOrPhysicalAlert && (
                   <span className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900">
@@ -721,16 +828,36 @@ export function TimelineEventEditModal({
 
             {showAdminAndVitals && (
               <div className="space-y-2.5 pt-1 border-t border-slate-200/70 min-w-0">
+                {/* Thông tin hành chính */}
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 min-w-0">
-                  <label className="block font-bold text-slate-700 min-w-0 sm:col-span-1">
-                    Họ tên trên phiếu
-                    <input
-                      value={patientName}
-                      onChange={(e) => setPatientName(e.target.value)}
-                      placeholder={member?.name || 'Họ tên bệnh nhân'}
-                      className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-2.5 py-2 font-normal text-slate-900 text-xs focus:border-emerald-500 focus:outline-none"
-                    />
-                  </label>
+                  <div className="min-w-0 sm:col-span-1">
+                    <label className="block font-bold text-slate-700 min-w-0">
+                      <span className="inline-flex items-center gap-1 flex-wrap">
+                        <span>Họ tên trên phiếu</span>
+                        {reviewAlerts.patientNameReason && (
+                          <span className="inline-flex items-center gap-0.5 text-[10px] font-bold text-amber-800 bg-amber-100 border border-amber-300 rounded-md px-1 py-0.2">
+                            <AlertTriangle className="w-2.5 h-2.5" />
+                            Sai lệch
+                          </span>
+                        )}
+                      </span>
+                      <input
+                        value={patientName}
+                        onChange={(e) => setPatientName(e.target.value)}
+                        placeholder={member?.name || 'Họ tên bệnh nhân'}
+                        className={`mt-1 w-full rounded-xl border bg-white px-2.5 py-2 text-xs focus:outline-none ${
+                          reviewAlerts.patientNameReason
+                            ? 'border-amber-500 ring-1 ring-amber-300 font-bold text-amber-950 focus:border-emerald-500'
+                            : 'border-slate-200 font-normal text-slate-900 focus:border-emerald-500'
+                        }`}
+                      />
+                    </label>
+                    {reviewAlerts.patientNameReason && (
+                      <p className="mt-1 text-[10px] leading-snug text-amber-900 font-medium">
+                        {reviewAlerts.patientNameReason}
+                      </p>
+                    )}
+                  </div>
 
                   <div className="min-w-0">
                     <label className="block font-bold text-slate-700 min-w-0">
@@ -802,6 +929,7 @@ export function TimelineEventEditModal({
                   </div>
                 </div>
 
+                {/* Thể lực: Chiều cao, Cân nặng, BMI */}
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 min-w-0">
                   <div className="min-w-0">
                     <label className="block font-bold text-slate-700 min-w-0">
@@ -895,26 +1023,144 @@ export function TimelineEventEditModal({
                   </div>
                 </div>
 
+                {/* Sinh hiệu chính: Huyết áp, Mạch, Thân nhiệt */}
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 min-w-0">
+                  <div className="min-w-0">
+                    <label className="block font-bold text-slate-700 min-w-0">
+                      <span className="inline-flex items-center gap-1 flex-wrap">
+                        <span>Huyết áp (mmHg)</span>
+                        {reviewAlerts.bpReason && (
+                          <AlertTriangle className="w-3 h-3 text-amber-700 shrink-0" />
+                        )}
+                      </span>
+                      <input
+                        value={bpMmHg}
+                        onChange={(e) => setBpMmHg(e.target.value)}
+                        placeholder="VD: 120/80"
+                        className={`mt-1 w-full rounded-xl border bg-white px-2.5 py-1.5 text-xs tabular-nums focus:outline-none ${
+                          reviewAlerts.bpReason
+                            ? 'border-amber-500 ring-1 ring-amber-300 font-bold text-amber-950 focus:border-emerald-500'
+                            : 'border-slate-200 font-normal text-slate-900 focus:border-emerald-500'
+                        }`}
+                      />
+                    </label>
+                    {reviewAlerts.bpReason && (
+                      <p className="mt-1 text-[10px] leading-snug text-amber-900 font-medium">
+                        {reviewAlerts.bpReason}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="min-w-0">
+                    <label className="block font-bold text-slate-700 min-w-0">
+                      <span className="inline-flex items-center gap-1 flex-wrap">
+                        <span>Mạch (lần/phút)</span>
+                        {reviewAlerts.pulseReason && (
+                          <AlertTriangle className="w-3 h-3 text-amber-700 shrink-0" />
+                        )}
+                      </span>
+                      <input
+                        inputMode="numeric"
+                        value={pulseBpm}
+                        onChange={(e) => setPulseBpm(e.target.value)}
+                        placeholder="VD: 75"
+                        className={`mt-1 w-full rounded-xl border bg-white px-2.5 py-1.5 text-xs tabular-nums focus:outline-none ${
+                          reviewAlerts.pulseReason
+                            ? 'border-amber-500 ring-1 ring-amber-300 font-bold text-amber-950 focus:border-emerald-500'
+                            : 'border-slate-200 font-normal text-slate-900 focus:border-emerald-500'
+                        }`}
+                      />
+                    </label>
+                    {reviewAlerts.pulseReason && (
+                      <p className="mt-1 text-[10px] leading-snug text-amber-900 font-medium">
+                        {reviewAlerts.pulseReason}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="min-w-0 col-span-2 sm:col-span-1">
+                    <label className="block font-bold text-slate-700 min-w-0">
+                      <span className="inline-flex items-center gap-1 flex-wrap">
+                        <span>Thân nhiệt (°C)</span>
+                        {reviewAlerts.temperatureReason && (
+                          <AlertTriangle className="w-3 h-3 text-amber-700 shrink-0" />
+                        )}
+                      </span>
+                      <input
+                        inputMode="decimal"
+                        value={temperatureC}
+                        onChange={(e) => setTemperatureC(e.target.value)}
+                        placeholder="VD: 36.8"
+                        className={`mt-1 w-full rounded-xl border bg-white px-2.5 py-1.5 text-xs tabular-nums focus:outline-none ${
+                          reviewAlerts.temperatureReason
+                            ? 'border-amber-500 ring-1 ring-amber-300 font-bold text-amber-950 focus:border-emerald-500'
+                            : 'border-slate-200 font-normal text-slate-900 focus:border-emerald-500'
+                        }`}
+                      />
+                    </label>
+                    {reviewAlerts.temperatureReason && (
+                      <p className="mt-1 text-[10px] leading-snug text-amber-900 font-medium">
+                        {reviewAlerts.temperatureReason}
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                {/* Sinh hiệu bổ sung: SpO2, Nhịp thở */}
                 <div className="grid grid-cols-2 gap-2 min-w-0">
-                  <label className="block font-bold text-slate-700 min-w-0">
-                    Huyết áp (mmHg)
-                    <input
-                      value={bpMmHg}
-                      onChange={(e) => setBpMmHg(e.target.value)}
-                      placeholder="VD: 120/80"
-                      className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 font-normal text-slate-900 text-xs tabular-nums focus:border-emerald-500 focus:outline-none"
-                    />
-                  </label>
-                  <label className="block font-bold text-slate-700 min-w-0">
-                    Mạch (lần/phút)
-                    <input
-                      inputMode="numeric"
-                      value={pulseBpm}
-                      onChange={(e) => setPulseBpm(e.target.value)}
-                      placeholder="VD: 75"
-                      className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 font-normal text-slate-900 text-xs tabular-nums focus:border-emerald-500 focus:outline-none"
-                    />
-                  </label>
+                  <div className="min-w-0">
+                    <label className="block font-bold text-slate-700 min-w-0">
+                      <span className="inline-flex items-center gap-1 flex-wrap">
+                        <span>SpO2 (%)</span>
+                        {reviewAlerts.spo2Reason && (
+                          <AlertTriangle className="w-3 h-3 text-amber-700 shrink-0" />
+                        )}
+                      </span>
+                      <input
+                        inputMode="numeric"
+                        value={spo2Percent}
+                        onChange={(e) => setSpo2Percent(e.target.value)}
+                        placeholder="VD: 98"
+                        className={`mt-1 w-full rounded-xl border bg-white px-2.5 py-1.5 text-xs tabular-nums focus:outline-none ${
+                          reviewAlerts.spo2Reason
+                            ? 'border-amber-500 ring-1 ring-amber-300 font-bold text-amber-950 focus:border-emerald-500'
+                            : 'border-slate-200 font-normal text-slate-900 focus:border-emerald-500'
+                        }`}
+                      />
+                    </label>
+                    {reviewAlerts.spo2Reason && (
+                      <p className="mt-1 text-[10px] leading-snug text-amber-900 font-medium">
+                        {reviewAlerts.spo2Reason}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="min-w-0">
+                    <label className="block font-bold text-slate-700 min-w-0">
+                      <span className="inline-flex items-center gap-1 flex-wrap">
+                        <span>Nhịp thở (lần/phút)</span>
+                        {reviewAlerts.respiratoryRateReason && (
+                          <AlertTriangle className="w-3 h-3 text-amber-700 shrink-0" />
+                        )}
+                      </span>
+                      <input
+                        inputMode="numeric"
+                        value={respiratoryRatePerMin}
+                        onChange={(e) => setRespiratoryRatePerMin(e.target.value)}
+                        placeholder="VD: 18"
+                        className={`mt-1 w-full rounded-xl border bg-white px-2.5 py-1.5 text-xs tabular-nums focus:outline-none ${
+                          reviewAlerts.respiratoryRateReason
+                            ? 'border-amber-500 ring-1 ring-amber-300 font-bold text-amber-950 focus:border-emerald-500'
+                            : 'border-slate-200 font-normal text-slate-900 focus:border-emerald-500'
+                        }`}
+                      />
+                    </label>
+                    {reviewAlerts.respiratoryRateReason && (
+                      <p className="mt-1 text-[10px] leading-snug text-amber-900 font-medium">
+                        {reviewAlerts.respiratoryRateReason}
+                      </p>
+                    )}
+                  </div>
                 </div>
               </div>
             )}

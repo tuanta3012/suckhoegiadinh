@@ -502,6 +502,14 @@ describe('medicationReminderService', () => {
       { todayIso: '2026-12-04', nowHHmm: '08:00' },
     );
     expect(hasVisibleMedicationSchedule(pausedSchedule)).toBe(false);
+
+    // Schedule with empty slots and no upcoming prescriptions
+    const zeroDosesSchedule = {
+      ...activeSchedule,
+      slots: activeSchedule.slots.map((s) => ({ ...s, totalCount: 0 })),
+      trackedMedications: [],
+    };
+    expect(hasVisibleMedicationSchedule(zeroDosesSchedule)).toBe(false);
   });
 });
 

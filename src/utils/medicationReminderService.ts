@@ -831,9 +831,8 @@ export function hasVisibleMedicationSchedule(
   schedule: DailyMedicationSchedule | null | undefined,
 ): boolean {
   if (!schedule) return false;
-  if (schedule.totalDoses > 0 || schedule.activeMedications.length > 0) {
-    return true;
-  }
+  const hasDosesToTake = schedule.slots.some((slot) => slot.totalCount > 0);
+  if (hasDosesToTake) return true;
   return schedule.trackedMedications.some((item) => item.isUpcoming && !item.isPaused);
 }
 
