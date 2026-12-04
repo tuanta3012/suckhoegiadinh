@@ -71,12 +71,29 @@ service cloud.firestore {
             )
           );
         allow delete: if signedIn() &&
-          resource.data.role != "ADMIN" &&
-          (resource.data.adminUid == request.auth.uid || authenticatedEmail() == email);
+          (
+            (
+              resource.data.role == "ADMIN" &&
+              resource.data.email == authenticatedEmail() &&
+              resource.data.adminUid == request.auth.uid
+            )
+            ||
+            (
+              resource.data.role != "ADMIN" &&
+              (resource.data.adminUid == request.auth.uid || authenticatedEmail() == email)
+            )
+          );
     }
 
     match /families/{familyId} {
-        allow get: if activeMember(familyId) || isAdmin(familyId) || hasLegacyInvitation(familyId);
+        allow get: if activeMember(familyId) ||
+          isAdmin(familyId) ||
+          hasLegacyInvitation(familyId) ||
+          (
+            signedIn() &&
+            workspaceAdmin(authenticatedEmail()) &&
+            get(/databases/$(database)/documents/workspaceAccess/$(authenticatedEmail())).data.rootFolderId == familyId
+          );
       allow create: if signedIn() && request.resource.data.adminUid == request.auth.uid;
       allow update: if isAdmin(familyId);
       allow delete: if isAdmin(familyId);

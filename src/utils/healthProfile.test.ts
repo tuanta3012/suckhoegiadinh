@@ -11,9 +11,12 @@ import {
   mergeFamilyMemberTombstones,
   mergeFamilyMembers,
   mergeHealthProfiles,
+  mergeHealthSourceContributions,
   normalizeProfileSources,
   parseHealthProfile,
   isNarrativeSummaryCurrent,
+  removeHealthSource,
+  removeHealthSourceContribution,
   summarizeTimeline,
   updateTimelineEventInProfile,
 } from './healthProfile';
@@ -98,6 +101,161 @@ describe('health profile', () => {
     profile = digitizeHealthSource(profile, event, '2026-03-10T09:05:00.000Z');
     expect(canDeleteRawSource(profile, 'source-1')).toBe(true);
     expect(profile.sources[0].digitizedAt).toBe('2026-03-10T09:05:00.000Z');
+  });
+
+  it('deletes only the source while preserving its linked timeline event when requested', () => {
+    const contribution = {
+      fileName: 'lab-copy.pdf',
+      fileHash: 'a'.repeat(64),
+      hashAlgorithm: 'sha256' as const,
+      uploadedAt: '2026-03-10T08:30:00.000Z',
+      disposition: 'duplicate' as const,
+      sourceDriveFileId: 'source-1',
+    };
+    const source = {
+      driveFileId: 'source-1',
+      fileName: 'lab.pdf',
+      mimeType: 'application/pdf',
+      uploadedAt: '2026-03-10T08:00:00.000Z',
+      status: 'processed' as const,
+      digitizedAt: '2026-03-10T09:00:00.000Z',
+      sourceContributions: [contribution],
+    };
+    const canonicalSource = {
+      driveFileId: 'source-main',
+      fileName: 'lab-main.pdf',
+      mimeType: 'application/pdf',
+      uploadedAt: '2026-03-10T08:00:00.000Z',
+      status: 'processed' as const,
+      sourceContributions: [contribution],
+    };
+    const profile = {
+      ...createHealthProfile(member, '2026-03-10T09:00:00.000Z'),
+      sources: [source, canonicalSource],
+      timeline: [event],
+      timelineUpdatedAt: '2026-03-10T09:00:00.000Z',
+    };
+
+    const updated = removeHealthSource(
+      profile,
+      'source-1',
+      false,
+      '2026-03-11T09:00:00.000Z',
+    );
+
+    expect(updated.sources).toHaveLength(1);
+    expect(updated.sources[0].driveFileId).toBe('source-main');
+    expect(updated.sources[0].sourceContributions).toBeUndefined();
+    expect(updated.timeline).toEqual(profile.timeline);
+    expect(updated.timelineUpdatedAt).toBe(profile.timelineUpdatedAt);
+    expect(updated.deletedSources).toContainEqual({
+      id: 'source-1',
+      deletedAt: '2026-03-11T09:00:00.000Z',
+    });
+  });
+
+  it('removes a preflight-absorbed contribution without changing the event or canonical source', () => {
+    const contribution = {
+      fileName: 'summary-scan.jpg',
+      fileHash: 'b'.repeat(64),
+      hashAlgorithm: 'sha256' as const,
+      uploadedAt: '2026-03-10T08:30:00.000Z',
+      disposition: 'included' as const,
+      mergedIntoEventId: 'event-1',
+    };
+    const canonicalSource = {
+      driveFileId: 'source-main',
+      fileName: 'lab-main.pdf',
+      mimeType: 'application/pdf',
+      uploadedAt: '2026-03-10T08:00:00.000Z',
+      status: 'processed' as const,
+      sourceContributions: [contribution],
+    };
+    const profile = {
+      ...createHealthProfile(member, '2026-03-10T09:00:00.000Z'),
+      sources: [canonicalSource],
+      timeline: [event],
+    };
+
+    const updated = removeHealthSourceContribution(
+      profile,
+      canonicalSource.driveFileId,
+      contribution,
+      '2026-03-11T09:00:00.000Z',
+    );
+
+    expect(updated.sources[0].sourceContributions).toBeUndefined();
+    expect(updated.timeline).toEqual(profile.timeline);
+  });
+
+  it('repairs missing event source links from persisted merged-source metadata', () => {
+    const canonicalSource = {
+      driveFileId: 'source-main',
+      fileName: 'lab-main.pdf',
+      mimeType: 'application/pdf',
+      uploadedAt: '2026-03-10T08:00:00.000Z',
+      status: 'processed' as const,
+      digitizedAt: '2026-03-10T09:00:00.000Z',
+    };
+    const mergedSource = {
+      driveFileId: 'source-merged',
+      fileName: 'lab-scan.jpg',
+      mimeType: 'image/jpeg',
+      uploadedAt: '2026-03-10T08:30:00.000Z',
+      status: 'processed' as const,
+      digitizedAt: '2026-03-10T09:30:00.000Z',
+      rawDeletedAt: '2026-03-10T10:00:00.000Z',
+      mergedIntoFileId: canonicalSource.driveFileId,
+    };
+    const parsed = parseHealthProfile(
+      {
+        ...createHealthProfile(member),
+        sources: [canonicalSource, mergedSource],
+        timeline: [{ ...event, sourceFileId: canonicalSource.driveFileId, sourceFileName: canonicalSource.fileName }],
+      },
+      member,
+    );
+
+    expect(parsed.timeline[0].additionalSources).toContainEqual({
+      driveFileId: mergedSource.driveFileId,
+      fileName: mergedSource.fileName,
+    });
+  });
+
+  it('deletes linked timeline events only when source deletion explicitly includes them', () => {
+    const source = {
+      driveFileId: 'source-1',
+      fileName: 'lab.pdf',
+      mimeType: 'application/pdf',
+      uploadedAt: '2026-03-10T08:00:00.000Z',
+      status: 'processed' as const,
+      digitizedAt: '2026-03-10T09:00:00.000Z',
+    };
+    const linkedAsAdditional = {
+      ...event,
+      id: 'event-2',
+      sourceFileId: 'other-source',
+      additionalSources: [{ driveFileId: 'source-1', fileName: 'lab.pdf' }],
+    };
+    const profile = {
+      ...createHealthProfile(member, '2026-03-10T09:00:00.000Z'),
+      sources: [source],
+      timeline: [event, linkedAsAdditional],
+    };
+
+    const updated = removeHealthSource(
+      profile,
+      'source-1',
+      true,
+      '2026-03-11T09:00:00.000Z',
+    );
+
+    expect(updated.sources).toEqual([]);
+    expect(updated.timeline).toEqual([]);
+    expect(updated.deletedEvents).toEqual([
+      { id: 'event-1', deletedAt: '2026-03-11T09:00:00.000Z' },
+      { id: 'event-2', deletedAt: '2026-03-11T09:00:00.000Z' },
+    ]);
   });
 
   it('preserves unresolved-subject state until the source is assigned and digitized', () => {
@@ -796,6 +954,51 @@ describe('health profile', () => {
     ]);
   });
 
+  it('keeps linked source IDs when the newer copy of a shared event has different sources', () => {
+    const primaryMember = { ...member, id: 'member-primary', name: 'Minh' };
+    const duplicateMember = { ...member, id: 'member-duplicate', name: 'Minh Truong' };
+    const primarySource = {
+      driveFileId: 'source-primary',
+      fileName: 'lab-main.pdf',
+      mimeType: 'application/pdf',
+      uploadedAt: '2026-03-10T08:00:00.000Z',
+      status: 'processed' as const,
+      digitizedAt: '2026-03-10T09:00:00.000Z',
+    };
+    const duplicateSource = {
+      driveFileId: 'source-duplicate',
+      fileName: 'lab-scan.jpg',
+      mimeType: 'image/jpeg',
+      uploadedAt: '2026-03-10T08:30:00.000Z',
+      status: 'processed' as const,
+      digitizedAt: '2026-03-10T09:30:00.000Z',
+    };
+    const primaryProfile = {
+      ...createHealthProfile(primaryMember),
+      timeline: [{ ...event, sourceFileId: primarySource.driveFileId, recordedAt: '2026-03-10T09:00:00.000Z' }],
+      sources: [primarySource],
+    };
+    const duplicateProfile = {
+      ...createHealthProfile(duplicateMember),
+      timeline: [{ ...event, sourceFileId: duplicateSource.driveFileId, sourceFileName: duplicateSource.fileName, recordedAt: '2026-03-10T09:30:00.000Z' }],
+      sources: [duplicateSource],
+    };
+
+    const result = mergeDuplicateMemberProfiles(
+      primaryMember,
+      primaryProfile,
+      duplicateMember,
+      duplicateProfile,
+      '2026-03-11T00:00:00.000Z',
+    );
+    const mergedEvent = result.mergedProfile.timeline.find((item) => item.id === event.id);
+
+    expect([
+      mergedEvent?.sourceFileId,
+      ...(mergedEvent?.additionalSources || []).map((source) => source.driveFileId),
+    ]).toEqual(expect.arrayContaining(['source-primary', 'source-duplicate']));
+  });
+
   it('updates a timeline event, bumps recordedAt for LWW sync, invalidates AI analysis, and updates summary', async () => {
     const { updateTimelineEventInProfile } = await import('./healthProfile');
     const member: FamilyMember = {
@@ -953,7 +1156,7 @@ describe('health profile', () => {
     expect(reparsed.summary.menstrualCycleSummary).toBeUndefined();
   });
 
-  it('normalizes sources by removing relocated entries, deduplicating by fileHash, and marking pending items needsSync', () => {
+  it('preserves same-hash sources until raw cleanup and marks pending items needsSync', () => {
     const { sources, deletedSources } = normalizeProfileSources(
       [
         {
@@ -997,13 +1200,39 @@ describe('health profile', () => {
       '2026-02-11T00:00:00.000Z',
     );
 
-    expect(sources.map((s) => s.driveFileId)).toEqual(['dup-hash-processed', 'pending-owned']);
-    expect(sources[0].needsSync).toBeUndefined();
-    expect(sources[0].sourceContributions?.[0]?.fileName).toBe('chi-lab-copy.pdf');
-    expect(sources[1].needsSync).toBe(true);
-    expect(deletedSources.map((d) => d.id)).toEqual(
-      expect.arrayContaining(['relocated-1', 'dup-hash-raw']),
-    );
+    expect(sources.map((s) => s.driveFileId)).toEqual([
+      'dup-hash-raw',
+      'dup-hash-processed',
+      'pending-owned',
+    ]);
+    expect(sources[0].needsSync).toBe(true);
+    expect(sources[1].needsSync).toBeUndefined();
+    expect(sources[1].sourceContributions).toBeUndefined();
+    expect(deletedSources.map((d) => d.id)).toEqual(['relocated-1']);
+  });
+
+  it('keeps contributions for distinct Drive files even when their names match', () => {
+    const contributions = mergeHealthSourceContributions([
+      {
+        fileName: 'lab.pdf',
+        fileHash: 'a'.repeat(64),
+        hashAlgorithm: 'sha256',
+        uploadedAt: '2026-03-10T08:00:00.000Z',
+        disposition: 'included',
+        sourceDriveFileId: 'drive-a',
+      },
+      {
+        fileName: 'lab.pdf',
+        fileHash: 'b'.repeat(64),
+        hashAlgorithm: 'sha256',
+        uploadedAt: '2026-03-11T08:00:00.000Z',
+        disposition: 'included',
+        sourceDriveFileId: 'drive-b',
+      },
+    ]);
+
+    expect(contributions).toHaveLength(2);
+    expect(contributions?.map((item) => item.sourceDriveFileId)).toEqual(['drive-a', 'drive-b']);
   });
 
   it('audits DOB/gender mismatches, weight outliers, OCR Unicode debris, and transient lab spikes without overwriting raw values', () => {

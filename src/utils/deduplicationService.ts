@@ -1263,52 +1263,72 @@ export function detectDuplicateFile(
     return profile.timeline.find(
       (ev) =>
         targetIds.has(ev.sourceFileId) ||
-        ev.sourceFileName === source.fileName ||
         Boolean(ev.additionalSources?.some((item) => targetIds.has(item.driveFileId))),
     );
   };
 
-  for (const source of profile.sources) {
-    if (source.relocatedToMemberId) continue;
-    const hashMatch = Boolean(
-      source.fileHash &&
-      /^[a-f0-9]{64}$/i.test(source.fileHash) &&
-      source.fileHash === fileHash
-    );
-    if (hashMatch) {
-      const canonicalTarget =
-        source.mergedIntoFileId
-          ? profile.sources.find((candidate) => candidate.driveFileId === source.mergedIntoFileId && !candidate.rawDeletedAt) || source
-          : source;
-      return {
-        existingSource: canonicalTarget,
-        linkedEvent: findLinkedEvent(source),
-        isExactContentMatch: true,
-        memberId: member?.id || profile.member.id,
-        memberName: member?.name || profile.member.name,
-      };
-    }
+  const sourceScore = (source: HealthSource): number =>
+    (findLinkedEvent(source) ? 1_000_000_000 : 0) +
+    (!source.rawDeletedAt ? 100_000_000 : 0) +
+    (source.status === 'processed' ? 10_000_000 : 0) +
+    (source.digitizedAt ? 1_000_000 : 0) +
+    (source.contentIndexComplete ? 100_000 : 0) +
+    (source.contentIndexPages?.length || 0) * 1_000 +
+    (source.processedPages || 0);
+  const sourceOrder = (left: HealthSource, right: HealthSource): number =>
+    sourceScore(right) - sourceScore(left) ||
+    left.uploadedAt.localeCompare(right.uploadedAt) ||
+    left.driveFileId.localeCompare(right.driveFileId);
 
-    const contributionMatch = source.sourceContributions?.find(
-      (contribution) =>
-        contribution.hashAlgorithm === 'sha256' &&
-        /^[a-f0-9]{64}$/i.test(contribution.fileHash) &&
-        contribution.fileHash === fileHash,
-    );
-    if (contributionMatch) {
-      const linkedEvent =
-        (contributionMatch.mergedIntoEventId
-          ? profile.timeline.find((ev) => ev.id === contributionMatch.mergedIntoEventId)
-          : undefined) || findLinkedEvent(source);
-      return {
-        existingSource: source,
-        linkedEvent,
-        isExactContentMatch: true,
-        matchedContribution: contributionMatch,
-        memberId: member?.id || profile.member.id,
-        memberName: member?.name || profile.member.name,
-      };
-    }
+  const directMatches = profile.sources
+    .filter((source) =>
+      !source.relocatedToMemberId &&
+      /^[a-f0-9]{64}$/i.test(source.fileHash || '') &&
+      source.fileHash?.toLowerCase() === fileHash.toLowerCase(),
+    )
+    .sort(sourceOrder);
+  const directMatch = directMatches[0];
+  if (directMatch) {
+    const canonicalTarget = directMatch.mergedIntoFileId
+      ? profile.sources.find((candidate) =>
+          candidate.driveFileId === directMatch.mergedIntoFileId && !candidate.rawDeletedAt,
+        ) || directMatch
+      : directMatch;
+    return {
+      existingSource: canonicalTarget,
+      linkedEvent: findLinkedEvent(directMatch),
+      isExactContentMatch: true,
+      memberId: member?.id || profile.member.id,
+      memberName: member?.name || profile.member.name,
+    };
+  }
+
+  const contributionMatches = profile.sources
+    .filter((source) => !source.relocatedToMemberId)
+    .flatMap((source) =>
+      (source.sourceContributions || [])
+        .filter((contribution) =>
+          contribution.hashAlgorithm === 'sha256' &&
+          /^[a-f0-9]{64}$/i.test(contribution.fileHash) &&
+          contribution.fileHash.toLowerCase() === fileHash.toLowerCase(),
+        )
+        .map((contribution) => ({ source, contribution })),
+    )
+    .sort((left, right) => sourceOrder(left.source, right.source));
+  const contributionMatch = contributionMatches[0];
+  if (contributionMatch) {
+    const linkedEvent =
+      (contributionMatch.contribution.mergedIntoEventId
+        ? profile.timeline.find((ev) => ev.id === contributionMatch.contribution.mergedIntoEventId)
+        : undefined) || findLinkedEvent(contributionMatch.source);
+    return {
+      existingSource: contributionMatch.source,
+      linkedEvent,
+      isExactContentMatch: true,
+      matchedContribution: contributionMatch.contribution,
+      memberId: member?.id || profile.member.id,
+      memberName: member?.name || profile.member.name,
+    };
   }
 
   return null;

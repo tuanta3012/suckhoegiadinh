@@ -319,6 +319,37 @@ describe('Deduplication Service', () => {
       expect(match?.linkedEvent?.title).toBe('Khám tai mũi họng');
     });
 
+    it('prefers the processed linked source among same-hash copies', () => {
+      const hash = 'abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890';
+      const pendingSource = {
+        ...mockProfile.sources[0],
+        driveFileId: 'file-pending',
+        fileHash: hash.toUpperCase(),
+        status: 'pending' as const,
+        digitizedAt: undefined,
+      };
+      const processedSource = {
+        ...mockProfile.sources[0],
+        driveFileId: 'file-processed',
+        fileHash: hash,
+        status: 'processed' as const,
+        digitizedAt: '2026-03-10T09:00:00Z',
+      };
+      const profileWithSameHashCopies: HealthProfile = {
+        ...mockProfile,
+        sources: [pendingSource, processedSource],
+        timeline: [{
+          ...mockProfile.timeline[0],
+          sourceFileId: 'file-processed',
+        }],
+      };
+
+      const match = detectDuplicateFile({ name: 'copy.pdf', size: 102400 }, hash, profileWithSameHashCopies);
+
+      expect(match?.existingSource.driveFileId).toBe('file-processed');
+      expect(match?.linkedEvent?.sourceFileId).toBe('file-processed');
+    });
+
     it('returns null for non-duplicate file', () => {
       const match = detectDuplicateFile(
         { name: 'xet-nghiem-mau.pdf', size: 204800 },

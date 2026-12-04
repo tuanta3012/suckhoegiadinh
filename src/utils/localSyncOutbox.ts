@@ -315,6 +315,34 @@ export function createLocalSyncOutbox(store: OutboxFileStore = filesystemStore) 
       }
       return matching.length;
     },
+    async discardWorkspaceOperations(
+      accountEmail: string,
+      workspaceRootId: string,
+      memberIds: string[],
+      profileFileIds: string[],
+    ): Promise<number> {
+      const operations: PendingOperation[] = [
+        ...await listOperations(accountEmail, 'profile_save'),
+        ...await listOperations(accountEmail, 'member_save'),
+        ...await listOperations(accountEmail, 'raw_upload'),
+      ];
+      const memberIdSet = new Set(memberIds);
+      const profileFileIdSet = new Set(profileFileIds);
+      const matching = operations.filter((operation) => {
+        if (operation.kind === 'profile_save') {
+          return memberIdSet.has(operation.profile.member.id) ||
+            profileFileIdSet.has(operation.profileFileId);
+        }
+        return operation.workspaceRootId === workspaceRootId;
+      });
+      for (const operation of matching) {
+        await store.remove(operationPath(accountEmail, operation.id));
+        if (operation.kind === 'raw_upload') {
+          await store.remove(operation.payloadPath);
+        }
+      }
+      return matching.length;
+    },
     async enqueueUpload(
       accountEmail: string,
       workspaceRootId: string,

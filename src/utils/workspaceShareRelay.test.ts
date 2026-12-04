@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  deleteHealthWorkspaceRegistration,
   listHealthWorkspaceAssignments,
   publishHealthWorkspaceAssignments,
   readHealthWorkspaceAssignment,
@@ -8,10 +9,12 @@ import {
 } from './workspaceShareRelay';
 
 const mocks = vi.hoisted(() => {
+  const batchDelete = vi.fn();
   const batchSet = vi.fn();
   const batchCommit = vi.fn().mockResolvedValue(undefined);
   return {
     batchCommit,
+    batchDelete,
     batchSet,
     collection: vi.fn((...parts: unknown[]) => parts.slice(1).join('/')),
     doc: vi.fn((...parts: unknown[]) => parts.slice(1).join('/')),
@@ -23,7 +26,7 @@ const mocks = vi.hoisted(() => {
     where: vi.fn((...parts: unknown[]) => parts),
     writeBatch: vi.fn(() => ({
       commit: batchCommit,
-      delete: vi.fn(),
+      delete: batchDelete,
       set: batchSet,
       update: vi.fn(),
     })),
@@ -154,6 +157,48 @@ describe('workspace access relay', () => {
       }),
       { merge: true },
     );
+  });
+
+  it('deletes this workspace’s Firestore access records, including the Admin record', async () => {
+    const adminRecord = {
+      email: 'admin@example.com',
+      rootFolderId: 'target-root',
+      familyFileId: 'target-family',
+      adminEmail: 'admin@example.com',
+      adminUid: 'admin-uid',
+      role: 'ADMIN',
+      status: 'active',
+    };
+    const memberRecord = {
+      ...adminRecord,
+      email: 'member@example.com',
+      role: 'EDITOR',
+    };
+    const unrelatedWorkspaceRecord = {
+      ...memberRecord,
+      email: 'other-member@example.com',
+      rootFolderId: 'other-root',
+    };
+    mocks.getDoc
+      .mockResolvedValueOnce({ exists: () => true, data: () => adminRecord })
+      .mockResolvedValueOnce({ exists: () => false });
+    mocks.getDocs
+      .mockResolvedValueOnce({
+        docs: [
+          { ref: 'workspaceAccess/admin@example.com', data: () => adminRecord },
+          { ref: 'workspaceAccess/member@example.com', data: () => memberRecord },
+          { ref: 'workspaceAccess/other-member@example.com', data: () => unrelatedWorkspaceRecord },
+        ],
+      })
+      .mockResolvedValueOnce({ docs: [] });
+
+    await deleteHealthWorkspaceRegistration('target-root');
+
+    expect(mocks.batchDelete.mock.calls.map(([ref]) => ref)).toEqual([
+      'workspaceAccess/admin@example.com',
+      'workspaceAccess/member@example.com',
+    ]);
+    expect(mocks.batchCommit).toHaveBeenCalledOnce();
   });
 
   it('uses the single collection after the Admin completes the legacy migration', async () => {

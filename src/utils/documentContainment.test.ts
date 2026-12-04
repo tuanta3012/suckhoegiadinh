@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { compareDocumentContainment, createDocumentContentIndex } from './documentContainment';
+import {
+  compareDocumentContainment,
+  createDocumentContentIndex,
+  hasCompleteDocumentPageCoverage,
+  isDocumentSafelyContained,
+} from './documentContainment';
 
 const pageA = 'Kết quả khám tổng quát bệnh nhân Nguyễn Văn An ngày 10 tháng 3 năm 2026. ' +
   'Bạch cầu hồng cầu tiểu cầu đường huyết cholesterol creatinine men gan huyết áp nhịp tim. ' +
@@ -31,6 +36,26 @@ describe('document containment', () => {
     );
 
     expect(result.relation).toBe('equivalent');
+  });
+
+  it('only treats a source as safe to remove when all its pages are strongly covered', () => {
+    const contained = createDocumentContentIndex([pageA]);
+    const parent = createDocumentContentIndex([pageA, pageB]);
+    const partiallyOverlapping = createDocumentContentIndex([
+      `${pageA} Biên bản bổ sung: kết quả mô bệnh học chưa có, hẹn trả kết quả sau.`,
+    ]);
+
+    expect(isDocumentSafelyContained(contained, parent)).toBe(true);
+    expect(isDocumentSafelyContained(partiallyOverlapping, contained)).toBe(false);
+    expect(isDocumentSafelyContained({ pages: [], complete: false }, contained)).toBe(false);
+  });
+
+  it('rejects indexes whose OCR page counts do not cover the whole source', () => {
+    const onePageIndex = createDocumentContentIndex([pageA]);
+
+    expect(hasCompleteDocumentPageCoverage(onePageIndex, 2, 2)).toBe(false);
+    expect(hasCompleteDocumentPageCoverage(onePageIndex, 1, 0)).toBe(false);
+    expect(hasCompleteDocumentPageCoverage(onePageIndex, 1, 1)).toBe(true);
   });
 
   it('detects containment on concise single-page lab reports', () => {

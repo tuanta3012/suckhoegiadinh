@@ -118,6 +118,51 @@ describe('OCR subject routing', () => {
     expect(findMemberByOcrPatientName('Họ tên Trương Anh Tuấn', family).matched?.id).toBe('m1');
   });
 
+  it('matches OCR names with a single character typo when DOB confirms the member', () => {
+    const family: FamilyMember[] = [
+      { ...member, id: 'm1', name: 'Trương Anh Tuấn', birthDate: '1984-05-10', gender: 'male' },
+      { ...member, id: 'm2', name: 'Vũ Thị Tú Anh', birthDate: '1990-03-15', gender: 'female' },
+    ];
+    expect(findMemberByOcrPatientName(
+      'Trương An Tuấn',
+      family,
+      '1984-05-10',
+      'Nam',
+    ).matched?.id).toBe('m1');
+    expect(findMemberByOcrPatientName(
+      'Truong Anh Tuan',
+      family,
+      '10/05/1984',
+      'Nam',
+    ).matched?.id).toBe('m1');
+  });
+
+  it('does not auto-create or auto-match a fuzzy name across a conflicting birth year', () => {
+    const family: FamilyMember[] = [
+      { ...member, id: 'm1', name: 'Trương Anh Tuấn', birthDate: '1984-05-10', gender: 'male' },
+    ];
+    expect(findMemberByOcrPatientName(
+      'Trương Anh Tuân',
+      family,
+      '1990-05-10',
+      'Nam',
+    ).matched).toBeUndefined();
+  });
+
+  it('requires confirmation when a near name matches multiple members', () => {
+    const family: FamilyMember[] = [
+      { ...member, id: 'm1', name: 'Nguyễn Thị Mai', birthDate: '1984-05-10', gender: 'female' },
+      { ...member, id: 'm2', name: 'Nguyễn Thị Mai Ly', birthDate: '1984-05-10', gender: 'female' },
+    ];
+    const result = findMemberByOcrPatientName(
+      'Nguyễn Thị Mãi',
+      family,
+      '1984-05-10',
+      'Nữ',
+    );
+    expect(result.matched).toBeUndefined();
+  });
+
   it('sanitizes prefixes, employee codes, honorifics, and trailing gender/year tags', () => {
     expect(sanitizeOcrPatientName('Ông TRƯƠNG ANH TUẤN (Nam)')).toBe('TRƯƠNG ANH TUẤN');
     expect(sanitizeOcrPatientName('NLĐ: Vũ Thị Tú Anh - 1986')).toBe('Vũ Thị Tú Anh');

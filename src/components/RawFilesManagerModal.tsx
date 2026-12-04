@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useState } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { Filesystem, Directory } from '@capacitor/filesystem';
 import { FileOpener } from '@capacitor-community/file-opener';
@@ -26,6 +26,11 @@ import { formatDateVN } from '../utils/formatters';
 import type { OcrRecoveryJob } from '../utils/ocrRecoveryStorage';
 import { BackPriority, useBackHandler } from '../utils/backNavigation';
 import { isOcrCancelledError } from '../utils/geminiService';
+import {
+  isExpiredDuplicateRawEntry,
+  resolveRawDocumentEventDate,
+  sortRawDocumentsByEventDate,
+} from '../utils/rawDocumentOrdering';
 import { CustomSelect, type SelectOption } from './CustomSelect';
 
 export type RawOcrRunOutcome = 'completed' | 'needs_review' | 'cancelled' | 'error';
@@ -46,7 +51,17 @@ interface RawFilesManagerModalProps {
     scopedMember?: FamilyMember,
   ) => void | Promise<void>;
   onCancelOcr?: () => void;
-  onDeleteSource?: (memberId: string, source: HealthSource) => Promise<void>;
+  onDeleteSource?: (
+    memberId: string,
+    source: HealthSource,
+    deleteLinkedEvents: boolean,
+  ) => Promise<void>;
+  onDismissMergedEntry?: (
+    memberId: string,
+    source: HealthSource,
+    canonicalSource?: HealthSource,
+    absorbedContribution?: NonNullable<HealthSource['sourceContributions']>[number],
+  ) => Promise<void>;
   onRelocateSource?: (source: HealthSource, fromMemberId: string, toMemberId: string) => Promise<void>;
   showToast: (message: string, type?: 'success' | 'error' | 'info') => void;
 }
@@ -60,9 +75,13 @@ interface ManagedRawEntry {
   canonicalSource?: HealthSource;
   absorbedContribution?: NonNullable<HealthSource['sourceContributions']>[number];
   recoveryJob?: OcrRecoveryJob;
+  eventDate?: string;
   isProcessed: boolean;
   isErrorOrPending: boolean;
   isMergedAway: boolean;
+  isDuplicate: boolean;
+  eventGroupId?: string;
+  eventGroupLabel?: string;
   mergedBadgeLabel?: string;
   mergedDescription?: string;
   errorHint?: string;
@@ -105,6 +124,7 @@ export function RawFilesManagerModal({
   onRunOcrForAllSources,
   onCancelOcr,
   onDeleteSource,
+  onDismissMergedEntry,
   onRelocateSource,
   showToast,
 }: RawFilesManagerModalProps) {
@@ -114,6 +134,8 @@ export function RawFilesManagerModal({
   const [isMoving, setIsMoving] = useState(false);
   const [memberFilter, setMemberFilter] = useState<string>(selectedMemberId || 'all');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [clockNow, setClockNow] = useState(() => Date.now());
+  const [deletePromptEntry, setDeletePromptEntry] = useState<ManagedRawEntry | null>(null);
   const [relocatingSourceInfo, setRelocatingSourceInfo] = useState<{ member: FamilyMember; source: HealthSource } | null>(null);
   const [targetMemberIdForMove, setTargetMemberIdForMove] = useState<string>('');
 
@@ -125,8 +147,15 @@ export function RawFilesManagerModal({
       setRelocatingSourceInfo(null);
       setIsMoving(false);
       setDeletingId(null);
+      setDeletePromptEntry(null);
     }
   }, [isOpen, selectedMemberId]);
+
+  useEffect(() => {
+    if (!isOpen) return undefined;
+    const timer = window.setInterval(() => setClockNow(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
+  }, [isOpen]);
 
   const recoveryByFileId = useMemo(() => {
     const map = new Map<string, OcrRecoveryJob>();
@@ -143,6 +172,7 @@ export function RawFilesManagerModal({
     for (const member of members) {
       const prof = profiles[member.id];
       const sources = Array.isArray(prof?.sources) ? prof.sources : [];
+      const deletedSourceIds = new Set((prof?.deletedSources || []).map((item) => item.id));
       const linkedSourceIds = new Set(
         (prof?.timeline || []).flatMap((event) => [
           event.sourceFileId,
@@ -204,6 +234,10 @@ export function RawFilesManagerModal({
 
         const recoveryJob = recoveryByFileId.get(source.driveFileId);
         const isDeletedRaw = Boolean(source.rawDeletedAt);
+        const isDuplicate =
+          source.mergedDisposition === 'duplicate' ||
+          (!source.mergedDisposition && Boolean(source.mergedReason?.toLowerCase().includes('trùng')));
+        if (isDuplicate && isExpiredDuplicateRawEntry(source.uploadedAt, clockNow)) continue;
         const hasLinkedEvent = linkedSourceIds.has(source.driveFileId);
         const isProcessed = source.status === 'processed' && (hasLinkedEvent || isDeletedRaw);
         const isUnresolved = source.subjectStatus === 'unresolved';
@@ -214,22 +248,26 @@ export function RawFilesManagerModal({
 
         const canonicalSource = isDeletedRaw ? resolveCanonicalForDeletedSource(source) : undefined;
         const targetFileName = canonicalSource?.fileName || source.mergedIntoFileName;
-        const isDuplicateDisposition =
-          source.mergedDisposition === 'duplicate' ||
-          Boolean(source.mergedReason && (
-            source.mergedReason.toLowerCase().includes('trùng') ||
-            source.mergedReason.toLowerCase().includes('bao hàm')
-          ));
-        const mergedBadgeLabel = isDeletedRaw
-          ? isDuplicateDisposition
-            ? 'Trùng lặp'
-            : 'Hợp nhất'
-          : undefined;
-        const mergedDescription = isDeletedRaw
+        const mergedBadgeLabel = isDuplicate
+          ? 'Trùng lặp'
+          : source.mergedIntoFileId || isDeletedRaw
+            ? 'Hợp nhất'
+            : undefined;
+        const mergedDescription = mergedBadgeLabel
           ? targetFileName
             ? `↳ Gộp vào: ${targetFileName}`
             : '↳ Đã gộp vào hồ sơ'
           : undefined;
+        const linkedEvent = (prof?.timeline || []).find(
+          (event) =>
+            event.sourceFileId === source.driveFileId ||
+            event.additionalSources?.some((item) => item.driveFileId === source.driveFileId) ||
+            Boolean(
+              source.mergedIntoFileId &&
+              (event.sourceFileId === source.mergedIntoFileId ||
+                event.additionalSources?.some((item) => item.driveFileId === source.mergedIntoFileId)),
+            ),
+        );
 
         let errorHint: string | undefined;
         if (isUnresolved || recoveryJob?.status === 'needs_review') {
@@ -253,9 +291,13 @@ export function RawFilesManagerModal({
           source,
           canonicalSource,
           recoveryJob,
+          eventDate: resolveRawDocumentEventDate(prof, source.driveFileId),
           isProcessed,
           isErrorOrPending,
           isMergedAway: isDeletedRaw,
+          isDuplicate,
+          eventGroupId: linkedEvent?.id,
+          eventGroupLabel: linkedEvent?.title || 'Sự kiện y tế',
           mergedBadgeLabel,
           mergedDescription,
           errorHint,
@@ -269,29 +311,44 @@ export function RawFilesManagerModal({
         }
         for (let idx = 0; idx < canonical.sourceContributions.length; idx++) {
           const contribution = canonical.sourceContributions[idx];
+          if (contribution.sourceDriveFileId && deletedSourceIds.has(contribution.sourceDriveFileId)) {
+            continue;
+          }
           const normContribName = contribution.fileName.trim().toLowerCase();
-          if (
+          const isDuplicate =
+            contribution.disposition === 'duplicate' ||
+            (!contribution.disposition && Boolean(contribution.reason?.toLowerCase().includes('trùng')));
+          if (isDuplicate && isExpiredDuplicateRawEntry(contribution.uploadedAt, clockNow)) {
+            continue;
+          }
+          const representedSourceId = Boolean(
+            contribution.sourceDriveFileId &&
+            representedContributionKeys.has(`id:${contribution.sourceDriveFileId}`),
+          );
+          const representedEquivalent = !isDuplicate && (
             seenFileNamesForMember.has(normContribName) ||
-            (contribution.sourceDriveFileId && representedContributionKeys.has(`id:${contribution.sourceDriveFileId}`)) ||
             (contribution.fileHash && representedContributionKeys.has(`hash:${contribution.fileHash}`)) ||
             representedContributionKeys.has(`name:${normContribName}`)
-          ) {
+          );
+          if (representedSourceId || representedEquivalent) {
             continue;
           }
           seenFileNamesForMember.add(normContribName);
           representedContributionKeys.add(`name:${normContribName}`);
+          if (contribution.sourceDriveFileId) {
+            representedContributionKeys.add(`id:${contribution.sourceDriveFileId}`);
+          }
           if (contribution.fileHash) representedContributionKeys.add(`hash:${contribution.fileHash}`);
 
           const syntheticId = `absorbed:${canonical.driveFileId}:${idx}:${contribution.fileName}`;
-          const isDuplicate =
-            contribution.disposition === 'duplicate' ||
-            Boolean(contribution.reason && (
-              contribution.reason.toLowerCase().includes('trùng') ||
-              contribution.reason.toLowerCase().includes('bao hàm')
-            )) ||
-            true;
           const mergedBadgeLabel = isDuplicate ? 'Trùng lặp' : 'Hợp nhất';
           const mergedDescription = `↳ Gộp vào: ${canonical.fileName}`;
+          const canonicalEvent = prof?.timeline.find(
+            (event) =>
+              event.id === contribution.mergedIntoEventId ||
+              event.sourceFileId === canonical.driveFileId ||
+              event.additionalSources?.some((item) => item.driveFileId === canonical.driveFileId),
+          );
 
           entries.push({
             key: syntheticId,
@@ -312,9 +369,17 @@ export function RawFilesManagerModal({
             },
             canonicalSource: canonical,
             absorbedContribution: contribution,
+            eventDate: resolveRawDocumentEventDate(
+              prof,
+              contribution.sourceDriveFileId || '',
+              contribution.mergedIntoEventId,
+            ),
             isProcessed: true,
             isErrorOrPending: false,
             isMergedAway: true,
+            isDuplicate,
+            eventGroupId: contribution.mergedIntoEventId || canonicalEvent?.id,
+            eventGroupLabel: canonicalEvent?.title || 'Sự kiện y tế',
             mergedBadgeLabel,
             mergedDescription,
           });
@@ -342,9 +407,11 @@ export function RawFilesManagerModal({
           processedPages: job.processedPages,
         },
         recoveryJob: job,
+        eventDate: undefined,
         isProcessed: false,
         isErrorOrPending: true,
         isMergedAway: false,
+        isDuplicate: false,
         errorHint:
           job.status === 'needs_review'
             ? 'Chưa rõ chủ thể — cần chọn thành viên'
@@ -354,12 +421,12 @@ export function RawFilesManagerModal({
       });
     }
 
-    return entries.sort((a, b) => {
-      if (a.isErrorOrPending !== b.isErrorOrPending) return a.isErrorOrPending ? -1 : 1;
-      if (a.isMergedAway !== b.isMergedAway) return a.isMergedAway ? 1 : -1;
-      return (b.source.uploadedAt || '').localeCompare(a.source.uploadedAt || '');
-    });
-  }, [members, profiles, recoveryByFileId, recoveryJobs, selectedMemberId]);
+    return sortRawDocumentsByEventDate(entries.map((entry) => ({
+      ...entry,
+      fileName: entry.source.fileName,
+      groupKey: entry.eventGroupId || '',
+    })));
+  }, [clockNow, members, profiles, recoveryByFileId, recoveryJobs, selectedMemberId]);
 
   const memberCounts = useMemo(() => {
     const map = new Map<string, { total: number; errorPending: number }>();
@@ -405,6 +472,15 @@ export function RawFilesManagerModal({
     }
     return memberScopedEntries;
   }, [memberScopedEntries, statusFilter]);
+  const visibleGroupCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const entry of visibleEntries) {
+      if (entry.eventGroupId) {
+        counts.set(entry.eventGroupId, (counts.get(entry.eventGroupId) || 0) + 1);
+      }
+    }
+    return counts;
+  }, [visibleEntries]);
 
   useBackHandler(
     isOpen && Boolean(workspace),
@@ -482,6 +558,47 @@ export function RawFilesManagerModal({
       );
     } finally {
       setViewingId(null);
+    }
+  }
+
+  const deletePromptLinkedEvents = deletePromptEntry
+    ? (profiles[deletePromptEntry.member.id]?.timeline || []).filter(
+        (event) =>
+          event.sourceFileId === deletePromptEntry.source.driveFileId ||
+          event.additionalSources?.some(
+            (source) => source.driveFileId === deletePromptEntry.source.driveFileId,
+          ),
+      )
+    : [];
+
+  async function confirmSourceDeletion(deleteLinkedEvents: boolean) {
+    if (!deletePromptEntry || !onDeleteSource) return;
+    const entry = deletePromptEntry;
+    setDeletingId(entry.source.driveFileId);
+    try {
+      await onDeleteSource(entry.member.id, entry.source, deleteLinkedEvents);
+      setDeletePromptEntry(null);
+    } finally {
+      setDeletingId(null);
+    }
+  }
+
+  async function confirmMergedEntryDismissal() {
+    if (!deletePromptEntry?.isMergedAway || !onDismissMergedEntry) return;
+    const entry = deletePromptEntry;
+    setDeletingId(entry.source.driveFileId);
+    try {
+      await onDismissMergedEntry(
+        entry.member.id,
+        entry.source,
+        entry.canonicalSource,
+        entry.absorbedContribution,
+      );
+      setDeletePromptEntry(null);
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : 'Không thể xóa mục đã gộp khỏi danh sách.', 'error');
+    } finally {
+      setDeletingId(null);
     }
   }
 
@@ -641,19 +758,23 @@ export function RawFilesManagerModal({
               </p>
             </div>
           ) : (
-            visibleEntries.map(({
-              key,
-              member,
-              source,
-              canonicalSource,
-              absorbedContribution,
-              isProcessed,
-              isErrorOrPending,
-              isMergedAway,
-              mergedBadgeLabel,
-              mergedDescription,
-              errorHint,
-            }) => {
+            visibleEntries.map((entry, index) => {
+              const {
+                key,
+                member,
+                source,
+                canonicalSource,
+                absorbedContribution,
+                isProcessed,
+                isErrorOrPending,
+                isMergedAway,
+                isDuplicate,
+                eventGroupId,
+                eventGroupLabel,
+                mergedBadgeLabel,
+                mergedDescription,
+                errorHint,
+              } = entry;
               const viewTarget = isMergedAway ? canonicalSource : source;
               const isProcessing = processingId === source.driveFileId;
               const isDeleting = deletingId === source.driveFileId;
@@ -673,24 +794,38 @@ export function RawFilesManagerModal({
               const absorbedNames = !isMergedAway && source.sourceContributions?.length
                 ? Array.from(new Set(source.sourceContributions.map((item) => item.fileName)))
                 : [];
+              const eventGroupCount = eventGroupId ? visibleGroupCounts.get(eventGroupId) || 0 : 0;
+              const previousEntry = visibleEntries[index - 1];
+              const showGroupHeader =
+                Boolean(eventGroupId) &&
+                eventGroupCount > 1 &&
+                previousEntry?.eventGroupId !== eventGroupId;
 
               return (
-                <div
-                  key={key}
-                  className={`py-2 px-2.5 rounded-xl transition-all ${
-                    isMergedAway
+                <Fragment key={key}>
+                  {showGroupHeader && (
+                    <div className="px-2.5 pt-3 pb-1 flex items-center justify-between gap-2 text-[10px] text-slate-500">
+                      <span className="font-extrabold uppercase tracking-wide">Nhóm cùng sự kiện</span>
+                      <span className="truncate text-right" title={eventGroupLabel}>
+                        {eventGroupLabel} · {eventGroupCount} tài liệu
+                      </span>
+                    </div>
+                  )}
+                  <div
+                    className={`py-2 px-2.5 rounded-xl transition-all ${
+                    isDuplicate
                       ? 'opacity-60 bg-slate-50/70 border border-slate-200/60 hover:opacity-90'
                       : isErrorOrPending
                         ? 'bg-amber-50/50 border border-amber-200/50 my-1'
                         : 'hover:bg-slate-50/80 border border-transparent'
                   }`}
-                >
+                  >
                   {/* Line 1: Icon + Filename + Compact Badge */}
                   <div className="flex items-center justify-between gap-2 min-w-0">
                     <div className="flex items-center gap-2 min-w-0 flex-1">
                       <span
                         className={`w-6 h-6 rounded-lg flex items-center justify-center shrink-0 ${
-                          isMergedAway
+                          isDuplicate
                             ? 'bg-slate-200/70 text-slate-500'
                             : isErrorOrPending
                               ? 'bg-amber-100 text-amber-700'
@@ -705,7 +840,7 @@ export function RawFilesManagerModal({
                       </span>
                       <span
                         className={`text-xs truncate ${
-                          isMergedAway ? 'font-medium text-slate-600' : 'font-bold text-slate-900'
+                          isDuplicate ? 'font-medium text-slate-600' : 'font-bold text-slate-900'
                         }`}
                         title={source.fileName}
                       >
@@ -715,17 +850,17 @@ export function RawFilesManagerModal({
 
                     <span
                       className={`px-2 py-0.5 rounded-full text-[10px] font-bold whitespace-nowrap shrink-0 tabular-nums ${
-                        isMergedAway
-                          ? mergedBadgeLabel === 'Hợp nhất'
-                            ? 'bg-blue-100 text-blue-800'
-                            : 'bg-slate-200/90 text-slate-700'
+                        mergedBadgeLabel
+                          ? isDuplicate
+                            ? 'bg-slate-200/90 text-slate-700'
+                            : 'bg-blue-100 text-blue-800'
                           : isErrorOrPending
                             ? 'bg-amber-100 text-amber-900'
                             : 'bg-emerald-100 text-emerald-800'
                       }`}
                     >
-                      {isMergedAway
-                        ? mergedBadgeLabel || 'Trùng lặp'
+                      {mergedBadgeLabel
+                        ? mergedBadgeLabel
                         : isErrorOrPending
                           ? source.subjectStatus === 'unresolved'
                             ? 'Chưa rõ chủ thể'
@@ -737,7 +872,7 @@ export function RawFilesManagerModal({
                   </div>
 
                   {/* Optional concise single-line hint / merge provenance */}
-                  {isMergedAway && mergedDescription && (
+                  {mergedDescription && (
                     <p
                       className="mt-0.5 pl-8 text-[11px] font-medium text-slate-500 truncate"
                       title={source.mergedReason || mergedDescription}
@@ -815,17 +950,27 @@ export function RawFilesManagerModal({
                         <button
                           type="button"
                           disabled={isProcessing || isBatchBusy || isDeleting || isMoving}
-                          onClick={async () => {
-                            setDeletingId(source.driveFileId);
-                            try {
-                              await onDeleteSource(member.id, source);
-                            } finally {
-                              setDeletingId(null);
-                            }
-                          }}
+                          onClick={() => setDeletePromptEntry(entry)}
                           className="h-8 w-8 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 inline-flex items-center justify-center shrink-0 transition-colors disabled:opacity-45"
                           title={isDeleting ? 'Đang xóa tệp...' : 'Xóa tệp gốc này'}
                           aria-label={isDeleting ? 'Đang xóa tệp' : 'Xóa tệp gốc'}
+                        >
+                          {isDeleting ? (
+                            <LoaderCircle className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Trash2 className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                      )}
+
+                      {onDismissMergedEntry && isMergedAway && (
+                        <button
+                          type="button"
+                          disabled={isProcessing || isBatchBusy || isDeleting || isMoving}
+                          onClick={() => setDeletePromptEntry(entry)}
+                          className="h-8 w-8 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 inline-flex items-center justify-center shrink-0 transition-colors disabled:opacity-45"
+                          title="Xóa mục đã gộp khỏi danh sách"
+                          aria-label="Xóa mục đã gộp khỏi danh sách"
                         >
                           {isDeleting ? (
                             <LoaderCircle className="w-3.5 h-3.5 animate-spin" />
@@ -879,7 +1024,8 @@ export function RawFilesManagerModal({
                       )}
                     </div>
                   </div>
-                </div>
+                  </div>
+                </Fragment>
               );
             })
           )}
@@ -896,6 +1042,83 @@ export function RawFilesManagerModal({
           </button>
         </div>
       </section>
+
+      {deletePromptEntry && (
+        <div
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/60 p-3"
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && !deletingId) setDeletePromptEntry(null);
+          }}
+        >
+          <section
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="delete-source-title"
+            className="w-full max-w-sm rounded-2xl bg-white p-4 shadow-2xl space-y-3"
+          >
+            <div>
+              <h4 id="delete-source-title" className="text-sm font-extrabold text-slate-900">
+                {deletePromptEntry.isMergedAway ? 'Xóa mục khỏi danh sách?' : 'Xóa tài liệu?'}
+              </h4>
+              <p className="mt-1 text-xs text-slate-600 break-words">
+                {deletePromptEntry.source.fileName}
+                {!deletePromptEntry.isMergedAway && deletePromptLinkedEvents.length > 0
+                  ? ` · ${deletePromptLinkedEvents.length} sự kiện liên kết`
+                  : ''}
+              </p>
+              {deletePromptEntry.isMergedAway && (
+                <p className="mt-1 text-xs text-slate-600">
+                  Tài liệu đã được gộp hoặc dọn. Thao tác này chỉ xóa mục khỏi danh sách, không xóa sự kiện y tế.
+                </p>
+              )}
+            </div>
+            <div className="grid gap-2">
+              {deletePromptEntry.isMergedAway ? (
+                <button
+                  type="button"
+                  disabled={Boolean(deletingId)}
+                  onClick={() => void confirmMergedEntryDismissal()}
+                  className="rounded-xl bg-rose-600 px-3 py-2.5 text-xs font-extrabold text-white hover:bg-rose-700 disabled:opacity-50"
+                >
+                  {deletingId ? 'Đang xóa...' : 'Xóa khỏi danh sách'}
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    disabled={Boolean(deletingId)}
+                    onClick={() => void confirmSourceDeletion(false)}
+                    className="rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-xs font-bold text-slate-800 hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    {deletingId ? 'Đang xóa...' : 'Chỉ tài liệu'}
+                  </button>
+                  {deletePromptLinkedEvents.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={Boolean(deletingId)}
+                      onClick={() => void confirmSourceDeletion(true)}
+                      className="rounded-xl bg-rose-600 px-3 py-2.5 text-xs font-extrabold text-white hover:bg-rose-700 disabled:opacity-50"
+                    >
+                      {deletingId
+                        ? 'Đang xóa...'
+                        : `Tài liệu + ${deletePromptLinkedEvents.length} sự kiện`}
+                    </button>
+                  )}
+                </>
+              )}
+              <button
+                type="button"
+                disabled={Boolean(deletingId)}
+                onClick={() => setDeletePromptEntry(null)}
+                className="rounded-xl px-3 py-2 text-xs font-bold text-slate-600 hover:bg-slate-100 disabled:opacity-50"
+              >
+                Hủy
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
 
       {/* Relocate File Modal */}
       {relocatingSourceInfo && (

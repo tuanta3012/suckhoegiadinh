@@ -129,6 +129,50 @@ describe('local sync outbox', () => {
     expect(await outbox.listProfileSaves('lan@example.com')).toHaveLength(0);
   });
 
+  it('discards every queued operation scoped to a retired workspace', async () => {
+    const store = new MemoryStore();
+    const outbox = createLocalSyncOutbox(store);
+    await outbox.enqueueMemberSave('lan@example.com', 'workspace-old', member, profile, true);
+    await outbox.enqueueProfileSave('lan@example.com', 'profile-1', profile);
+    await outbox.enqueueMemberSave('lan@example.com', 'workspace-new', {
+      ...member,
+      id: 'member-2',
+      profileFileId: 'profile-2',
+    }, { ...profile, member: { ...member, id: 'member-2', profileFileId: 'profile-2' } }, true);
+    const oldUpload = {
+      id: 'upload-old',
+      kind: 'raw_upload',
+      accountEmail: 'lan@example.com',
+      workspaceRootId: 'workspace-old',
+      member,
+      fileName: 'old.pdf',
+      mimeType: 'application/pdf',
+      fileSize: 10,
+      payloadPath: 'health_sync_outbox_v1/lan%40example.com/upload-old.bin',
+      queuedAt: 1,
+    };
+    const newUpload = { ...oldUpload, id: 'upload-new', workspaceRootId: 'workspace-new' };
+    await store.writeBase64(oldUpload.payloadPath, 'b2xk');
+    await store.writeText('health_sync_outbox_v1/lan%40example.com/upload-old.json', JSON.stringify(oldUpload));
+    await store.writeBase64(newUpload.payloadPath.replace('upload-old', 'upload-new'), 'bmV3');
+    await store.writeText('health_sync_outbox_v1/lan%40example.com/upload-new.json', JSON.stringify({
+      ...newUpload,
+      payloadPath: newUpload.payloadPath.replace('upload-old', 'upload-new'),
+    }));
+
+    expect(await outbox.discardWorkspaceOperations(
+      'lan@example.com',
+      'workspace-old',
+      ['member-1'],
+      ['profile-1'],
+    )).toBe(3);
+    expect(await outbox.listMemberSaves('lan@example.com')).toHaveLength(1);
+    expect(await outbox.listProfileSaves('lan@example.com')).toHaveLength(0);
+    expect(await outbox.listUploads('lan@example.com')).toHaveLength(1);
+    expect(store.has(oldUpload.payloadPath)).toBe(false);
+    expect(store.has(newUpload.payloadPath.replace('upload-old', 'upload-new'))).toBe(true);
+  });
+
   it('clears queued operations and upload payloads for all accounts', async () => {
     const store = new MemoryStore();
     const outbox = createLocalSyncOutbox(store);

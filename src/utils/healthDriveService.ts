@@ -23,6 +23,7 @@ import {
   readHealthWorkspaceAssignment,
   removeHealthWorkspaceAssignment,
   registerHealthWorkspaceRelay,
+  deleteHealthWorkspaceRegistration,
   unregisterHealthWorkspace,
   type HealthWorkspaceAssignment,
   type WorkspaceAccessRole,
@@ -1488,29 +1489,31 @@ export async function deleteHealthWorkspaceFolder(rootFolderId: string): Promise
     void clearWorkspaceCache(userEmail);
   }
   
-  // 2. Xóa đăng ký Firestore Registry
-  const unregisterPromise = unregisterHealthWorkspace(rootFolderId).catch((error) => {
-    console.warn('[Discovery] Không thể xóa Index Firestore cho Workspace đã xóa:', error);
-  });
-
-  // 3. Xóa dữ liệu con và thư mục gốc
-  // Chúng ta thực hiện xóa thư mục gốc trực tiếp. Drive API v3 delete trên một thư mục
-  // sẽ xóa toàn bộ nội dung bên trong nó một cách đệ quy.
+  // 2. Drive folders do not recursively delete their children through files.delete.
   try {
+    let descendants: DriveFile[] = [];
+    try {
+      descendants = await listFolderContentsRecursively(rootFolderId);
+    } catch (error) {
+      if (!isMissingWorkspaceError(error)) throw error;
+    }
+    const files = descendants.filter((file) => file.mimeType !== FOLDER_MIME);
+    const folders = descendants
+      .filter((file) => file.mimeType === FOLDER_MIME)
+      .reverse();
+    await deleteDriveFilesBatch([...files, ...folders].map((file) => file.id));
     await deleteDriveFile(rootFolderId);
   } catch (error) {
-    console.warn('[Drive Deletion] Không thể xóa thư mục gốc, thử xóa đệ quy thủ công...', error);
-    // Fallback: Nếu xóa thư mục gốc lỗi, thử xóa từng phần
-    try {
-      const descendants = await listFolderContentsRecursively(rootFolderId);
-      await deleteDriveFilesBatch(descendants.map((file) => file.id));
-      await deleteDriveFile(rootFolderId);
-    } catch (innerError) {
-      console.warn('[Drive Deletion] Thất bại hoàn toàn khi xóa Workspace trên Drive.', innerError);
-    }
+    throw new Error(
+      `Không thể xóa Workspace trên Google Drive: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+      { cause: error },
+    );
   }
 
-  await unregisterPromise;
+  // 3. Xóa toàn bộ đăng ký Workspace và danh sách thành viên trong Firestore.
+  await deleteHealthWorkspaceRegistration(rootFolderId);
 }
 
 export async function factoryResetWorkspaceFolder(
@@ -2173,39 +2176,6 @@ export async function revokeDriveFolderAccess(folderId: string, memberEmail: str
 
 export async function listRawFiles(member: FamilyMember): Promise<DriveFile[]> {
   return listFiles(member.driveFolderId);
-}
-
-export async function cleanupExpiredRawFiles(
-  workspace: HealthDriveWorkspace,
-  now = new Date(),
-): Promise<{ deleted: number; retained: number }> {
-  const cutoff = new Date(now);
-  cutoff.setFullYear(cutoff.getFullYear() - 3);
-  let deleted = 0;
-  let retained = 0;
-
-  for (const member of workspace.family.members) {
-    const profileData = await loadHealthProfile(member.profileFileId);
-    const profile = parseHealthProfile(profileData, member);
-    const rawFiles = await listRawFiles(member);
-    for (const file of rawFiles) {
-      const createdTime = new Date(file.createdTime || '');
-      if (!Number.isFinite(createdTime.getTime()) || createdTime >= cutoff) continue;
-      if (!canDeleteRawSource(profile, file.id)) {
-        retained++;
-        continue;
-      }
-
-      await deleteDriveFile(file.id);
-      profile.sources = profile.sources.map((source) =>
-        source.driveFileId === file.id ? { ...source, rawDeletedAt: now.toISOString() } : source,
-      );
-      profile.updatedAt = now.toISOString();
-      const saved = await saveHealthProfile(member.profileFileId, profile);
-      Object.assign(profile, saved);
-    }
-  }
-  return { deleted, retained };
 }
 
 export interface WorkspaceSyncVersionSnapshot {

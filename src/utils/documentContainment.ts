@@ -21,8 +21,9 @@ const MIN_PAGE_WORDS = 8;
 const MIN_SHINGLE_COUNT = 8;
 const DOCUMENT_COVERAGE_THRESHOLD = 0.90;
 const EQUIVALENT_COVERAGE_THRESHOLD = 0.92;
-const PAGE_COVERAGE_THRESHOLD = 0.80;
+const PAGE_COVERAGE_THRESHOLD = 0.94;
 const REFLOW_DOCUMENT_COVERAGE_THRESHOLD = 0.92;
+const SAFE_DELETION_COVERAGE_THRESHOLD = 0.98;
 const MAX_INDEX_CHARACTERS = 120_000;
 
 export function createDocumentContentIndex(value: unknown): DocumentContentIndex {
@@ -36,6 +37,20 @@ export function createDocumentContentIndex(value: unknown): DocumentContentIndex
     pages: complete ? pages : [],
     complete,
   };
+}
+
+export function hasCompleteDocumentPageCoverage(
+  index: DocumentContentIndex,
+  expectedPageCount?: number,
+  processedPageCount?: number,
+): boolean {
+  if (!index.complete || index.pages.length === 0) return false;
+  const expectedPages = Number.isInteger(expectedPageCount) && (expectedPageCount || 0) > 0
+    ? expectedPageCount
+    : undefined;
+  if (expectedPages === undefined) return true;
+  return index.pages.length === expectedPages &&
+    (processedPageCount === undefined || processedPageCount >= expectedPages);
 }
 
 function normalizeText(text: string): string {
@@ -89,6 +104,20 @@ function documentCoverage(candidatePages: string[], containerPages: string[]): n
   const candidateShingles = getShingles(candidateWords);
   if (candidateShingles.size < MIN_SHINGLE_COUNT) return 0;
   return coverage(candidateShingles, getShingles(containerWords));
+}
+
+export function isDocumentSafelyContained(
+  candidate: DocumentContentIndex,
+  container: DocumentContentIndex,
+): boolean {
+  if (!candidate.complete || !container.complete || candidate.pages.length === 0 || container.pages.length === 0) {
+    return false;
+  }
+
+  return (
+    documentCoverage(candidate.pages, container.pages) >= SAFE_DELETION_COVERAGE_THRESHOLD &&
+    candidate.pages.every((page) => isPageCovered(page, container.pages))
+  );
 }
 
 export function compareDocumentContainment(

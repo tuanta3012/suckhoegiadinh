@@ -115,6 +115,87 @@ describe('cleanupWorkspaceDuplicates', () => {
     expect(deleteFile).not.toHaveBeenCalled();
   });
 
+  it('retains both originals when OCR text only partially overlaps', async () => {
+    const sharedText = 'Kết quả khám sức khỏe định kỳ của bệnh nhân Nguyễn Văn An ngày 10 tháng 3 năm 2026. ' +
+      'Bác sĩ ghi nhận thông tin cơ sở y tế, xét nghiệm máu, nước tiểu, khoảng tham chiếu, tình trạng sức khỏe và hướng dẫn theo dõi.';
+    const profile = createProfile([
+      {
+        ...makeSource('file-1'),
+        contentIndexComplete: true,
+        contentIndexPages: [`${sharedText} Phần bổ sung A ghi nhận chỉ số men gan và kết quả siêu âm ổ bụng.`],
+      },
+      {
+        ...makeSource('file-2'),
+        contentIndexComplete: true,
+        contentIndexPages: [`${sharedText} Phần bổ sung B ghi nhận huyết áp, nhịp tim và lịch tái khám.`],
+      },
+    ]);
+    profile.timeline.push({
+      ...profile.timeline[0],
+      id: 'event-2',
+      sourceFileId: 'file-2',
+      sourceFileName: 'report.pdf',
+    });
+    const deleteFile = vi.fn();
+
+    await cleanupWorkspaceDuplicates(
+      workspace,
+      async () => profile,
+      async (_fileId, value) => value,
+      async () => [
+        { id: 'file-1', name: 'report-a.pdf', mimeType: 'application/pdf', createdTime: '2026-03-10', md5Checksum: 'a'.repeat(32) },
+        { id: 'file-2', name: 'report-b.pdf', mimeType: 'application/pdf', createdTime: '2026-03-11', md5Checksum: 'b'.repeat(32) },
+      ],
+      deleteFile,
+    );
+
+    expect(deleteFile).not.toHaveBeenCalled();
+    expect(profile.sources.every((source) => !source.rawDeletedAt)).toBe(true);
+  });
+
+  it('does not delete a child when the parent OCR index omits source pages', async () => {
+    const sharedText = 'Phiếu khám tổng quát bệnh nhân Nguyễn Văn An ngày 10 tháng 3 năm 2026. ' +
+      'Glucose 5.2 mmol/L HbA1c 5.4 phần trăm Creatinin 78 micromol trên lít; bác sĩ hướng dẫn theo dõi.';
+    const profile = createProfile([
+      {
+        ...makeSource('file-parent'),
+        totalPages: 2,
+        processedPages: 2,
+        contentIndexComplete: true,
+        contentIndexPages: [`${sharedText} Nội dung bổ sung của trang đầu.`],
+      },
+      {
+        ...makeSource('file-child'),
+        totalPages: 1,
+        processedPages: 1,
+        contentIndexComplete: true,
+        contentIndexPages: [sharedText],
+      },
+    ]);
+    profile.timeline[0].sourceFileId = 'file-parent';
+    profile.timeline[0].sourceFileName = 'parent.pdf';
+    profile.timeline.push({
+      ...profile.timeline[0],
+      id: 'event-child',
+      sourceFileId: 'file-child',
+      sourceFileName: 'child.pdf',
+    });
+    const deleteFile = vi.fn();
+
+    await cleanupWorkspaceDuplicates(
+      workspace,
+      async () => profile,
+      async (_fileId, value) => value,
+      async () => [
+        { id: 'file-parent', name: 'parent.pdf', mimeType: 'application/pdf', createdTime: '2026-03-10', md5Checksum: 'a'.repeat(32) },
+        { id: 'file-child', name: 'child.pdf', mimeType: 'application/pdf', createdTime: '2026-03-11', md5Checksum: 'b'.repeat(32) },
+      ],
+      deleteFile,
+    );
+
+    expect(deleteFile).not.toHaveBeenCalled();
+  });
+
   it('trashes exact checksum duplicates only after the canonical OCR result is saved', async () => {
     const rawFiles: DriveFile[] = [
       { id: 'file-1', name: 'report.pdf', mimeType: 'application/pdf', createdTime: '2026-03-10', size: '100', md5Checksum: 'a'.repeat(32) },
@@ -136,6 +217,27 @@ describe('cleanupWorkspaceDuplicates', () => {
     expect(saveProfile.mock.calls[0][1].timeline[0].sourceFileId).toBe('file-1');
     expect(saveProfile.mock.calls.at(-1)?.[1].sources.find((source) => source.driveFileId === 'file-2')?.rawDeletedAt)
       .toBeTruthy();
+  });
+
+  it('reports cleanup failures instead of returning a success-shaped result', async () => {
+    const rawFiles: DriveFile[] = [
+      { id: 'file-1', name: 'report.pdf', mimeType: 'application/pdf', createdTime: '2026-03-10', md5Checksum: 'a'.repeat(32) },
+      { id: 'file-2', name: 'copy.pdf', mimeType: 'application/pdf', createdTime: '2026-03-11', md5Checksum: 'a'.repeat(32) },
+    ];
+    const deleteFile = vi.fn(async () => {
+      throw new Error('Drive unavailable');
+    });
+
+    const result = await cleanupWorkspaceDuplicates(
+      workspace,
+      async () => createProfile([makeSource('file-1'), { ...makeSource('file-2'), fileName: 'copy.pdf' }]),
+      async (_fileId, value) => value,
+      async () => rawFiles,
+      deleteFile,
+    );
+
+    expect(result.errors).toBe(1);
+    expect(result.deletedRawFiles).toBe(0);
   });
 
   it('preserves metadata when cleaning multiple checksum groups in one profile', async () => {
@@ -199,7 +301,7 @@ describe('cleanupWorkspaceDuplicates', () => {
     expect(deleteFile).not.toHaveBeenCalled();
   });
 
-  it('merges an earlier standalone lab slip into a comprehensive checkup within the clinical episode window and trashes the redundant lab raw file', async () => {
+  it('merges events with structured containment but preserves raw when OCR text cannot prove file containment', async () => {
     const rawFiles: DriveFile[] = [
       { id: 'file-lab', name: 'xet-nghiem-08-06.pdf', mimeType: 'application/pdf', createdTime: '2026-06-08T10:00:00Z', md5Checksum: 'c'.repeat(32) },
       { id: 'file-checkup', name: 'ho-so-2026.pdf', mimeType: 'application/pdf', createdTime: '2026-06-11T10:00:00Z', md5Checksum: 'd'.repeat(32) },
@@ -268,15 +370,15 @@ describe('cleanupWorkspaceDuplicates', () => {
       deleteFile,
     );
 
-    expect(result.deletedRawFiles).toBe(1);
+    expect(result.deletedRawFiles).toBe(0);
     expect(result.mergedEvents).toBe(1);
-    expect(deleteFile).toHaveBeenCalledWith('file-lab');
+    expect(deleteFile).not.toHaveBeenCalled();
     expect(savedProfile.timeline).toHaveLength(1);
     expect(savedProfile.timeline[0].type).toBe('comprehensive_exam');
     expect(savedProfile.timeline[0].title).toBe('Hồ sơ sức khỏe định kỳ năm 2026');
     expect(savedProfile.timeline[0].date).toBe('2026-06-11');
     expect(savedProfile.timeline[0].additionalSources?.map((s) => s.driveFileId)).toEqual(['file-lab']);
-    expect(savedProfile.sources.find((s) => s.driveFileId === 'file-lab')?.rawDeletedAt).toBeTruthy();
+    expect(savedProfile.sources.find((s) => s.driveFileId === 'file-lab')?.rawDeletedAt).toBeUndefined();
   });
 
   it('merges same-day lab and prescription events, records deletedEvents tombstones, and prevents resurrection on Drive profile merge', async () => {
@@ -370,14 +472,30 @@ describe('cleanupWorkspaceDuplicates', () => {
     ).toBe('ev-rx-main');
   });
 
-  it('retains shared files gracefully when permission_denied is returned during containment cleanup', async () => {
+  it('retains non-identical contained documents as linked event sources', async () => {
     const rawFiles: DriveFile[] = [
       { id: 'file-full', name: 'full.pdf', mimeType: 'application/pdf', createdTime: '2026-03-10', size: '200', md5Checksum: 'a'.repeat(32) },
       { id: 'file-sub', name: 'sub.pdf', mimeType: 'application/pdf', createdTime: '2026-03-11', size: '100', md5Checksum: 'b'.repeat(32) },
     ];
     let profile = createProfile([
-      { ...makeSource('file-full'), fileName: 'full.pdf', fileHash: 'a'.repeat(64) },
-      { ...makeSource('file-sub'), fileName: 'sub.pdf', fileHash: 'b'.repeat(64) },
+      {
+        ...makeSource('file-full'),
+        fileName: 'full.pdf',
+        fileHash: 'a'.repeat(64),
+        contentIndexComplete: true,
+        contentIndexPages: [
+          'Phiếu khám tổng quát bệnh nhân Nguyễn Văn An ngày 10 tháng 3 năm 2026. Glucose 5.2 mmol/L HbA1c 5.4 phần trăm Creatinin 78 micromol trên lít. Bác sĩ kết luận sức khỏe ổn định, kê đơn thuốc và hẹn tái khám sau sáu tháng.',
+        ],
+      },
+      {
+        ...makeSource('file-sub'),
+        fileName: 'sub.pdf',
+        fileHash: 'b'.repeat(64),
+        contentIndexComplete: true,
+        contentIndexPages: [
+          'Phiếu khám tổng quát bệnh nhân Nguyễn Văn An ngày 10 tháng 3 năm 2026. Glucose 5.2 mmol/L HbA1c 5.4 phần trăm Creatinin 78 micromol trên lít.',
+        ],
+      },
     ]);
     profile.timeline = [
       {
@@ -424,10 +542,10 @@ describe('cleanupWorkspaceDuplicates', () => {
     );
 
     expect(result.deletedRawFiles).toBe(0);
-    expect(deleteFile).toHaveBeenCalledWith('file-sub');
+    expect(deleteFile).not.toHaveBeenCalled();
     expect(restoreFile).not.toHaveBeenCalled();
     const mergedSub = profile.sources.find((s) => s.driveFileId === 'file-sub');
-    expect(mergedSub?.mergedIntoFileId).toBe('file-full');
+    expect(mergedSub?.mergedIntoFileId).toBeUndefined();
     expect(mergedSub?.rawDeletedAt).toBeUndefined();
   });
 });

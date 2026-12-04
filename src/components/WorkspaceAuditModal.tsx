@@ -27,7 +27,7 @@ interface WorkspaceAuditModalProps {
   profiles: Record<string, HealthProfile>;
   userEmail: string | null;
   onClose: () => void;
-  onFactoryReset: () => Promise<void>;
+  onFactoryReset: () => Promise<boolean>;
   onCleanupComplete?: () => Promise<void> | void;
   showToast: (msg: string, type: 'success' | 'error' | 'info') => void;
 }
@@ -43,7 +43,11 @@ export function WorkspaceAuditModal({
   showToast,
 }: WorkspaceAuditModalProps) {
   const [isCleaning, setIsCleaning] = useState(false);
-  const [cleanResult, setCleanResult] = useState<{ deletedRawFiles: number; mergedEvents: number } | null>(null);
+  const [cleanResult, setCleanResult] = useState<{
+    deletedRawFiles: number;
+    mergedEvents: number;
+    errors: number;
+  } | null>(null);
   const [progressMsg, setProgressMsg] = useState('');
   const [progressPercent, setProgressPercent] = useState(0);
 
@@ -88,8 +92,10 @@ export function WorkspaceAuditModal({
       setCleanResult(result);
       await onCleanupComplete?.();
       showToast(
-        `Đã dọn dẹp sạch sẽ: Xóa ${result.deletedRawFiles} tệp thừa & Hợp nhất ${result.mergedEvents} sự kiện!`,
-        'success'
+        result.errors > 0
+          ? `Đã rà soát xong nhưng có ${result.errors} lỗi cần kiểm tra.`
+          : `Đã dọn dẹp: Xóa ${result.deletedRawFiles} tệp thừa & Hợp nhất ${result.mergedEvents} sự kiện!`,
+        result.errors > 0 ? 'error' : 'success',
       );
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Không thể dọn dẹp thư mục.', 'error');
@@ -101,8 +107,8 @@ export function WorkspaceAuditModal({
   const executeFactoryReset = async () => {
     setIsResetting(true);
     try {
-      await onFactoryReset();
-      showToast('Đã xóa toàn bộ dữ liệu và khởi tạo lại Workspace sạch sẽ.', 'success');
+      const completed = await onFactoryReset();
+      if (!completed) return;
       onClose();
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Không thể khởi tạo lại thư mục.', 'error');
@@ -177,10 +183,18 @@ export function WorkspaceAuditModal({
             )}
 
             {cleanResult && !isCleaning && (
-              <div className="p-3 bg-emerald-950/40 border border-emerald-500/30 text-emerald-300 rounded-xl text-xs flex items-center gap-2 animate-in fade-in">
-                <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
+              <div className={`p-3 rounded-xl text-xs flex items-center gap-2 animate-in fade-in ${
+                cleanResult.errors > 0
+                  ? 'bg-amber-950/40 border border-amber-500/30 text-amber-300'
+                  : 'bg-emerald-950/40 border border-emerald-500/30 text-emerald-300'
+              }`}>
+                {cleanResult.errors > 0
+                  ? <ShieldAlert className="w-5 h-5 text-amber-400 shrink-0" />
+                  : <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />}
                 <span>
-                  Đã dọn dẹp thành công: Xóa <b>{cleanResult.deletedRawFiles}</b> tệp raw thừa & Hợp nhất <b>{cleanResult.mergedEvents}</b> sự kiện!
+                  {cleanResult.errors > 0
+                    ? <>Đã rà soát có lỗi: <b>{cleanResult.errors}</b>. Đã xóa <b>{cleanResult.deletedRawFiles}</b> tệp raw và hợp nhất <b>{cleanResult.mergedEvents}</b> sự kiện.</>
+                    : <>Đã dọn dẹp: Xóa <b>{cleanResult.deletedRawFiles}</b> tệp raw thừa & Hợp nhất <b>{cleanResult.mergedEvents}</b> sự kiện.</>}
                 </span>
               </div>
             )}

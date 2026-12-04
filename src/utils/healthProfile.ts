@@ -263,22 +263,57 @@ export function upsertDeletionTombstones(
   );
 }
 
-function mergeSourceContributionsList(
+export function mergeHealthSourceContributions(
   ...collections: Array<HealthSource['sourceContributions']>
 ): HealthSource['sourceContributions'] {
   const rawContributions = collections.flatMap((c) => c || []);
   if (rawContributions.length === 0) return undefined;
   const uniqueContributions = new Map<string, NonNullable<HealthSource['sourceContributions']>[number]>();
   for (const item of rawContributions) {
+    const sourceId = item.sourceDriveFileId?.trim();
     const hashKey = item.fileHash?.trim().toLowerCase();
-    const key = hashKey ? `hash:${hashKey}` : `name:${item.fileName.trim().toLowerCase()}`;
+    const key = sourceId
+      ? `source:${sourceId}`
+      : hashKey
+        ? `hash:${item.hashAlgorithm}:${hashKey}`
+        : `name:${item.fileName.trim().toLowerCase()}:${item.uploadedAt}`;
     const existing = uniqueContributions.get(key);
-    if (!existing || (item.uploadedAt || '') >= (existing.uploadedAt || '')) {
+    if (!existing) {
       uniqueContributions.set(key, item);
+    } else {
+      const selected = (item.uploadedAt || '') >= (existing.uploadedAt || '') ? item : existing;
+      const other = selected === item ? existing : item;
+      uniqueContributions.set(key, { ...other, ...selected });
     }
   }
   const merged = [...uniqueContributions.values()];
   return merged.length > 0 ? merged : undefined;
+}
+
+export function compareHealthSourceRetention(left: HealthSource, right: HealthSource): number {
+  const leftRank = [
+    left.contentIndexComplete ? 1 : 0,
+    left.contentIndexPages?.length || 0,
+    left.processedPages || 0,
+    left.totalPages || 0,
+    left.status === 'processed' ? 1 : 0,
+    left.digitizedAt ? 1 : 0,
+    left.fileSize || 0,
+  ];
+  const rightRank = [
+    right.contentIndexComplete ? 1 : 0,
+    right.contentIndexPages?.length || 0,
+    right.processedPages || 0,
+    right.totalPages || 0,
+    right.status === 'processed' ? 1 : 0,
+    right.digitizedAt ? 1 : 0,
+    right.fileSize || 0,
+  ];
+
+  for (let index = 0; index < leftRank.length; index++) {
+    if (leftRank[index] !== rightRank[index]) return rightRank[index] - leftRank[index];
+  }
+  return left.uploadedAt.localeCompare(right.uploadedAt) || left.driveFileId.localeCompare(right.driveFileId);
 }
 
 function scoreOwnedSourceCandidate(source: HealthSource): number {
@@ -345,7 +380,7 @@ export function normalizeProfileSources(
           ? sanitizedSource
           : prev;
       const other = preferred === prev ? sanitizedSource : prev;
-      const mergedContribs = mergeSourceContributionsList(
+      const mergedContribs = mergeHealthSourceContributions(
         other.sourceContributions,
         preferred.sourceContributions,
       );
@@ -357,54 +392,7 @@ export function normalizeProfileSources(
     }
   }
 
-  // Khử trùng lặp các mục sở hữu có cùng fileHash
-  const byHash = new Map<string, HealthSource>();
-  const noHashSources: HealthSource[] = [];
-
-  for (const source of ownedById.values()) {
-    const normHash = source.fileHash?.trim().toLowerCase();
-    if (!normHash) {
-      noHashSources.push(source);
-      continue;
-    }
-    const existing = byHash.get(normHash);
-    if (!existing) {
-      byHash.set(normHash, source);
-      continue;
-    }
-
-    const keepIncoming = scoreOwnedSourceCandidate(source) > scoreOwnedSourceCandidate(existing);
-    const canonical = keepIncoming ? source : existing;
-    const dropped = keepIncoming ? existing : source;
-    const droppedAsContribution: NonNullable<HealthSource['sourceContributions']>[number] = {
-      fileName: dropped.fileName,
-      fileHash: normHash,
-      hashAlgorithm: /^[a-f0-9]{32}$/.test(normHash) ? 'md5' : 'sha256',
-      uploadedAt: dropped.uploadedAt,
-      disposition: 'duplicate',
-      reason: 'Khử trùng lặp theo fileHash trong danh sách nguồn',
-      ...(dropped.fileSize !== undefined ? { fileSize: dropped.fileSize } : {}),
-      ...(dropped.totalPages !== undefined ? { totalPages: dropped.totalPages } : {}),
-      sourceDriveFileId: dropped.driveFileId,
-    };
-    const mergedContribs = mergeSourceContributionsList(
-      dropped.sourceContributions,
-      canonical.sourceContributions,
-      [droppedAsContribution],
-    );
-    byHash.set(normHash, {
-      ...canonical,
-      ...(mergedContribs ? { sourceContributions: mergedContribs } : {}),
-    });
-    if (dropped.driveFileId !== canonical.driveFileId) {
-      extraTombstones.push({
-        id: dropped.driveFileId,
-        deletedAt: dropped.rawDeletedAt || now,
-      });
-    }
-  }
-
-  const normalizedSources = [...byHash.values(), ...noHashSources]
+  const normalizedSources = [...ownedById.values()]
     .map(annotateSourceSyncFlag)
     .sort((left, right) => left.uploadedAt.localeCompare(right.uploadedAt));
 
@@ -479,19 +467,10 @@ export function mergeHealthProfiles(
       continue;
     }
 
-    const rawContributions = [
-      ...(previous.sourceContributions || []),
-      ...(source.sourceContributions || []),
-    ];
-    const uniqueContributions = new Map<string, (typeof rawContributions)[0]>();
-    for (const item of rawContributions) {
-      const key = item.fileName.trim().toLowerCase();
-      const existing = uniqueContributions.get(key);
-      if (!existing || (item.uploadedAt || '') >= (existing.uploadedAt || '')) {
-        uniqueContributions.set(key, item);
-      }
-    }
-    const mergedContributions = [...uniqueContributions.values()];
+    const mergedContributions = mergeHealthSourceContributions(
+      previous.sourceContributions,
+      source.sourceContributions,
+    ) || [];
 
     const selected = source.status === 'processed' ? source : previous;
     const latestRestoredAt = resolveLatestIsoTimestamp(previous.restoredAt, source.restoredAt);
@@ -1078,6 +1057,98 @@ export function canDeleteRawSource(profile: HealthProfile, sourceFileId: string)
       source.digitizedAt &&
       profile.timeline.some((event) => event.sourceFileId === sourceFileId),
   );
+}
+
+export function removeHealthSource(
+  profile: HealthProfile,
+  sourceFileId: string,
+  deleteLinkedEvents: boolean,
+  now = new Date().toISOString(),
+): HealthProfile {
+  const removedEvents = deleteLinkedEvents
+    ? profile.timeline.filter(
+        (event) =>
+          event.sourceFileId === sourceFileId ||
+          event.additionalSources?.some((source) => source.driveFileId === sourceFileId),
+      )
+    : [];
+  const removedEventIds = removedEvents.map((event) => ({ id: event.id, deletedAt: now }));
+  const nextTimeline = removedEvents.length > 0
+    ? profile.timeline.filter((event) => !removedEvents.some((removed) => removed.id === event.id))
+    : profile.timeline;
+  const nextDeletedEvents = upsertDeletionTombstones(profile.deletedEvents, removedEventIds);
+  const nextDeletedSources = upsertDeletionTombstones(profile.deletedSources, [
+    { id: sourceFileId, deletedAt: now },
+  ]);
+  const didRemoveEvents = removedEvents.length > 0;
+  const nextSources = profile.sources
+    .filter((source) => source.driveFileId !== sourceFileId)
+    .map((source) => {
+      if (!source.sourceContributions?.length) return source;
+      const sourceContributions = source.sourceContributions.filter(
+        (contribution) => contribution.sourceDriveFileId !== sourceFileId,
+      );
+      return sourceContributions.length === source.sourceContributions.length
+        ? source
+        : {
+            ...source,
+            sourceContributions: sourceContributions.length > 0 ? sourceContributions : undefined,
+          };
+    });
+
+  return {
+    ...profile,
+    sources: nextSources,
+    timeline: nextTimeline,
+    ...(didRemoveEvents ? { timelineUpdatedAt: now } : {}),
+    deletedSources: nextDeletedSources,
+    ...(nextDeletedEvents.length > 0 ? { deletedEvents: nextDeletedEvents } : {}),
+    ...(didRemoveEvents
+      ? {
+          aiDeepAnalysis: undefined,
+          aiAnalysis: undefined,
+          aiAnalysisInvalidatedAt: now,
+          summary: summarizeTimeline(nextTimeline, profile.summary.narrative, profile.member),
+        }
+      : {}),
+    updatedAt: now,
+  };
+}
+
+export function removeHealthSourceContribution(
+  profile: HealthProfile,
+  canonicalSourceId: string,
+  contribution: NonNullable<HealthSource['sourceContributions']>[number],
+  now = new Date().toISOString(),
+): HealthProfile {
+  const canonicalSource = profile.sources.find((source) => source.driveFileId === canonicalSourceId);
+  if (!canonicalSource) throw new Error('Không tìm thấy tài liệu chính để cập nhật nguồn đã gộp.');
+
+  const matchesContribution = (item: NonNullable<HealthSource['sourceContributions']>[number]) =>
+    contribution.sourceDriveFileId
+      ? item.sourceDriveFileId === contribution.sourceDriveFileId
+      : item.fileName === contribution.fileName &&
+        item.fileHash === contribution.fileHash &&
+        item.uploadedAt === contribution.uploadedAt &&
+        item.disposition === contribution.disposition;
+  const currentContributions = canonicalSource.sourceContributions || [];
+  const nextContributions = currentContributions.filter((item) => !matchesContribution(item));
+  if (nextContributions.length === currentContributions.length) {
+    throw new Error('Nguồn đã gộp không còn trong hồ sơ; hãy tải lại danh sách tài liệu.');
+  }
+
+  return {
+    ...profile,
+    sources: profile.sources.map((source) =>
+      source.driveFileId === canonicalSourceId
+        ? {
+            ...source,
+            sourceContributions: nextContributions.length > 0 ? nextContributions : undefined,
+          }
+        : source,
+    ),
+    updatedAt: now,
+  };
 }
 
 function normalizeExtractedKey(key: string): string {
@@ -2241,15 +2312,7 @@ function sanitizeHealthSource(raw: any): HealthSource | null {
               : {}),
           }));
 
-          const uniqueByFileName = new Map<string, (typeof valid)[0]>();
-          for (const item of valid) {
-            const key = item.fileName.trim().toLowerCase();
-            const existing = uniqueByFileName.get(key);
-            if (!existing || (item.uploadedAt || '') >= (existing.uploadedAt || '')) {
-              uniqueByFileName.set(key, item);
-            }
-          }
-          return [...uniqueByFileName.values()];
+          return mergeHealthSourceContributions(valid) || [];
         })()
       : undefined,
   };
@@ -2576,7 +2639,17 @@ function reconcileTimelineWithSourceIndexes(
       nextFollowUp !== event.nextFollowUp ||
       expectedResultDate !== event.expectedResultDate ||
       expectedResultDescription !== event.expectedResultDescription;
-    if (!recoveredAny && reviewNotes.length === 0 && !strippedFalsePositiveBp) return event;
+    const hasMissingRelatedSource = relatedSources.some(
+      (source) =>
+        source.driveFileId !== event.sourceFileId &&
+        !event.additionalSources?.some((item) => item.driveFileId === source.driveFileId),
+    );
+    if (
+      !recoveredAny &&
+      reviewNotes.length === 0 &&
+      !strippedFalsePositiveBp &&
+      !hasMissingRelatedSource
+    ) return event;
 
     const linkedSources = new Map(
       (event.additionalSources || []).map((source) => [source.driveFileId, source]),
@@ -2829,19 +2902,10 @@ export function mergeDuplicateMemberProfiles(
       sourcesById.set(sanitizedSource.driveFileId, sanitizedSource);
       continue;
     }
-    const rawContributions = [
-      ...(previous.sourceContributions || []),
-      ...(sanitizedSource.sourceContributions || []),
-    ];
-    const uniqueContributions = new Map<string, (typeof rawContributions)[0]>();
-    for (const item of rawContributions) {
-      const key = item.fileName.trim().toLowerCase();
-      const existing = uniqueContributions.get(key);
-      if (!existing || (item.uploadedAt || '') >= (existing.uploadedAt || '')) {
-        uniqueContributions.set(key, item);
-      }
-    }
-    const mergedContributions = [...uniqueContributions.values()];
+    const mergedContributions = mergeHealthSourceContributions(
+      previous.sourceContributions,
+      sanitizedSource.sourceContributions,
+    ) || [];
     const selected = sanitizedSource.status === 'processed' ? sanitizedSource : previous;
     sourcesById.set(sanitizedSource.driveFileId, {
       ...previous,
@@ -2859,10 +2923,14 @@ export function mergeDuplicateMemberProfiles(
     const previous = eventsById.get(event.id);
     if (!previous) {
       eventsById.set(event.id, event);
-    } else if (event.recordedAt > previous.recordedAt) {
-      eventsById.set(event.id, event);
-    } else if (previous.recordedAt === event.recordedAt && !sameHealthEventContent(previous, event)) {
-      eventsById.set(event.id, mergeHealthEvents(previous, event, now));
+    } else if (sameHealthEventContent(previous, event)) {
+      if (event.recordedAt > previous.recordedAt) eventsById.set(event.id, event);
+    } else {
+      const mergedEvent = mergeHealthEvents(previous, event, now);
+      eventsById.set(event.id, {
+        ...mergedEvent,
+        recordedAt: event.recordedAt > previous.recordedAt ? event.recordedAt : previous.recordedAt,
+      });
     }
   }
 

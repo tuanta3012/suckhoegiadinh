@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  clearOcrRecoveryJobs,
   readOcrRecoveryJobs,
   removeOcrRecoveryJob,
   upsertOcrRecoveryJob,
@@ -57,6 +58,23 @@ describe('OCR recovery local storage', () => {
     expect(remaining).toHaveLength(1);
     expect(removeOcrRecoveryJob('workspace-1', 'drive-file-1', storage)).toEqual([]);
     expect(storage.length).toBe(0);
+  });
+
+  it('clears recovery metadata only for the specified workspace', () => {
+    const storage = createStorage();
+    const job = {
+      driveFileId: 'drive-file-1',
+      status: 'interrupted' as const,
+      progressPercent: 24,
+      updatedAt: Date.now(),
+    };
+    upsertOcrRecoveryJob('workspace-old', job, storage);
+    upsertOcrRecoveryJob('workspace-new', { ...job, driveFileId: 'drive-file-2' }, storage);
+
+    clearOcrRecoveryJobs('workspace-old', storage);
+
+    expect(readOcrRecoveryJobs('workspace-old', storage)).toEqual([]);
+    expect(readOcrRecoveryJobs('workspace-new', storage)).toHaveLength(1);
   });
 
   it('rejects malformed saved state instead of hiding corruption', () => {

@@ -80,7 +80,6 @@ import type {
 } from '../types';
 import {
   addDriveFamilyMember,
-  cleanupExpiredRawFiles,
   clearWorkspaceCache,
   createHealthWorkspace,
   deleteDriveFamilyMember,
@@ -141,9 +140,13 @@ import {
   digitizeHealthSource,
   mergeDuplicateMemberProfiles,
   mergeHealthProfiles,
+  mergeHealthSourceContributions,
   parseHealthProfile,
+  compareHealthSourceRetention,
   getProfileDataUpdatedAt,
   isNarrativeSummaryCurrent,
+  removeHealthSource,
+  removeHealthSourceContribution,
   summarizeTimeline,
   updateTimelineEventInProfile,
   upsertDeletionTombstones,
@@ -188,7 +191,6 @@ import { WorkspaceAuditModal } from './WorkspaceAuditModal';
 import { GoogleCalendarSyncModal } from './GoogleCalendarSyncModal';
 import {
   computeFileFingerprint,
-  compareStructuredEventContainment,
   consolidateTimelineEvents,
   detectDuplicateFile,
   detectCrossMemberDuplicateFile,
@@ -197,8 +199,14 @@ import {
   mergeHealthEvents,
   preserveOrganizedEventClinicalData,
 } from '../utils/deduplicationService';
-import { compareDocumentContainment, createDocumentContentIndex } from '../utils/documentContainment';
 import {
+  compareDocumentContainment,
+  createDocumentContentIndex,
+  hasCompleteDocumentPageCoverage,
+  isDocumentSafelyContained,
+} from '../utils/documentContainment';
+import {
+  clearOcrRecoveryJobs,
   readOcrRecoveryJobs,
   removeOcrRecoveryJob,
   upsertOcrRecoveryJob,
@@ -473,6 +481,8 @@ interface DigitizationDraft {
   extracted: Partial<HealthEvent>;
   contentIndexPages: string[];
   contentIndexComplete: boolean;
+  totalPages?: number;
+  processedPages?: number;
   sourceContributions?: NonNullable<HealthSource['sourceContributions']>;
   queueContext?: QueueItemContext;
 }
@@ -758,6 +768,28 @@ export function HealthDashboard({
   );
   const [rootIdInput, setRootIdInput] = useState('');
   const [workspace, setWorkspace] = useState<HealthDriveWorkspace>(offlineStartup.workspace);
+  const [unavailableWorkspaceRootId, setUnavailableWorkspaceRootId] = useState<string | null>(null);
+  const unavailableWorkspaceRootIdRef = useRef<string | null>(null);
+  const isCurrentWorkspaceUnavailable = Boolean(
+    workspace.rootFolderId !== 'local_offline_workspace' &&
+    unavailableWorkspaceRootId === workspace.rootFolderId,
+  );
+  const markWorkspaceUnavailable = useCallback((rootFolderId: string, message: string) => {
+    if (!rootFolderId || rootFolderId === 'local_offline_workspace') return;
+    if (unavailableWorkspaceRootIdRef.current === rootFolderId) return;
+    unavailableWorkspaceRootIdRef.current = rootFolderId;
+    setUnavailableWorkspaceRootId(rootFolderId);
+    showToast(message, 'error');
+  }, [showToast]);
+  useEffect(() => {
+    if (
+      unavailableWorkspaceRootIdRef.current &&
+      unavailableWorkspaceRootIdRef.current !== workspace.rootFolderId
+    ) {
+      unavailableWorkspaceRootIdRef.current = null;
+      setUnavailableWorkspaceRootId(null);
+    }
+  }, [workspace.rootFolderId]);
   const hasRemoteWorkspace = workspace.rootFolderId !== 'local_offline_workspace';
   const needsDriveAuthorization = !driveAuthorized || driveRequestFailed;
   const driveActionLabel = !userEmail
@@ -1170,6 +1202,7 @@ export function HealthDashboard({
   const [sourceQueue, setSourceQueue] = useState<QueuedSourceItem[]>([]);
   const [queueStatus, setQueueStatus] = useState<{ current: number; total: number } | null>(null);
   const queueStatusRef = useRef<{ current: number; total: number } | null>(null);
+  const queueStagingRef = useRef(false);
   const batchFailureCountRef = useRef(0);
   const activeQueueRunIdRef = useRef<number | null>(null);
   const activeQueueItemTokenRef = useRef<string | null>(null);
@@ -2047,11 +2080,37 @@ export function HealthDashboard({
   ): Promise<void> {
     if (files.length === 0) return;
     if (
+      queueStagingRef.current ||
       queueStatusRef.current ||
       activeQueueRunIdRef.current !== null ||
       isUploadingRef.current
     ) {
       showToast('Đang có hàng đợi xử lý tài liệu chạy. Hãy đợi hoàn tất hoặc bấm "Dừng xử lý".', 'info');
+      return;
+    }
+
+    queueStagingRef.current = true;
+    try {
+      await stageFilesAndStartReserved(files, memberId);
+    } catch (error) {
+      showToast(
+        error instanceof Error
+          ? `Không thể bắt đầu xử lý tài liệu: ${error.message}`
+          : 'Không thể bắt đầu xử lý tài liệu.',
+        'error',
+      );
+    } finally {
+      queueStagingRef.current = false;
+    }
+  }
+
+  async function stageFilesAndStartReserved(
+    files: File[],
+    memberId?: string,
+  ): Promise<void> {
+    if (files.length === 0) return;
+    if (unavailableWorkspaceRootIdRef.current === workspaceRef.current?.rootFolderId) {
+      showToast('Kho dữ liệu cũ không còn liên kết. Bạn chỉ có thể xem dữ liệu đã lưu; hãy chờ Admin mời vào kho mới trước khi tải tài liệu.', 'error');
       return;
     }
     if (files.some((file) => file.size > MAX_UPLOAD_BYTES)) {
@@ -2405,6 +2464,7 @@ export function HealthDashboard({
   ): Promise<void> {
     if (items.length === 0) return;
     if (
+      queueStagingRef.current ||
       queueStatusRef.current ||
       activeQueueRunIdRef.current !== null ||
       isUploadingRef.current
@@ -2840,6 +2900,13 @@ export function HealthDashboard({
       const isMissing = isMissingWorkspaceError(error);
       if (isMissing) {
         console.warn('[Sync] Thư mục workspace hiện tại không còn tồn tại trên Drive:', workspace.rootFolderId);
+        if (!isWorkspaceAdmin) {
+          markWorkspaceUnavailable(
+            workspace.rootFolderId,
+            'Kho dữ liệu trên Drive đã bị xóa hoặc mất liên kết. Dữ liệu đã lưu vẫn được giữ để xem; tải tài liệu mới đã bị khóa.',
+          );
+          return false;
+        }
         purgeDeletedWorkspaceState(userEmail);
         if (userEmail) {
           const cleanUser = userEmail.trim().toLowerCase();
@@ -2899,6 +2966,7 @@ export function HealthDashboard({
         isLoading ||
         isUploading ||
         isUploadingRef.current ||
+        queueStagingRef.current ||
         queueStatusRef.current !== null ||
         activeQueueRunIdRef.current !== null ||
         (typeof navigator !== 'undefined' && !navigator.onLine)
@@ -2979,7 +3047,17 @@ export function HealthDashboard({
         await reloadProfiles(synchronized);
         lastSyncedVersionDigestRef.current = snapshot.digest;
       } catch (error) {
-        console.warn('[Periodic Sync] Lightweight metadata check skipped:', error);
+        if (
+          isMissingWorkspaceError(error) &&
+          workspaceRef.current?.rootFolderId === currentWorkspace.rootFolderId
+        ) {
+          markWorkspaceUnavailable(
+            currentWorkspace.rootFolderId,
+            'Kho dữ liệu trên Drive không còn khả dụng. Dữ liệu đã lưu vẫn được giữ để xem; tải tài liệu mới đã bị khóa.',
+          );
+        } else {
+          console.warn('[Periodic Sync] Lightweight metadata check skipped:', error);
+        }
       } finally {
         periodicSyncPollInFlightRef.current = false;
       }
@@ -2993,11 +3071,11 @@ export function HealthDashboard({
       cancelled = true;
       window.clearInterval(intervalId);
     };
-  }, [driveAuthorized, userEmail, workspace?.rootFolderId, isLoading, isUploading]);
-  async function handleFactoryReset() {
+  }, [driveAuthorized, userEmail, workspace?.rootFolderId, isLoading, isUploading, markWorkspaceUnavailable]);
+  async function handleFactoryReset(): Promise<boolean> {
     if (isLoading || isUploading || uploadQueueRef.current.length > 0) {
       showToast('Hãy đợi các thao tác tải lên hoặc đồng bộ hiện tại kết thúc rồi thử xóa lại.', 'info');
-      return;
+      return false;
     }
     const normalizeEmail = (email?: string | null) => email?.trim().toLowerCase() || '';
     const currentEmail = normalizeEmail(userEmail || getSignedInGoogleEmail());
@@ -3032,7 +3110,7 @@ export function HealthDashboard({
         confirmLabel: selfMember ? 'Xóa dữ liệu của tôi' : 'Xóa dữ liệu thiết bị',
       });
     }
-    if (!confirmed) return;
+    if (!confirmed) return false;
     if (willDeleteEntireWorkspace) {
       onDriveWorkspaceReset();
     }
@@ -3050,11 +3128,7 @@ export function HealthDashboard({
       // 3. Xóa dữ liệu Google Drive và Registry nếu có quyền
       if (willDeleteEntireWorkspace && oldRootFolderId) {
         showToast('Đang xóa toàn bộ thư mục Workspace trên Google Drive...', 'info');
-        try {
-          await deleteHealthWorkspaceFolder(oldRootFolderId);
-        } catch (delError) {
-          console.warn('[FactoryReset] Lỗi khi xóa trên Google Drive:', delError);
-        }
+        await deleteHealthWorkspaceFolder(oldRootFolderId);
       } else if (willDeleteSelfMember && selfMember && workspace) {
         showToast('Đang xóa tài liệu và hồ sơ cá nhân của bạn trên Google Drive...', 'info');
         try {
@@ -3099,7 +3173,6 @@ export function HealthDashboard({
           `${PROFILE_ROOT_KEY}_`,
           'health_ocr_recovery_v1_',
           'health_pending_member_deletions_v1_',
-          'health_retention_',
           'health_local_profile_',
         ];
         const keysToRemove: string[] = [];
@@ -3139,17 +3212,24 @@ export function HealthDashboard({
       digitizationLogger.clearLogs();
       setIsSyncing(false);
       discoveryAttemptedRef.current = true;
-      showToast('Đã xóa sạch toàn bộ dữ liệu trên Google Drive và thiết bị thành công.', 'success');
+      showToast(
+        willDeleteEntireWorkspace
+          ? 'Đã xóa dữ liệu Workspace trên Google Drive, Firestore và thiết bị.'
+          : willDeleteSelfMember
+            ? 'Đã xóa dữ liệu hồ sơ của bạn trên Google Drive và thiết bị.'
+            : 'Đã xóa dữ liệu trên thiết bị.',
+        'success',
+      );
+      return true;
     } catch (err) {
       console.error('[FactoryReset] Reset failed:', err);
-      showToast('Đã xảy ra lỗi trong quá trình xóa dữ liệu.', 'error');
+      throw err;
     } finally {
       isResettingRef.current = false;
       setIsLoading(false);
     }
   }
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const cleanupInFlight = useRef(false);
   const { confirm } = useConfirmDialog();
   const {
     updateInfo,
@@ -3583,6 +3663,8 @@ export function HealthDashboard({
     }
   }, [canManageAiResources, showAiResourcesModal]);
   const purgeDeletedWorkspaceState = useCallback((email?: string | null) => {
+    unavailableWorkspaceRootIdRef.current = null;
+    setUnavailableWorkspaceRootId(null);
     const cleanEmail = email ? email.trim().toLowerCase() : null;
     if (typeof localStorage !== 'undefined') {
       localStorage.removeItem(PROFILE_ROOT_KEY);
@@ -3606,7 +3688,59 @@ export function HealthDashboard({
     setErrorMessage('');
     showToast('Kho dữ liệu trên Google Drive đã bị xóa. Ứng dụng đã tự động dọn sạch dữ liệu cũ trên thiết bị.', 'info');
   }, [showToast]);
+  const clearRetiredWorkspaceDeviceState = useCallback(async (
+    oldWorkspace: HealthDriveWorkspace,
+    email: string,
+  ) => {
+    if (oldWorkspace.rootFolderId === 'local_offline_workspace') return;
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanupErrors: string[] = [];
 
+    try {
+      if (localStorage.getItem(PROFILE_ROOT_KEY) === oldWorkspace.rootFolderId) {
+        localStorage.removeItem(PROFILE_ROOT_KEY);
+      }
+      const accountRootKey = `${PROFILE_ROOT_KEY}_${cleanEmail}`;
+      if (localStorage.getItem(accountRootKey) === oldWorkspace.rootFolderId) {
+        localStorage.removeItem(accountRootKey);
+      }
+      localStorage.removeItem(offlineCacheKey(LOCAL_WORKSPACE_KEY, cleanEmail));
+      localStorage.removeItem(offlineCacheKey(LOCAL_PROFILES_KEY, cleanEmail));
+    } catch (error) {
+      cleanupErrors.push(error instanceof Error ? error.message : 'Không thể xóa cache cục bộ cũ.');
+    }
+
+    try {
+      await clearWorkspaceCache(cleanEmail);
+    } catch (error) {
+      cleanupErrors.push(error instanceof Error ? error.message : 'Không thể xóa liên kết cache cũ.');
+    }
+
+    if (supportsDurableOfflineQueue()) {
+      try {
+        await localSyncOutbox.discardWorkspaceOperations(
+          cleanEmail,
+          oldWorkspace.rootFolderId,
+          oldWorkspace.family.members.map((member) => member.id),
+          oldWorkspace.family.members.map((member) => member.profileFileId),
+        );
+      } catch (error) {
+        cleanupErrors.push(error instanceof Error ? error.message : 'Không thể dọn hàng đợi đồng bộ cũ.');
+      }
+    }
+
+    try {
+      clearOcrRecoveryJobs(oldWorkspace.rootFolderId);
+      setOcrRecoveryJobs([]);
+    } catch (error) {
+      cleanupErrors.push(error instanceof Error ? error.message : 'Không thể dọn trạng thái OCR cũ.');
+    }
+
+    if (cleanupErrors.length > 0) {
+      console.error('[Workspace switch] Một phần dữ liệu cục bộ cũ chưa được dọn sạch.', cleanupErrors);
+      showToast('Đã chuyển kho mới nhưng còn dữ liệu chờ dọn trên thiết bị. Vui lòng tải lại ứng dụng để thử lại.', 'error');
+    }
+  }, [showToast]);
   const openWorkspace = useCallback(
     async (
       id: string,
@@ -3624,6 +3758,10 @@ export function HealthDashboard({
           !authIdentityRef.current.driveAuthorized
         ) {
           return false;
+        }
+        if (unavailableWorkspaceRootIdRef.current === opened.rootFolderId) {
+          unavailableWorkspaceRootIdRef.current = null;
+          setUnavailableWorkspaceRootId(null);
         }
         if (userEmail) {
           localStorage.setItem(
@@ -3649,8 +3787,15 @@ export function HealthDashboard({
       } catch (error) {
         const isNotFound = isMissingWorkspaceError(error);
         if (isNotFound) {
-          purgeDeletedWorkspaceState(userEmail);
-          if (userEmail) {
+          if (isWorkspaceAdmin) {
+            purgeDeletedWorkspaceState(userEmail);
+          } else {
+            markWorkspaceUnavailable(
+              id.trim(),
+              'Kho dữ liệu trên Drive không còn khả dụng. Dữ liệu đã lưu vẫn được giữ để xem; tải tài liệu mới đã bị khóa.',
+            );
+          }
+          if (isWorkspaceAdmin && userEmail) {
             void unregisterHealthWorkspace(id.trim()).catch(() => {});
           }
         } else {
@@ -3663,7 +3808,7 @@ export function HealthDashboard({
         setIsLoading(false);
       }
     },
-    [purgeDeletedWorkspaceState, reloadProfiles, showToast, userEmail]
+    [isWorkspaceAdmin, markWorkspaceUnavailable, purgeDeletedWorkspaceState, reloadProfiles, showToast, userEmail]
   );
   useEffect(() => {
     if (
@@ -3679,27 +3824,68 @@ export function HealthDashboard({
     const unsubscribe = subscribeHealthWorkspaceAssignments(
       userEmail,
       (assignment) => {
-        if (!assignment || disposed) return;
+        if (disposed) return;
+        if (!assignment) {
+          const current = workspaceRef.current;
+          if (
+            !isWorkspaceAdmin &&
+            current &&
+            current.rootFolderId !== 'local_offline_workspace'
+          ) {
+            markWorkspaceUnavailable(
+              current.rootFolderId,
+              'Workspace đã bị gỡ khỏi tài khoản hoặc bị xóa. Dữ liệu đã lưu vẫn được giữ để xem; tải tài liệu mới đã bị khóa.',
+            );
+          }
+          return;
+        }
         const key = `${assignment.rootFolderId}:${assignment.familyFileId}:${assignment.updatedAt}`;
         if (handledAssignmentKey === key) return;
         handledAssignmentKey = key;
         let startedSync = false;
         void (async () => {
           const current = workspaceRef.current;
+          let currentWorkspaceUnavailable = Boolean(
+            current &&
+            unavailableWorkspaceRootIdRef.current === current.rootFolderId,
+          );
+          if (
+            current &&
+            current.rootFolderId !== 'local_offline_workspace' &&
+            current.rootFolderId !== assignment.rootFolderId &&
+            !currentWorkspaceUnavailable
+          ) {
+            try {
+              await fetchWorkspaceSyncVersionSnapshot(current);
+            } catch (error) {
+              if (isMissingWorkspaceError(error)) {
+                currentWorkspaceUnavailable = true;
+                markWorkspaceUnavailable(
+                  current.rootFolderId,
+                  'Kho dữ liệu cũ trên Drive không còn tồn tại. Đang tự động chuyển sang Workspace mới được chia sẻ.',
+                );
+              } else {
+                console.warn('[WorkspaceAccess] Không thể xác minh Workspace hiện tại trước khi chuyển.', error);
+              }
+            }
+          }
           if (
             current &&
             current.rootFolderId !== 'local_offline_workspace' &&
             current.rootFolderId !== assignment.rootFolderId
           ) {
-            const shouldSwitch = await confirm({
-              title: 'Có lời mời Workspace mới',
-              message: `Tài khoản ${userEmail} được mời vào một Workspace khác. Bạn có muốn chuyển sang Workspace đó không?`,
-              confirmLabel: 'Mở Workspace',
-            });
-            if (!shouldSwitch) return;
+            if (!currentWorkspaceUnavailable) {
+              const shouldSwitch = await confirm({
+                title: 'Có lời mời Workspace mới',
+                message: `Tài khoản ${userEmail} được mời vào một Workspace khác. Bạn có muốn chuyển sang Workspace đó không?`,
+                confirmLabel: 'Mở Workspace',
+              });
+              if (!shouldSwitch) return;
+            }
           } else if (
             current?.rootFolderId === assignment.rootFolderId &&
-            current.familyFileId === assignment.familyFileId
+            current.familyFileId === assignment.familyFileId &&
+            !currentWorkspaceUnavailable
           ) {
             return;
           }
@@ -3712,6 +3898,15 @@ export function HealthDashboard({
             authIdentityRef.current.userEmail !== userEmail ||
             !authIdentityRef.current.driveAuthorized
           ) return;
+          if (currentWorkspaceUnavailable) {
+            if (current && current.rootFolderId !== opened.rootFolderId) {
+              profilesRef.current = {};
+              setProfiles({});
+              await clearRetiredWorkspaceDeviceState(current, userEmail);
+            }
+            unavailableWorkspaceRootIdRef.current = null;
+            setUnavailableWorkspaceRootId(null);
+          }
           localStorage.setItem(`${PROFILE_ROOT_KEY}_${userEmail.trim().toLowerCase()}`, opened.rootFolderId);
           localStorage.setItem(PROFILE_ROOT_KEY, opened.rootFolderId);
           workspaceRef.current = opened;
@@ -3737,14 +3932,13 @@ export function HealthDashboard({
 
             if (isMissing) {
               console.warn('[WorkspaceAccess] Thư mục được chỉ định không còn tồn tại trên Google Drive:', assignment.rootFolderId);
-              if (userEmail) {
-                localStorage.removeItem(`${PROFILE_ROOT_KEY}_${cleanUser}`);
-                localStorage.removeItem(PROFILE_ROOT_KEY);
-                localStorage.removeItem(`health_ws_cache_${encodeURIComponent(cleanUser)}`);
-                purgeDeletedWorkspaceState(userEmail);
-              }
-
               if (isCurrentUserAdmin) {
+                if (userEmail) {
+                  localStorage.removeItem(`${PROFILE_ROOT_KEY}_${cleanUser}`);
+                  localStorage.removeItem(PROFILE_ROOT_KEY);
+                  localStorage.removeItem(`health_ws_cache_${encodeURIComponent(cleanUser)}`);
+                  purgeDeletedWorkspaceState(userEmail);
+                }
                 // Tự động gỡ liên kết chết trên Firestore để không lặp lại lỗi
                 void unregisterHealthWorkspace(assignment.rootFolderId).catch(() => {});
                 // Tự động tìm kiếm thư mục Drive hợp lệ khác hoặc fallback
@@ -3761,9 +3955,17 @@ export function HealthDashboard({
                     setWorkspace(fallback);
                     showToast('Kho dữ liệu cũ trên Drive không còn tồn tại. Hãy bấm "Tạo kho dữ liệu" để khởi tạo kho mới.', 'info');
                   }
-                }).catch(() => {});
+                }).catch((recoveryError) => {
+                  console.error('[WorkspaceAccess] Không thể khôi phục kho Admin sau khi workspace bị xóa.', recoveryError);
+                });
                 return;
               } else {
+                if (workspaceRef.current?.rootFolderId === assignment.rootFolderId) {
+                  markWorkspaceUnavailable(
+                    assignment.rootFolderId,
+                    'Kho dữ liệu được chia sẻ không còn khả dụng. Dữ liệu đã lưu vẫn được giữ để xem; tải tài liệu mới đã bị khóa.',
+                  );
+                }
                 setErrorMessage(
                   `Chưa thể truy cập kho dữ liệu được chia sẻ (ID: ${assignment.rootFolderId}). Hãy nhờ Admin (${assignment.adminEmail}) bấm "Đồng bộ quyền truy cập" trong mục Gia đình.`,
                 );
@@ -3799,7 +4001,17 @@ export function HealthDashboard({
       disposed = true;
       unsubscribe();
     };
-  }, [confirm, driveAuthorized, isOnline, reloadProfiles, showToast, userEmail]);
+  }, [
+    clearRetiredWorkspaceDeviceState,
+    confirm,
+    driveAuthorized,
+    isOnline,
+    isWorkspaceAdmin,
+    markWorkspaceUnavailable,
+    reloadProfiles,
+    showToast,
+    userEmail,
+  ]);
   useEffect(() => {
     if (
       !driveAuthorized ||
@@ -3818,6 +4030,7 @@ export function HealthDashboard({
   }, [driveAuthorized, userEmail, hasRemoteWorkspace, isLoading, isSyncing, members, profiles, triggerAutoCalendarSync]);
 
   const syncStatus = useMemo(() => {
+    if (isCurrentWorkspaceUnavailable) return 'workspace_unavailable';
     if (!isOnline) return 'offline';
     if (isSyncing) return 'syncing';
     if (isLoading || isUploading || isSummarizing || isRefining) return 'busy';
@@ -3829,7 +4042,7 @@ export function HealthDashboard({
     }
     if (!workspace || workspace.rootFolderId === 'local_offline_workspace') return 'unlinked';
     return 'online';
-  }, [driveAuthorized, isOnline, isSyncing, isLoading, isUploading, isSummarizing, isRefining, pendingLocalUploadCount, profiles, workspace, userEmail]);
+  }, [driveAuthorized, isCurrentWorkspaceUnavailable, isOnline, isSyncing, isLoading, isUploading, isSummarizing, isRefining, pendingLocalUploadCount, profiles, workspace, userEmail]);
   // Auto-connect to Drive Workspace on login
   useEffect(() => {
     if (
@@ -3881,7 +4094,12 @@ export function HealthDashboard({
               const cleanUser = userEmail.trim().toLowerCase();
               localStorage.removeItem(`${PROFILE_ROOT_KEY}_${cleanUser}`);
               localStorage.removeItem(PROFILE_ROOT_KEY);
-              localStorage.removeItem(`health_ws_cache_${encodeURIComponent(cleanUser)}`);
+              if (workspaceRef.current?.rootFolderId === savedRootId) {
+                markWorkspaceUnavailable(
+                  savedRootId,
+                  'Kho dữ liệu trên Drive không còn khả dụng. Dữ liệu đã lưu vẫn được giữ để xem; tải tài liệu mới đã bị khóa.',
+                );
+              }
             }
           }
         }
@@ -3898,6 +4116,14 @@ export function HealthDashboard({
           console.warn('[Auto-Connect] Không thể kiểm tra lời mời Workspace:', message);
         }
         if (cancelled) return;
+        if (
+          !assignment &&
+          workspaceRef.current &&
+          unavailableWorkspaceRootIdRef.current === workspaceRef.current.rootFolderId
+        ) {
+          setIsSyncing(false);
+          return;
+        }
         if (assignment) {
           const cleanUser = userEmail.trim().toLowerCase();
           const cleanAdmin = assignment.adminEmail?.trim().toLowerCase() || '';
@@ -3907,6 +4133,18 @@ export function HealthDashboard({
             const loaded = await openAssignedHealthWorkspace(assignment, userEmail);
             const opened = await applyPendingMemberDeletions(loaded);
             if (!cancelled) {
+              const cachedWorkspace = workspaceRef.current;
+              if (
+                cachedWorkspace &&
+                cachedWorkspace.rootFolderId !== opened.rootFolderId &&
+                unavailableWorkspaceRootIdRef.current === cachedWorkspace.rootFolderId
+              ) {
+                profilesRef.current = {};
+                setProfiles({});
+                await clearRetiredWorkspaceDeviceState(cachedWorkspace, userEmail);
+                unavailableWorkspaceRootIdRef.current = null;
+                setUnavailableWorkspaceRootId(null);
+              }
               localStorage.setItem(`${PROFILE_ROOT_KEY}_${cleanUser}`, opened.rootFolderId);
               localStorage.setItem(PROFILE_ROOT_KEY, opened.rootFolderId);
               setWorkspace(opened);
@@ -3934,16 +4172,23 @@ export function HealthDashboard({
             const isForbidden = /forbidden|403|permission/i.test(message);
 
             if (isMissing) {
-              localStorage.removeItem(`${PROFILE_ROOT_KEY}_${cleanUser}`);
-              localStorage.removeItem(PROFILE_ROOT_KEY);
-              localStorage.removeItem(`health_ws_cache_${encodeURIComponent(cleanUser)}`);
-              purgeDeletedWorkspaceState(userEmail);
-
               if (isCurrentUserAdmin) {
+                localStorage.removeItem(`${PROFILE_ROOT_KEY}_${cleanUser}`);
+                localStorage.removeItem(PROFILE_ROOT_KEY);
+                localStorage.removeItem(`health_ws_cache_${encodeURIComponent(cleanUser)}`);
+                purgeDeletedWorkspaceState(userEmail);
                 void unregisterHealthWorkspace(assignment.rootFolderId).catch(() => {});
                 console.info('[Auto-Connect] Đã gỡ bỏ đăng ký thư mục Admin bị xóa trên Drive, tiếp tục tìm kiếm...');
               } else {
-                setErrorMessage(`Chưa liên kết được thư mục của Admin (ID: ${assignment.rootFolderId}). Hãy kiểm tra xem bạn đã thấy thư mục này trong mục "Được chia sẻ với tôi" trên Google Drive chưa. Nếu chưa, hãy nhờ Admin bấm "Đồng bộ quyền truy cập" trong mục Gia đình.`);
+                if (workspaceRef.current?.rootFolderId === assignment.rootFolderId) {
+                  markWorkspaceUnavailable(
+                    assignment.rootFolderId,
+                    'Kho dữ liệu được chia sẻ không còn khả dụng. Dữ liệu đã lưu vẫn được giữ để xem; tải tài liệu mới đã bị khóa.',
+                  );
+                }
+                setErrorMessage(`Chưa liên kết được thư mục của Admin (ID: ${assignment.rootFolderId}). Dữ liệu đã lưu được giữ để xem; hãy nhờ Admin cấp lại liên kết Workspace.`);
+                setIsSyncing(false);
+                return;
               }
               // Tiếp tục xuống tìm kiếm thư mục Drive hợp lệ hoặc cho phép dùng kho cá nhân
             } else if (isForbidden) {
@@ -4020,35 +4265,18 @@ export function HealthDashboard({
       cancelled = true;
       setIsSyncing(false);
     };
-  }, [cacheOwnerEmail, driveAuthorized, isOnline, normalizedUserEmail, reloadProfiles, showToast, userEmail, workspace?.rootFolderId]);
-  // Clean expired raw files (>3 years) automatically
-  useEffect(() => {
-    if (
-      !workspace ||
-      !driveAuthorized ||
-      !isOnline ||
-      (typeof navigator !== 'undefined' && !navigator.onLine) ||
-      cleanupInFlight.current
-    ) return;
-    const lastRun = localStorage.getItem(`health_retention_${workspace.rootFolderId}`);
-    const today = new Date().toISOString().slice(0, 10);
-    if (lastRun === today) return;
-    cleanupInFlight.current = true;
-    void cleanupExpiredRawFiles(workspace)
-      .then(async (result) => {
-        localStorage.setItem(`health_retention_${workspace.rootFolderId}`, today);
-        if (result.deleted) {
-          showToast(`Đã dọn dẹp ${result.deleted} tệp y tế gốc đã số hóa quá 3 năm.`, 'info');
-          await reloadProfiles(workspace);
-        }
-      })
-      .catch((error: unknown) => {
-        console.warn('Lỗi dọn dẹp tệp cũ:', error);
-      })
-      .finally(() => {
-        cleanupInFlight.current = false;
-      });
-  }, [driveAuthorized, isOnline, reloadProfiles, showToast, workspace]);
+  }, [
+    cacheOwnerEmail,
+    clearRetiredWorkspaceDeviceState,
+    driveAuthorized,
+    isOnline,
+    markWorkspaceUnavailable,
+    normalizedUserEmail,
+    reloadProfiles,
+    showToast,
+    userEmail,
+    workspace?.rootFolderId,
+  ]);
   // Workspace assignments reload
   const workspaceRootFolderId = workspace?.rootFolderId;
   const workspaceFamilyFileId = workspace?.familyFileId;
@@ -4998,17 +5226,14 @@ export function HealthDashboard({
     }
   }
 
-  async function handleDeleteSource(memberId: string, source: HealthSource) {
+  async function handleDeleteSource(
+    memberId: string,
+    source: HealthSource,
+    deleteLinkedEvents: boolean,
+  ) {
     const member = members.find((m) => m.id === memberId);
     const profile = profilesRef.current[memberId] || profiles[memberId];
     if (!member) return;
-
-    const confirmed = await confirm({
-      title: `Xóa tệp "${source.fileName}"?`,
-      message: `Tệp gốc và các sự kiện y tế gắn trực tiếp với tệp này trên dòng thời gian của ${member.name} sẽ bị xóa.`,
-      confirmLabel: 'Xóa tệp',
-    });
-    if (!confirmed) return;
 
     try {
       const isRemoteWorkspace = Boolean(workspace && workspace.rootFolderId !== 'local_offline_workspace');
@@ -5025,48 +5250,47 @@ export function HealthDashboard({
         return;
       }
 
-      const now = new Date().toISOString();
-      const removedEventIds: Array<{ id: string; deletedAt: string }> = [];
-      const nextTimeline = (profile.timeline || []).flatMap((ev) => {
-        if (ev.sourceFileId === source.driveFileId) {
-          removedEventIds.push({ id: ev.id, deletedAt: now });
-          return [];
-        }
-        if (ev.additionalSources?.some((as) => as.driveFileId === source.driveFileId)) {
-          const remainingAdditional = ev.additionalSources.filter((as) => as.driveFileId !== source.driveFileId);
-          return [{
-            ...ev,
-            ...(remainingAdditional.length > 0 ? { additionalSources: remainingAdditional } : { additionalSources: undefined }),
-            recordedAt: now,
-          }];
-        }
-        return [ev];
-      });
-      const nextSources = (profile.sources || []).filter((s) => s.driveFileId !== source.driveFileId);
-      const deletedSources = upsertDeletionTombstones(profile.deletedSources, [{ id: source.driveFileId, deletedAt: now }]);
-      const deletedEvents = upsertDeletionTombstones(profile.deletedEvents, removedEventIds);
-
-      const updatedProfile: HealthProfile = {
-        ...profile,
-        sources: nextSources,
-        timeline: nextTimeline,
-        timelineUpdatedAt: now,
-        ...(deletedSources.length > 0 ? { deletedSources } : {}),
-        ...(deletedEvents.length > 0 ? { deletedEvents } : {}),
-        aiDeepAnalysis: undefined,
-        aiAnalysis: undefined,
-        aiAnalysisInvalidatedAt: now,
-        summary: summarizeTimeline(nextTimeline, profile.summary.narrative),
-        updatedAt: now,
-      };
+      const updatedProfile = removeHealthSource(
+        profile,
+        source.driveFileId,
+        deleteLinkedEvents,
+      );
       const saved = await saveHealthProfile(member.profileFileId, updatedProfile);
       profilesRef.current = { ...profilesRef.current, [member.id]: saved };
       setProfiles((prev) => ({ ...prev, [member.id]: saved }));
       void triggerAutoCalendarSync(members, profilesRef.current);
-      showToast(`Đã xóa tệp "${source.fileName}" thành công.`, 'success');
+      showToast(
+        deleteLinkedEvents
+          ? `Đã xóa tệp "${source.fileName}" và sự kiện liên kết.`
+          : `Đã xóa tệp "${source.fileName}"; sự kiện được giữ lại.`,
+        'success',
+      );
     } catch (error) {
       showToast(error instanceof Error ? error.message : 'Không thể xóa tệp.', 'error');
     }
+  }
+
+  async function handleDismissMergedEntry(
+    memberId: string,
+    source: HealthSource,
+    canonicalSource?: HealthSource,
+    absorbedContribution?: NonNullable<HealthSource['sourceContributions']>[number],
+  ) {
+    const member = members.find((item) => item.id === memberId);
+    const profile = profilesRef.current[memberId] || profiles[memberId];
+    if (!member || !profile) throw new Error('Không tìm thấy hồ sơ để cập nhật danh sách tài liệu.');
+
+    const updatedProfile = absorbedContribution
+      ? removeHealthSourceContribution(
+          profile,
+          canonicalSource?.driveFileId || source.mergedIntoFileId || '',
+          absorbedContribution,
+        )
+      : removeHealthSource(profile, source.driveFileId, false);
+    const saved = await saveHealthProfile(member.profileFileId, updatedProfile);
+    profilesRef.current = { ...profilesRef.current, [member.id]: saved };
+    setProfiles((previous) => ({ ...previous, [member.id]: saved }));
+    showToast(`Đã xóa "${source.fileName}" khỏi danh sách; sự kiện y tế vẫn được giữ nguyên.`, 'success');
   }
 
   async function handleRelocateSource(source: HealthSource, fromMemberId: string, toMemberId: string) {
@@ -5234,6 +5458,7 @@ export function HealthDashboard({
     const ocrController = startActiveOcrController();
     beginUploadOp(opToken);
     const currentWorkspace = workspaceRef.current;
+    const operationWorkspaceRootId = currentWorkspace.rootFolderId;
     const isLocalOnlyWorkspace =
       currentWorkspace.rootFolderId === 'local_offline_workspace' &&
       supportsDurableOfflineQueue();
@@ -5438,36 +5663,130 @@ export function HealthDashboard({
           activeProfile,
           effectiveMember,
         );
-        const match = sameMemberMatch || detectCrossMemberDuplicateFile(
-          { name: processedFile.name, size },
-          hash,
-          profilesRef.current,
-          effectiveMember.id,
-        );
+        const crossMemberMatch = sameMemberMatch
+          ? null
+          : detectCrossMemberDuplicateFile(
+              { name: processedFile.name, size },
+              hash,
+              profilesRef.current,
+              effectiveMember.id,
+            );
+        if (crossMemberMatch) {
+          digitizationLogger.log(
+            'info',
+            'cross_member_exact_hash',
+            `Tệp "${file.name}" có cùng nội dung với tài liệu trong hồ sơ ${crossMemberMatch.memberName || 'thành viên khác'}; tiếp tục nhận diện chủ thể và không tái sử dụng nguồn của hồ sơ khác.`,
+            {
+              fileName: file.name,
+              matchedMemberId: crossMemberMatch.memberId,
+              matchedSourceId: crossMemberMatch.existingSource.driveFileId,
+              targetMemberId: effectiveMember.id,
+            },
+          );
+        }
+        const match = sameMemberMatch;
         if (match) {
-          existingDriveFileId = match.existingSource.driveFileId;
-          if (options?.uploadedFile && options.uploadedFile.id !== existingDriveFileId) {
+          let uploadedDuplicateNeedsTracking = false;
+          const eventIsSaved = Boolean(match.linkedEvent);
+          const canSkipOcr =
+            match.existingSource.status === 'processed' &&
+            eventIsSaved;
+          const uploadedFileNeedsTracking = Boolean(
+            options?.uploadedFile &&
+            options.uploadedFile.id !== match.existingSource.driveFileId,
+          );
+          if (uploadedFileNeedsTracking && options?.uploadedFile) {
+            existingDriveFileId = options.uploadedFile.id;
+          }
+          if (canSkipOcr && (!options?.uploadedFile || uploadedFileNeedsTracking)) {
+            const profileForContribution =
+              profilesRef.current[effectiveMember.id] ||
+              activeProfile;
+            const canonicalSource = profileForContribution.sources.find(
+              (source) => source.driveFileId === match.existingSource.driveFileId,
+            );
+            if (!canonicalSource || !match.linkedEvent) {
+              throw new Error('Không tìm thấy nguồn chính hoặc sự kiện để ghi nhận tài liệu trùng.');
+            }
+            const contribution = {
+              fileName: file.name,
+              fileHash: hash,
+              hashAlgorithm: 'sha256' as const,
+              uploadedAt: options?.uploadedFile?.createdTime || new Date().toISOString(),
+              disposition: 'duplicate' as const,
+              reason: 'Trùng nội dung đã OCR và lưu trong cùng hồ sơ',
+              fileSize: size,
+              mergedIntoEventId: match.linkedEvent.id,
+              ...(uploadedFileNeedsTracking && options?.uploadedFile
+                ? { sourceDriveFileId: options.uploadedFile.id }
+                : {}),
+            };
+            const sourceContributions = mergeHealthSourceContributions(
+              canonicalSource.sourceContributions,
+              [contribution],
+            ) || [];
+            const profileWithContribution = {
+              ...profileForContribution,
+              sources: profileForContribution.sources.map((source) =>
+                source.driveFileId === canonicalSource.driveFileId
+                  ? { ...source, sourceContributions }
+                  : source,
+              ),
+              updatedAt: new Date().toISOString(),
+            };
+            const savedProfile = await saveHealthProfile(
+              effectiveMember.profileFileId,
+              profileWithContribution,
+            );
+            profilesRef.current = { ...profilesRef.current, [effectiveMember.id]: savedProfile };
+            setProfiles((previous) => ({ ...previous, [effectiveMember.id]: savedProfile }));
+            if (
+              uploadedFileNeedsTracking &&
+              savedProfile.syncPending &&
+              workspaceRef.current?.rootFolderId !== 'local_offline_workspace'
+            ) {
+              uploadedDuplicateNeedsTracking = true;
+              showToast(
+                `Đã nhận diện tệp trùng nhưng chưa xác nhận được lưu provenance lên Drive; giữ raw và tiếp tục OCR.`,
+                'info',
+              );
+            }
+          }
+
+          if (
+            uploadedFileNeedsTracking &&
+            options?.uploadedFile &&
+            !uploadedDuplicateNeedsTracking
+          ) {
+            existingDriveFileId = options.uploadedFile.id;
             try {
               const cleanupOutcome = await trashOrUnlinkDriveFile(
                 options.uploadedFile.id,
                 effectiveMember.driveFolderId,
               );
               if (cleanupOutcome === 'permission_denied') {
+                uploadedDuplicateNeedsTracking = true;
                 digitizationLogger.log(
                   'info',
                   'dedup_cleanup_permission_retained',
-                  `Đã nhận diện tệp trùng "${file.name}", giữ lại bản Drive cũ do tài khoản hiện tại chưa đủ quyền xóa.`,
+                  `Đã nhận diện tệp trùng "${file.name}", giữ lại bản Drive đã tải lên do tài khoản hiện tại chưa đủ quyền xóa; tiếp tục ghi nhận nguồn.`,
                   { driveFileId: options.uploadedFile.id, fileName: file.name },
                 );
               }
             } catch (error) {
+              uploadedDuplicateNeedsTracking = true;
               const message = error instanceof Error ? error.message : 'Lỗi không xác định.';
               showToast(`Đã nhận diện tệp trùng chính xác nhưng chưa dọn được bản Drive thừa: ${message}`, 'error');
             }
           }
+          existingDriveFileId = uploadedDuplicateNeedsTracking
+            ? options?.uploadedFile?.id
+            : match.existingSource.driveFileId;
 
-          const eventIsSaved = Boolean(match.linkedEvent);
-          if (match.existingSource.status === 'processed' && eventIsSaved) {
+          if (
+            !uploadedDuplicateNeedsTracking &&
+            canSkipOcr
+          ) {
             if (queueContext) cancelPrefetchedOcr(queueContext.itemToken);
             const memberMsg = match.memberName && match.memberName !== effectiveMember.name
               ? `trong hồ sơ của ${match.memberName}`
@@ -5506,6 +5825,7 @@ export function HealthDashboard({
       containmentCandidateProfiles.some((profile) =>
         Boolean(profile?.sources.some((source) =>
           source.status === 'processed' &&
+          source.subjectStatus !== 'unresolved' &&
           !source.rawDeletedAt &&
           (
             (source.contentIndexComplete && Boolean(source.contentIndexPages?.length)) ||
@@ -5723,6 +6043,12 @@ export function HealthDashboard({
           `Bắt đầu tải tệp "${processedFile.name}" (${(processedFile.size / 1024).toFixed(1)} KB) lên Google Drive của ${effectiveMember.name}...`,
           { fileName: processedFile.name, size: processedFile.size, memberName: effectiveMember.name, parallelOcr: shouldParallelizeOcrWithUpload }
         );
+        if (
+          unavailableWorkspaceRootIdRef.current === operationWorkspaceRootId ||
+          workspaceRef.current?.rootFolderId !== operationWorkspaceRootId
+        ) {
+          throw new Error('Workspace đã bị gỡ hoặc thay đổi trong khi OCR chạy; tài liệu chưa được tải lên kho cũ.');
+        }
         const uploaded = await uploadRawHealthFile(effectiveMember, processedFile);
         const uploadMs = uploadTimer();
         digitizationLogger.log(
@@ -5962,6 +6288,8 @@ export function HealthDashboard({
         extracted: result.extracted,
         contentIndexPages: result.contentIndexPages,
         contentIndexComplete: result.contentIndexComplete,
+        totalPages: result.totalPages || source?.totalPages,
+        processedPages: result.processedPages,
         queueContext,
       };
       setTrackerState((previous) => ({
@@ -6397,91 +6725,97 @@ export function HealthDashboard({
   async function cleanupContainedRawDocuments(
     member: FamilyMember,
     incomingSourceId: string,
-    preMergeContainmentHint?: {
-      existingSourceId: string;
-      relation: 'left_contains_right' | 'right_contains_left' | 'equivalent';
-    },
   ): Promise<void> {
     const isLocalWorkspace = workspaceRef.current?.rootFolderId === 'local_offline_workspace';
     let profile = profilesRef.current[member.id] || profiles[member.id];
     if (!profile || (!isLocalWorkspace && profile.syncPending)) return;
-    const incoming = profile.sources.find((source) => source.driveFileId === incomingSourceId);
+    let incoming = profile.sources.find((source) => source.driveFileId === incomingSourceId);
     if (
       !incoming ||
       incoming.status !== 'processed' ||
+      incoming.subjectStatus === 'unresolved' ||
       incoming.rawDeletedAt ||
       incoming.mergedIntoFileId ||
       !incoming.digitizedAt
     ) return;
 
-    const incomingEvents = profile.timeline.filter(
-      (event) =>
-        event.sourceFileId === incoming.driveFileId ||
-        event.additionalSources?.some((source) => source.driveFileId === incoming.driveFileId),
-    );
-    const hasIncomingIndex = Boolean(incoming.contentIndexComplete && incoming.contentIndexPages?.length);
-    if (!hasIncomingIndex && incomingEvents.length === 0 && !preMergeContainmentHint) return;
+    const candidateSourceIds = profile.sources
+      .filter((source) => source.driveFileId !== incomingSourceId)
+      .map((source) => source.driveFileId);
 
-    for (const existing of profile.sources) {
+    for (const existingSourceId of candidateSourceIds) {
+      incoming = profile.sources.find((source) => source.driveFileId === incomingSourceId);
+      const existing = profile.sources.find((source) => source.driveFileId === existingSourceId);
       if (
-        existing.driveFileId === incoming.driveFileId ||
+        !incoming ||
+        incoming.status !== 'processed' ||
+        incoming.subjectStatus === 'unresolved' ||
+        incoming.rawDeletedAt ||
+        incoming.mergedIntoFileId ||
+        !incoming.digitizedAt ||
+        !existing
+      ) return;
+      if (
         existing.status !== 'processed' ||
+        existing.subjectStatus === 'unresolved' ||
         existing.rawDeletedAt ||
         existing.mergedIntoFileId ||
         !existing.digitizedAt
       ) continue;
 
       let containmentRelation: 'left_contains_right' | 'right_contains_left' | 'equivalent' | null = null;
-      if (hasIncomingIndex && existing.contentIndexComplete && existing.contentIndexPages?.length) {
+      const existingHash = existing.fileHash?.trim().toLowerCase();
+      const incomingHash = incoming.fileHash?.trim().toLowerCase();
+      if (
+        existingHash &&
+        incomingHash &&
+        /^[a-f0-9]{64}$/.test(existingHash) &&
+        existingHash === incomingHash
+      ) {
+        containmentRelation = 'equivalent';
+      } else {
+        const existingIndex = createDocumentContentIndex(existing.contentIndexPages);
+        existingIndex.complete = Boolean(
+          existing.contentIndexComplete &&
+          hasCompleteDocumentPageCoverage(existingIndex, existing.totalPages, existing.processedPages),
+        );
+        const incomingIndex = createDocumentContentIndex(incoming.contentIndexPages);
+        incomingIndex.complete = Boolean(
+          incoming.contentIndexComplete &&
+          hasCompleteDocumentPageCoverage(incomingIndex, incoming.totalPages, incoming.processedPages),
+        );
+        if (!existingIndex.complete || !incomingIndex.complete) continue;
         const comparison = compareDocumentContainment(
-          { pages: existing.contentIndexPages, complete: true },
-          { pages: incoming.contentIndexPages || [], complete: true },
+          existingIndex,
+          incomingIndex,
         );
         if (
-          comparison.relation === 'right_contains_left' ||
-          comparison.relation === 'left_contains_right' ||
-          comparison.relation === 'equivalent'
+          comparison.relation === 'left_contains_right' &&
+          isDocumentSafelyContained(incomingIndex, existingIndex)
         ) {
-          containmentRelation = comparison.relation;
+          containmentRelation = 'left_contains_right';
+        } else if (
+          comparison.relation === 'right_contains_left' &&
+          isDocumentSafelyContained(existingIndex, incomingIndex)
+        ) {
+          containmentRelation = 'right_contains_left';
+        } else if (
+          comparison.relation === 'equivalent' &&
+          isDocumentSafelyContained(existingIndex, incomingIndex) &&
+          isDocumentSafelyContained(incomingIndex, existingIndex)
+        ) {
+          containmentRelation = 'equivalent';
         }
-      }
-
-      if (!containmentRelation && incomingEvents.length > 0) {
-        const existingEvents = profile.timeline.filter((event) => event.sourceFileId === existing.driveFileId);
-        for (const existingEv of existingEvents) {
-          for (const incomingEv of incomingEvents) {
-            const structCmp = compareStructuredEventContainment(existingEv, incomingEv);
-            if (structCmp !== 'none') {
-              containmentRelation = structCmp;
-              break;
-            }
-          }
-          if (containmentRelation) break;
-        }
-      }
-
-      if (
-        !containmentRelation &&
-        preMergeContainmentHint &&
-        existing.driveFileId === preMergeContainmentHint.existingSourceId
-      ) {
-        containmentRelation = preMergeContainmentHint.relation;
       }
 
       if (!containmentRelation) continue;
+      if (containmentRelation !== 'equivalent') continue;
 
       let canonical = existing;
       let redundant = incoming;
-      if (containmentRelation === 'right_contains_left') {
+      if (compareHealthSourceRetention(existing, incoming) > 0) {
         canonical = incoming;
         redundant = existing;
-      } else if (containmentRelation === 'equivalent') {
-        const existingScore = (existing.contentIndexPages?.length || 0) * 1_000_000 + (existing.fileSize || 0);
-        const incomingScore = (incoming.contentIndexPages?.length || 0) * 1_000_000 + (incoming.fileSize || 0);
-        if (incomingScore > existingScore) {
-          canonical = incoming;
-          redundant = existing;
-        }
       }
 
       const linkedEvents = profile.timeline.filter((event) =>
@@ -6498,7 +6832,7 @@ export function HealthDashboard({
       const contribution = {
         fileName: redundant.fileName,
         fileHash: redundant.fileHash || '',
-        hashAlgorithm: 'sha256' as const,
+        hashAlgorithm: /^[a-f0-9]{32}$/i.test(redundant.fileHash || '') ? 'md5' as const : 'sha256' as const,
         uploadedAt: redundant.uploadedAt,
         disposition,
         reason: mergeReason,
@@ -6507,20 +6841,11 @@ export function HealthDashboard({
         mergedIntoEventId: linkedEvents[0]?.id,
         sourceDriveFileId: redundant.driveFileId,
       };
-      const rawCanonicalContributions = [
-        ...(canonical.sourceContributions || []),
-        ...(redundant.sourceContributions || []),
-        contribution,
-      ];
-      const uniqueCanonicalContributions = new Map<string, (typeof rawCanonicalContributions)[0]>();
-      for (const item of rawCanonicalContributions) {
-        const key = item.fileName.trim().toLowerCase();
-        const existing = uniqueCanonicalContributions.get(key);
-        if (!existing || (item.uploadedAt || '') >= (existing.uploadedAt || '')) {
-          uniqueCanonicalContributions.set(key, item);
-        }
-      }
-      const canonicalContributions = [...uniqueCanonicalContributions.values()];
+      const canonicalContributions = mergeHealthSourceContributions(
+        canonical.sourceContributions,
+        redundant.sourceContributions,
+        [contribution],
+      ) || [];
       const canonicalSources = new Map(
         (canonical.driveFileId === redundant.driveFileId
           ? []
@@ -6592,17 +6917,51 @@ export function HealthDashboard({
         );
         return;
       }
+      const persistedCanonical = savedBeforeTrash.sources.find(
+        (source) => source.driveFileId === canonical.driveFileId,
+      );
+      const persistedRedundant = savedBeforeTrash.sources.find(
+        (source) => source.driveFileId === redundant.driveFileId,
+      );
+      const provenanceSaved = persistedCanonical?.sourceContributions?.some(
+        (item) => item.sourceDriveFileId === redundant.driveFileId,
+      );
+      const canonicalEventSaved = savedBeforeTrash.timeline.some((event) =>
+        event.sourceFileId === canonical.driveFileId ||
+        event.additionalSources?.some((source) => source.driveFileId === canonical.driveFileId),
+      );
+      if (
+        !persistedCanonical ||
+        !persistedRedundant ||
+        persistedCanonical.rawDeletedAt ||
+        persistedCanonical.mergedIntoFileId ||
+        (persistedRedundant.mergedIntoFileId &&
+          persistedRedundant.mergedIntoFileId !== canonical.driveFileId) ||
+        !provenanceSaved ||
+        !canonicalEventSaved
+      ) {
+        digitizationLogger.log(
+          'warn',
+          'containment_cleanup_not_persisted',
+          `Giữ lại raw "${redundant.fileName}" vì chưa xác minh được liên kết nguồn bền vững trên hồ sơ mới nhất.`,
+          { redundantFileId: redundant.driveFileId, canonicalFileId: canonical.driveFileId },
+        );
+        return;
+      }
       profilesRef.current = { ...profilesRef.current, [member.id]: savedBeforeTrash };
       setProfiles((previous) => ({ ...previous, [member.id]: savedBeforeTrash }));
 
       let cleanupOutcome: TrashDriveFileOutcome = 'trashed';
       let deletedLocally = false;
+      let rawDeletionCompleted = false;
       try {
         if (redundant.driveFileId.startsWith('local_file_')) {
           await deleteLocalSource(redundant.driveFileId, offlineOwnerKey || 'apk-local-device');
           deletedLocally = true;
+          rawDeletionCompleted = true;
         } else {
           cleanupOutcome = await trashOrUnlinkDriveFile(redundant.driveFileId, member.driveFolderId);
+          rawDeletionCompleted = true;
         }
         const deletionTime = new Date().toISOString();
         const markedProfile: HealthProfile = {
@@ -6670,7 +7029,11 @@ export function HealthDashboard({
         if (redundant.driveFileId === incomingSourceId) return;
       } catch (error) {
         const message = error instanceof Error ? error.message : 'Lỗi không xác định.';
-        if (!redundant.driveFileId.startsWith('local_file_') && cleanupOutcome === 'trashed') {
+        if (
+          !redundant.driveFileId.startsWith('local_file_') &&
+          rawDeletionCompleted &&
+          cleanupOutcome === 'trashed'
+        ) {
           try {
             await restoreTrashedDriveFile(redundant.driveFileId);
           } catch {
@@ -6706,14 +7069,15 @@ export function HealthDashboard({
     const profile = profilesRef.current[member.id] || profiles[member.id];
     if (!profile || (!isLocalWorkspace && profile.syncPending)) return false;
     const incomingIndex = createDocumentContentIndex(result.contentIndexPages);
-    const normalizedExtractedForCompare = cleanAndDeduplicateEventData({
-      ...result.extracted,
-      date: validDateOrEmpty(result.extracted.date),
-    });
+    incomingIndex.complete = Boolean(
+      result.contentIndexComplete &&
+      hasCompleteDocumentPageCoverage(incomingIndex, result.totalPages, result.processedPages),
+    );
 
     const candidates = profile.sources
       .filter((source) =>
         source.status === 'processed' &&
+        source.subjectStatus !== 'unresolved' &&
         !source.rawDeletedAt &&
         source.digitizedAt &&
         profile.timeline.some((event) =>
@@ -6725,27 +7089,32 @@ export function HealthDashboard({
         let matched = false;
         let score = 0;
         let relation: 'equivalent' | 'left_contains_right' = 'left_contains_right';
-        if (incomingIndex.complete && source.contentIndexComplete && source.contentIndexPages?.length) {
+        const sameHash =
+          source.fileHash?.trim().toLowerCase() === fileHash.toLowerCase() &&
+          /^[a-f0-9]{64}$/i.test(fileHash);
+        if (sameHash) {
+          matched = true;
+          score = 1;
+          relation = 'equivalent';
+        } else if (incomingIndex.complete) {
+          const existingIndex = createDocumentContentIndex(source.contentIndexPages);
+          existingIndex.complete = Boolean(
+            source.contentIndexComplete &&
+            hasCompleteDocumentPageCoverage(existingIndex, source.totalPages, source.processedPages),
+          );
+          if (!existingIndex.complete) return { source, matched, score, relation };
           const comparison = compareDocumentContainment(
-            { pages: source.contentIndexPages, complete: true },
+            existingIndex,
             incomingIndex,
           );
-          if (comparison.relation === 'left_contains_right' || comparison.relation === 'equivalent') {
+          if (
+            comparison.relation === 'equivalent' &&
+            isDocumentSafelyContained(incomingIndex, existingIndex) &&
+            isDocumentSafelyContained(existingIndex, incomingIndex)
+          ) {
             matched = true;
-            score = comparison.rightCoverage;
-            relation = comparison.relation;
-          }
-        }
-        if (!matched) {
-          const sourceEvents = profile.timeline.filter((ev) => ev.sourceFileId === source.driveFileId);
-          for (const ev of sourceEvents) {
-            const structCmp = compareStructuredEventContainment(ev, normalizedExtractedForCompare);
-            if (structCmp === 'left_contains_right' || structCmp === 'equivalent') {
-              matched = true;
-              score = structCmp === 'equivalent' ? 0.99 : 0.95;
-              relation = structCmp;
-              break;
-            }
+            score = Math.min(comparison.leftCoverage, comparison.rightCoverage);
+            relation = 'equivalent';
           }
         }
         return { source, matched, score, relation };
@@ -6782,7 +7151,7 @@ export function HealthDashboard({
         disposition,
         reason,
         fileSize: file.size,
-        totalPages: result.contentIndexPages?.length || undefined,
+        totalPages: result.totalPages,
       }],
       queueContext,
     };
@@ -7146,7 +7515,12 @@ export function HealthDashboard({
     }
   }
   async function resumeInterruptedOcr(job: OcrRecoveryJob) {
-    if (queueStatusRef.current || activeQueueRunIdRef.current !== null || isUploadingRef.current) {
+    if (
+      queueStagingRef.current ||
+      queueStatusRef.current ||
+      activeQueueRunIdRef.current !== null ||
+      isUploadingRef.current
+    ) {
       showToast('Hãy đợi hàng đợi tải lên hiện tại hoàn tất rồi chạy lại OCR.', 'info');
       return;
     }
@@ -7210,6 +7584,10 @@ export function HealthDashboard({
     }
   }
   function handleFileUploadTrigger() {
+    if (isCurrentWorkspaceUnavailable) {
+      showToast('Kho dữ liệu cũ không còn liên kết. Bạn chỉ có thể xem dữ liệu đã lưu; hãy chờ Admin mời vào kho mới trước khi tải tài liệu.', 'error');
+      return;
+    }
     if (pickedMemberIdForBatchRef.current !== undefined) {
       fileInputRef.current?.click();
       return;
@@ -7220,6 +7598,10 @@ export function HealthDashboard({
     setShowUploadMemberPicker(true);
   }
   function handleQuickActionTrigger() {
+    if (isCurrentWorkspaceUnavailable) {
+      showToast('Kho dữ liệu cũ không còn liên kết. Bạn chỉ có thể xem dữ liệu đã lưu; hãy chờ Admin mời vào kho mới trước khi tải tài liệu.', 'error');
+      return;
+    }
     setIsQuickActionTriggerActive(true);
     setIsFileTriggerActive(false);
     setIsCameraTriggerActive(false);
@@ -7339,6 +7721,10 @@ export function HealthDashboard({
   }
 
   async function handleSingleShotCapture(skipMemberPicker = false) {
+    if (isCurrentWorkspaceUnavailable) {
+      showToast('Kho dữ liệu cũ không còn liên kết. Bạn chỉ có thể xem dữ liệu đã lưu; hãy chờ Admin mời vào kho mới trước khi tải tài liệu.', 'error');
+      return;
+    }
     if (!skipMemberPicker && pickedMemberIdForBatchRef.current === undefined) {
       setIsCameraTriggerActive(true);
       setShowUploadMemberPicker(true);
@@ -7575,6 +7961,10 @@ export function HealthDashboard({
     } = {},
   ): Promise<boolean> {
     if (!(submitEvent instanceof FormData)) submitEvent.preventDefault();
+    if (unavailableWorkspaceRootIdRef.current === workspaceRef.current?.rootFolderId) {
+      showToast('Kho dữ liệu không còn liên kết. Không thể lưu kết quả mới cho đến khi bạn được kết nối với kho mới.', 'error');
+      return false;
+    }
     const effectiveMember =
       options.member ||
       (options.targetMemberId && members.find((m) => m.id === options.targetMemberId)) ||
@@ -7668,38 +8058,57 @@ export function HealthDashboard({
         ...item,
         mergedIntoEventId: item.mergedIntoEventId || resolvedTargetEventId,
       }));
-      const rawCombinedContributions = [
-        ...(sourceBase.sourceContributions || []),
-        ...incomingContributions,
-      ];
-      const uniqueCombinedContributions = new Map<string, (typeof rawCombinedContributions)[0]>();
-      for (const item of rawCombinedContributions) {
-        const key = item.fileName.trim().toLowerCase();
-        const existing = uniqueCombinedContributions.get(key);
-        if (!existing || (item.uploadedAt || '') >= (existing.uploadedAt || '')) {
-          uniqueCombinedContributions.set(key, item);
-        }
-      }
-      const sourceContributions = [...uniqueCombinedContributions.values()];
-      const resolvedProcessedPages = Math.max(
-        sourceBase.processedPages || 0,
-        sourceBase.totalPages || 0,
-        contentIndex.pages.length || 0,
-        1,
+      const sourceContributions = mergeHealthSourceContributions(
+        sourceBase.sourceContributions,
+        incomingContributions,
+      ) || [];
+      const expectedTotalPages = Math.max(sourceBase.totalPages || 0, draft.totalPages || 0);
+      const isExtractionComplete =
+        draft.processedPages === undefined ||
+        expectedTotalPages === 0 ||
+        draft.processedPages >= expectedTotalPages;
+      const resolvedTotalPages = expectedTotalPages || Math.max(contentIndex.pages.length || 0, 1);
+      const resolvedProcessedPages = draft.processedPages === undefined
+        ? Math.max(sourceBase.processedPages || 0, sourceBase.totalPages || 0, contentIndex.pages.length || 0, 1)
+        : Math.max(
+            sourceBase.processedPages || 0,
+            draft.processedPages,
+            contentIndex.pages.length || 0,
+          );
+      const previousIndex = createDocumentContentIndex(sourceBase.contentIndexPages);
+      const previousIndexComplete = Boolean(
+        sourceBase.contentIndexComplete &&
+        hasCompleteDocumentPageCoverage(previousIndex, sourceBase.totalPages, sourceBase.processedPages),
+      );
+      const incomingIndexComplete = Boolean(
+        draft.contentIndexComplete &&
+        hasCompleteDocumentPageCoverage(contentIndex, resolvedTotalPages, draft.processedPages),
       );
       const targetSource: HealthSource = {
         ...sourceBase,
-        status: priorSource?.status || 'pending',
+        status: isExtractionComplete || priorSource?.status === 'processed' ? 'processed' : 'pending',
         subjectStatus: undefined,
         relocatedToMemberId: undefined,
-        totalPages: sourceBase.totalPages || Math.max(contentIndex.pages.length || 0, 1),
+        digitizedAt: isExtractionComplete
+          ? sourceBase.digitizedAt || new Date().toISOString()
+          : priorSource?.digitizedAt,
+        totalPages: resolvedTotalPages,
         processedPages: resolvedProcessedPages,
-        contentIndexPages: sourceBase.contentIndexComplete
+        contentIndexPages: previousIndexComplete
           ? sourceBase.contentIndexPages
           : contentIndex.pages,
-        contentIndexComplete: sourceBase.contentIndexComplete ||
-          (draft.contentIndexComplete && contentIndex.complete),
+        contentIndexComplete: previousIndexComplete || incomingIndexComplete,
         sourceContributions: sourceContributions.length ? sourceContributions : undefined,
+      };
+      const incompleteOcrMessage = isExtractionComplete
+        ? undefined
+        : `OCR mới xử lý ${draft.processedPages ?? resolvedProcessedPages}/${resolvedTotalPages} trang; đã lưu phần dữ liệu có được và giữ tài liệu gốc để OCR lại.`;
+      const finalizeOcrRecovery = () => {
+        if (isExtractionComplete) {
+          forgetOcrRecoveryJob(draft.source.id);
+        } else {
+          persistOcrRecoveryJob(draft.source.id, 'interrupted', 100, draft.source.name);
+        }
       };
       if (sourceOwner?.id !== effectiveMember.id) {
        let driveFileMoved = false;
@@ -7776,21 +8185,6 @@ export function HealthDashboard({
         : null;
       const saveProfileTimer = digitizationLogger.startTimer();
       if (duplicateResolution === 'merge' && existingMatch) {
-        let preMergeContainmentHint:
-          | {
-              existingSourceId: string;
-              relation: 'left_contains_right' | 'right_contains_left' | 'equivalent';
-            }
-          | undefined;
-        if (existingMatch.sourceFileId && existingMatch.sourceFileId !== draft.source.id) {
-          const structRelation = compareStructuredEventContainment(existingMatch, nextEvent);
-          if (structRelation !== 'none') {
-            preMergeContainmentHint = {
-              existingSourceId: existingMatch.sourceFileId,
-              relation: structRelation,
-            };
-          }
-        }
         // 1. Hợp nhất thông minh sự kiện cũ và mới (giữ lại chỉ số, thuốc, bổ sung cái mới)
         const mergedEvent = mergeHealthEvents(existingMatch, nextEvent);
         const updatedTimeline = effectiveProfile.timeline.map((item) =>
@@ -7800,12 +8194,13 @@ export function HealthDashboard({
           item.driveFileId === draft.source.id
             ? {
                 ...item,
-                status: 'processed' as const,
+                status: isExtractionComplete ? 'processed' as const : item.status,
                 subjectStatus: undefined,
-                digitizedAt: new Date().toISOString(),
-                processedPages: Math.max(item.processedPages || 0, item.totalPages || 0, resolvedProcessedPages),
-                contentIndexPages: item.contentIndexComplete ? item.contentIndexPages : targetSource.contentIndexPages,
-                contentIndexComplete: item.contentIndexComplete || targetSource.contentIndexComplete,
+                digitizedAt: isExtractionComplete ? new Date().toISOString() : item.digitizedAt,
+                totalPages: targetSource.totalPages,
+                processedPages: Math.max(item.processedPages || 0, resolvedProcessedPages),
+                contentIndexPages: targetSource.contentIndexPages,
+                contentIndexComplete: targetSource.contentIndexComplete,
                 sourceContributions: targetSource.sourceContributions,
               }
             : item
@@ -7829,8 +8224,8 @@ export function HealthDashboard({
         profilesRef.current = { ...profilesRef.current, [effectiveMember.id]: saved };
         setProfiles((prev) => ({ ...prev, [effectiveMember.id]: saved }));
         void triggerAutoCalendarSync(members, profilesRef.current);
-        await cleanupContainedRawDocuments(effectiveMember, draft.source.id, preMergeContainmentHint);
-        forgetOcrRecoveryJob(draft.source.id);
+        await cleanupContainedRawDocuments(effectiveMember, draft.source.id);
+        finalizeOcrRecovery();
         setSelectedMemberId(effectiveMember.id);
         selectedMemberIdRef.current = effectiveMember.id;
         setDigitizationDraft(null);
@@ -7846,6 +8241,7 @@ export function HealthDashboard({
           `Đã hợp nhất dữ liệu vào hồ sơ "${existingMatch.title}" của ${effectiveMember.name}.`,
           'success'
         );
+        if (incompleteOcrMessage) showToast(incompleteOcrMessage, 'info');
         if (effectiveMember?.id) updatedQueueMemberIdsRef.current.add(effectiveMember.id);
         if (!queueStatusRef.current || queueStatusRef.current.total <= 1) {
           setActiveTab('timeline');
@@ -7866,12 +8262,13 @@ export function HealthDashboard({
           item.driveFileId === draft.source.id
             ? {
                 ...item,
-                status: 'processed' as const,
+                status: isExtractionComplete ? 'processed' as const : item.status,
                 subjectStatus: undefined,
-                digitizedAt: new Date().toISOString(),
-                processedPages: Math.max(item.processedPages || 0, item.totalPages || 0, resolvedProcessedPages),
-                contentIndexPages: item.contentIndexComplete ? item.contentIndexPages : targetSource.contentIndexPages,
-                contentIndexComplete: item.contentIndexComplete || targetSource.contentIndexComplete,
+                digitizedAt: isExtractionComplete ? new Date().toISOString() : item.digitizedAt,
+                totalPages: targetSource.totalPages,
+                processedPages: Math.max(item.processedPages || 0, resolvedProcessedPages),
+                contentIndexPages: targetSource.contentIndexPages,
+                contentIndexComplete: targetSource.contentIndexComplete,
                 sourceContributions: targetSource.sourceContributions,
               }
             : item
@@ -7896,7 +8293,7 @@ export function HealthDashboard({
         setProfiles((prev) => ({ ...prev, [effectiveMember.id]: saved }));
         void triggerAutoCalendarSync(members, profilesRef.current);
         await cleanupContainedRawDocuments(effectiveMember, draft.source.id);
-        forgetOcrRecoveryJob(draft.source.id);
+        finalizeOcrRecovery();
         setSelectedMemberId(effectiveMember.id);
         selectedMemberIdRef.current = effectiveMember.id;
         setDigitizationDraft(null);
@@ -7912,6 +8309,7 @@ export function HealthDashboard({
           `Đã cập nhật ghi đè hồ sơ "${existingMatch.title}" của ${effectiveMember.name}.`,
           'success'
         );
+        if (incompleteOcrMessage) showToast(incompleteOcrMessage, 'info');
         if (effectiveMember?.id) updatedQueueMemberIdsRef.current.add(effectiveMember.id);
         if (!queueStatusRef.current || queueStatusRef.current.total <= 1) {
           setActiveTab('timeline');
@@ -7930,9 +8328,14 @@ export function HealthDashboard({
             item.driveFileId === draft.source.id
               ? {
                   ...item,
-                  processedPages: Math.max(item.processedPages || 0, item.totalPages || 0, resolvedProcessedPages),
-                  contentIndexPages: item.contentIndexComplete ? item.contentIndexPages : targetSource.contentIndexPages,
-                  contentIndexComplete: item.contentIndexComplete || targetSource.contentIndexComplete,
+                  status: isExtractionComplete || priorSource?.status === 'processed'
+                    ? 'processed'
+                    : 'pending',
+                  digitizedAt: isExtractionComplete ? createNow : priorSource?.digitizedAt,
+                  totalPages: targetSource.totalPages,
+                  processedPages: Math.max(item.processedPages || 0, resolvedProcessedPages),
+                  contentIndexPages: targetSource.contentIndexPages,
+                  contentIndexComplete: targetSource.contentIndexComplete,
                   sourceContributions: targetSource.sourceContributions,
                 }
               : item,
@@ -7946,7 +8349,7 @@ export function HealthDashboard({
         setProfiles((prev) => ({ ...prev, [effectiveMember.id]: merged }));
         void triggerAutoCalendarSync(members, profilesRef.current);
         await cleanupContainedRawDocuments(effectiveMember, draft.source.id);
-        forgetOcrRecoveryJob(draft.source.id);
+        finalizeOcrRecovery();
         setSelectedMemberId(effectiveMember.id);
         selectedMemberIdRef.current = effectiveMember.id;
         setDigitizationDraft(null);
@@ -7959,6 +8362,7 @@ export function HealthDashboard({
           saveMs
         );
         showToast(`Đã lưu hồ sơ sức khỏe cho ${effectiveMember.name} lên Google Drive.`, 'success');
+        if (incompleteOcrMessage) showToast(incompleteOcrMessage, 'info');
         if (effectiveMember?.id) updatedQueueMemberIdsRef.current.add(effectiveMember.id);
         if (!queueStatusRef.current || queueStatusRef.current.total <= 1) {
           setActiveTab('timeline');
@@ -8447,6 +8851,11 @@ export function HealthDashboard({
                     <span className="w-1.5 h-1.5 rounded-full bg-slate-400 shrink-0" />
                     <span className="truncate font-medium text-slate-500">Chưa liên kết Drive</span>
                   </>
+                ) : syncStatus === 'workspace_unavailable' ? (
+                  <>
+                    <span className="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0" />
+                    <span className="truncate font-semibold text-amber-700">Kho cũ · chỉ xem</span>
+                  </>
                 ) : syncStatus === 'drive_expired' ? (
                   <>
                     <span className="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0 animate-pulse" />
@@ -8578,7 +8987,9 @@ export function HealthDashboard({
                     type="button"
                     onClick={() => {
                       setShowSettingsDropdown(false);
-                      void handleFactoryReset();
+                      void handleFactoryReset().catch((error: unknown) => {
+                        showToast(error instanceof Error ? error.message : 'Không thể xóa dữ liệu.', 'error');
+                      });
                     }}
                     className="w-full flex items-center gap-2.5 p-2 rounded-xl hover:bg-rose-50 text-slate-700 hover:text-rose-900 transition-colors text-left text-xs font-semibold"
                   >
@@ -8754,6 +9165,17 @@ export function HealthDashboard({
         className={activeTab === 'assistant'
           ? 'flex-1 min-h-0 max-w-6xl w-full mx-auto px-3 sm:px-4 pt-2 sm:pt-3 assistant-viewport-content overflow-hidden flex flex-col'
           : 'flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-y-contain max-w-6xl w-full mx-auto px-4 py-4 sm:py-6 pb-[calc(10rem+env(safe-area-inset-bottom,0px))]'}>
+        {isCurrentWorkspaceUnavailable && (
+          <section
+            role="status"
+            className="mb-4 rounded-2xl border border-amber-300 bg-amber-50 p-3 text-amber-950"
+          >
+            <p className="text-sm font-extrabold">Kho dữ liệu cũ không còn liên kết</p>
+            <p className="mt-1 text-xs leading-relaxed">
+              Dữ liệu đã lưu trên thiết bị vẫn có thể xem, nhưng tải tài liệu mới đã bị khóa. Ứng dụng sẽ tự chuyển và đồng bộ khi Admin mời bạn vào kho mới.
+            </p>
+          </section>
+        )}
         {localImportAvailable && workspace?.rootFolderId !== 'local_offline_workspace' && (
           <section className="mb-4 rounded-2xl border border-sky-200 bg-sky-50 p-4 text-sky-950">
             <div className="flex items-start gap-3">
@@ -8917,6 +9339,7 @@ export function HealthDashboard({
                       <button
                         type="button"
                         onClick={handleFileUploadTrigger}
+                        disabled={isCurrentWorkspaceUnavailable}
                         className="p-2.5 rounded-2xl bg-slate-50 border border-slate-100 hover:border-emerald-300 hover:bg-emerald-50/50 transition-all text-left group"
                       >
                         <span className="w-5 h-5 rounded-lg bg-emerald-600 text-white font-extrabold text-[10px] flex items-center justify-center mb-1">2</span>
@@ -9197,7 +9620,7 @@ export function HealthDashboard({
                       <button
                         type="button"
                         onClick={handleFileUploadTrigger}
-                        disabled={(!driveAuthorized && !canUseLocalWorkspace) || isUploading}
+                        disabled={isCurrentWorkspaceUnavailable || (!driveAuthorized && !canUseLocalWorkspace) || isUploading}
                         className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 h-8 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs transition-all disabled:opacity-50 shadow-2xs active:scale-[0.98]"
                       >
                         <FileUp className="w-3.5 h-3.5" />
@@ -9418,6 +9841,9 @@ export function HealthDashboard({
                                 const sourcesById = new Map(
                                   (selectedProfile?.sources || []).map((srcItem) => [srcItem.driveFileId, srcItem]),
                                 );
+                                const deletedSourceIds = new Set(
+                                  (selectedProfile?.deletedSources || []).map((item) => item.id),
+                                );
                                 const rawEventSources =
                                   event.additionalSources && event.additionalSources.length > 0
                                     ? event.additionalSources
@@ -9429,7 +9855,7 @@ export function HealthDashboard({
                                 const liveDriveSources: Array<{ driveFileId: string; fileName: string }> = [];
 
                                 for (const src of rawEventSources) {
-                                  if (!src.driveFileId) continue;
+                                  if (!src.driveFileId || deletedSourceIds.has(src.driveFileId)) continue;
                                   const meta = sourcesById.get(src.driveFileId);
                                   if (!meta?.rawDeletedAt && !src.driveFileId.startsWith('local_file_') && !seenLiveIds.has(src.driveFileId)) {
                                     seenLiveIds.add(src.driveFileId);
@@ -9440,7 +9866,12 @@ export function HealthDashboard({
                                   }
                                 }
 
-                                if (event.sourceFileId && !seenLiveIds.has(event.sourceFileId) && !event.sourceFileId.startsWith('local_file_')) {
+                                if (
+                                  event.sourceFileId &&
+                                  !deletedSourceIds.has(event.sourceFileId) &&
+                                  !seenLiveIds.has(event.sourceFileId) &&
+                                  !event.sourceFileId.startsWith('local_file_')
+                                ) {
                                   const primaryMeta = sourcesById.get(event.sourceFileId);
                                   if (!primaryMeta?.rawDeletedAt) {
                                     seenLiveIds.add(event.sourceFileId);
@@ -11068,7 +11499,12 @@ export function HealthDashboard({
         onRunOcrForAllSources={startMemberSourcesOcrQueue}
         onCancelOcr={handleCancelActiveOcr}
         onRunOcrForSource={async (member, source) => {
-          if (queueStatusRef.current || activeQueueRunIdRef.current !== null || isUploadingRef.current) {
+          if (
+            queueStagingRef.current ||
+            queueStatusRef.current ||
+            activeQueueRunIdRef.current !== null ||
+            isUploadingRef.current
+          ) {
             throw new Error('Hãy đợi hàng đợi xử lý hiện tại hoàn tất rồi chạy lại OCR.');
           }
           const opToken = `raw_rerun_${source.driveFileId}_${Date.now()}`;
@@ -11135,6 +11571,7 @@ export function HealthDashboard({
           }
         }}
         onDeleteSource={handleDeleteSource}
+        onDismissMergedEntry={handleDismissMergedEntry}
         onRelocateSource={handleRelocateSource}
         showToast={showToast}
       />

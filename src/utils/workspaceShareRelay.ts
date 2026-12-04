@@ -2,6 +2,7 @@ import { onAuthStateChanged } from 'firebase/auth';
 import {
   collection,
   doc,
+  type DocumentReference,
   getDoc,
   getDocs,
   onSnapshot,
@@ -617,6 +618,92 @@ export async function unregisterHealthWorkspace(familyId: string): Promise<void>
   } catch (error) {
     return handleFirestoreError(error, OperationType.WRITE, ACCESS_COLLECTION);
   }
+}
+
+async function commitDeletesInBatches(
+  refs: DocumentReference[],
+  collectionPath: string,
+): Promise<void> {
+  for (let offset = 0; offset < refs.length; offset += 450) {
+    const batch = writeBatch(db);
+    for (const ref of refs.slice(offset, offset + 450)) batch.delete(ref);
+    try {
+      await batch.commit();
+    } catch (error) {
+      return handleFirestoreError(error, OperationType.DELETE, collectionPath);
+    }
+  }
+}
+
+export async function deleteHealthWorkspaceRegistration(familyId: string): Promise<void> {
+  await assertWorkspaceAdmin(familyId);
+
+  const uid = authenticatedUid();
+  const cleanAdminEmail = authenticatedEmail();
+  let accessSnapshot;
+  try {
+    accessSnapshot = await getDocs(query(
+      collection(db, ACCESS_COLLECTION),
+      where('adminUid', '==', uid),
+    ));
+  } catch (error) {
+    return handleFirestoreError(error, OperationType.LIST, ACCESS_COLLECTION);
+  }
+  const workspaceAccessRefs = accessSnapshot.docs
+    .filter(snapshot => (snapshot.data() as WorkspaceAccessRecord).rootFolderId === familyId)
+    .map(snapshot => snapshot.ref);
+
+  let legacyInvitations;
+  try {
+    legacyInvitations = await getDocs(query(
+      collection(db, LEGACY_INVITATIONS_COLLECTION),
+      where('familyId', '==', familyId),
+      where('adminEmail', '==', cleanAdminEmail),
+    ));
+  } catch (error) {
+    return handleFirestoreError(error, OperationType.LIST, LEGACY_INVITATIONS_COLLECTION);
+  }
+  await commitDeletesInBatches(
+    legacyInvitations.docs.map(snapshot => snapshot.ref),
+    LEGACY_INVITATIONS_COLLECTION,
+  );
+
+  const legacyFamily = await getLegacyFamilyById(familyId);
+  if (legacyFamily) {
+    let legacyMembers;
+    try {
+      legacyMembers = await getDocs(collection(
+        db,
+        LEGACY_FAMILIES_COLLECTION,
+        familyId,
+        'members',
+      ));
+    } catch (error) {
+      return handleFirestoreError(error, OperationType.LIST, `${LEGACY_FAMILIES_COLLECTION}/${familyId}/members`);
+    }
+
+    const legacyUserIds = new Set([uid, ...legacyMembers.docs.map(snapshot => snapshot.id)]);
+    const legacyMemberRefs: DocumentReference[] = legacyMembers.docs.map(snapshot => snapshot.ref);
+    for (const memberUid of legacyUserIds) {
+      legacyMemberRefs.push(doc(
+        db,
+        LEGACY_USER_LINKS_COLLECTION,
+        memberUid,
+        'families',
+        familyId,
+      ));
+    }
+    await commitDeletesInBatches(
+      legacyMemberRefs,
+      `${LEGACY_FAMILIES_COLLECTION}/${familyId}`,
+    );
+    await commitDeletesInBatches(
+      [doc(db, LEGACY_FAMILIES_COLLECTION, familyId)],
+      LEGACY_FAMILIES_COLLECTION,
+    );
+  }
+
+  await commitDeletesInBatches(workspaceAccessRefs, ACCESS_COLLECTION);
 }
 
 export function subscribeHealthWorkspaceAssignments(

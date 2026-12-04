@@ -1,11 +1,19 @@
 import type { DriveFile, HealthDriveWorkspace, TrashDriveFileOutcome } from './healthDriveService';
 import type { FamilyMember, HealthProfile } from '../types';
-import { parseHealthProfile, summarizeTimeline, upsertDeletionTombstones } from './healthProfile';
 import {
-  compareStructuredEventContainment,
-  consolidateTimelineEvents,
-} from './deduplicationService';
-import { compareDocumentContainment } from './documentContainment';
+  compareHealthSourceRetention,
+  mergeHealthSourceContributions,
+  parseHealthProfile,
+  summarizeTimeline,
+  upsertDeletionTombstones,
+} from './healthProfile';
+import { consolidateTimelineEvents } from './deduplicationService';
+import {
+  compareDocumentContainment,
+  createDocumentContentIndex,
+  hasCompleteDocumentPageCoverage,
+  isDocumentSafelyContained,
+} from './documentContainment';
 
 function applyTimelineConsolidationWithTombstones(
   profile: HealthProfile,
@@ -66,10 +74,11 @@ export async function cleanupWorkspaceDuplicates(
   deleteFileFn: (fileId: string) => Promise<void | TrashDriveFileOutcome>,
   restoreFileFn?: (fileId: string) => Promise<void>,
   onProgress?: (progress: { percent: number; message: string }) => void
-): Promise<{ deletedRawFiles: number; mergedEvents: number }> {
+): Promise<{ deletedRawFiles: number; mergedEvents: number; errors: number }> {
   const members = workspace.family.members || [];
   let deletedRawFiles = 0;
   let mergedEvents = 0;
+  let errors = 0;
 
   onProgress?.({ percent: 10, message: 'Đang rà soát tệp raw trùng lặp trên Google Drive...' });
 
@@ -92,17 +101,32 @@ export async function cleanupWorkspaceDuplicates(
       for (const [checksum, files] of hashGroups) {
         if (files.length < 2) continue;
         const sortedFiles = [...files].sort((a, b) =>
-          (a.createdTime || '').localeCompare(b.createdTime || ''),
+          (a.createdTime || '').localeCompare(b.createdTime || '') || a.id.localeCompare(b.id),
         );
-        const canonical = sortedFiles.find((file) => {
-          const source = profile.sources.find((item) => item.driveFileId === file.id);
-          return source?.status === 'processed' &&
+        const canonical = sortedFiles
+          .map((file) => ({
+            file,
+            source: profile.sources.find((item) => item.driveFileId === file.id),
+          }))
+          .filter(({ file, source }) =>
+            source?.status === 'processed' &&
+            source.subjectStatus !== 'unresolved' &&
+            !source.rawDeletedAt &&
+            !source.mergedIntoFileId &&
+            !source.relocatedToMemberId &&
             Boolean(source.digitizedAt) &&
             profile.timeline.some((event) =>
               event.sourceFileId === file.id ||
               event.additionalSources?.some((item) => item.driveFileId === file.id),
-            );
-        });
+            ),
+          )
+          .sort((left, right) => {
+            if (!left.source) return 1;
+            if (!right.source) return -1;
+            return compareHealthSourceRetention(left.source, right.source) ||
+              (left.file.createdTime || '').localeCompare(right.file.createdTime || '') ||
+              left.file.id.localeCompare(right.file.id);
+          })[0]?.file;
         if (!canonical) continue;
 
         const duplicateFiles = sortedFiles.filter((file) => file.id !== canonical.id);
@@ -110,9 +134,9 @@ export async function cleanupWorkspaceDuplicates(
         const duplicateSourceIds = new Set(duplicateFiles.map((file) => file.id));
         const canonicalSource = profile.sources.find((source) => source.driveFileId === canonical.id);
         if (!canonicalSource) continue;
-        const sourceContributions = [
-          ...(canonicalSource.sourceContributions || []),
-          ...duplicateFiles.map((file) => {
+        const sourceContributions = mergeHealthSourceContributions(
+          canonicalSource.sourceContributions,
+          duplicateFiles.map((file) => {
             const dupSource = profile.sources.find((item) => item.driveFileId === file.id);
             return {
               fileName: file.name,
@@ -126,13 +150,7 @@ export async function cleanupWorkspaceDuplicates(
               sourceDriveFileId: file.id,
             };
           }),
-        ].filter((item, index, list) =>
-          list.findIndex((candidate) =>
-            candidate.fileHash === item.fileHash &&
-            candidate.hashAlgorithm === item.hashAlgorithm &&
-            candidate.fileName === item.fileName,
-          ) === index,
-        );
+        ) || [];
         const remappedTimeline = profile.timeline.map((event) => {
           if (!duplicateSourceIds.has(event.sourceFileId)) return event;
           const duplicate = duplicateFiles.find((file) => file.id === event.sourceFileId);
@@ -165,13 +183,28 @@ export async function cleanupWorkspaceDuplicates(
         const preparedProfile = consolidated.profile;
         let prepared = await saveProfileFn(member.profileFileId, preparedProfile);
         if (prepared.syncPending) continue;
+        const preparedCanonical = prepared.sources.find((source) => source.driveFileId === canonical.id);
+        if (
+          !preparedCanonical ||
+          !duplicateFiles.every((duplicate) =>
+            preparedCanonical.sourceContributions?.some(
+              (item) => item.sourceDriveFileId === duplicate.id,
+            ),
+          ) ||
+          !prepared.timeline.some((event) =>
+            event.sourceFileId === canonical.id ||
+            event.additionalSources?.some((item) => item.driveFileId === canonical.id),
+          )
+        ) continue;
         profile = prepared;
 
         for (const duplicate of duplicateFiles) {
           const deleteTime = new Date().toISOString();
           let cleanupOutcome: TrashDriveFileOutcome = 'trashed';
+          let rawDeletionCompleted = false;
           try {
             const rawOutcome = await deleteFileFn(duplicate.id);
+            rawDeletionCompleted = true;
             if (rawOutcome === 'unlinked' || rawOutcome === 'permission_denied') {
               cleanupOutcome = rawOutcome;
             }
@@ -206,24 +239,27 @@ export async function cleanupWorkspaceDuplicates(
             profile = saved;
             if (cleanupOutcome !== 'permission_denied') deletedRawFiles++;
           } catch (error) {
-            if (restoreFileFn && cleanupOutcome === 'trashed') {
+            if (restoreFileFn && rawDeletionCompleted && cleanupOutcome === 'trashed') {
               try {
                 await restoreFileFn(duplicate.id);
               } catch (restoreError) {
+                errors++;
                 console.error(
                   `[Cleanup Raw] Không thể khôi phục raw ${duplicate.id} sau lỗi lưu hồ sơ.`,
                   restoreError,
                 );
               }
             }
+            errors++;
             console.warn(`[Cleanup Raw] Không thể hoàn tất dọn raw ${duplicate.id}:`, error);
           }
         }
       }
 
       // 1b. Dọn dẹp các tệp raw có nội dung trùng lặp / bị bao trùm bởi bản đầy đủ hơn
-      const activeProcessedSources = profile.sources.filter((source) =>
+      const activeProcessedSourceIds = profile.sources.filter((source) =>
         source.status === 'processed' &&
+        source.subjectStatus !== 'unresolved' &&
         !source.rawDeletedAt &&
         !source.mergedIntoFileId &&
         !source.relocatedToMemberId &&
@@ -232,64 +268,69 @@ export async function cleanupWorkspaceDuplicates(
           event.sourceFileId === source.driveFileId ||
           event.additionalSources?.some((item) => item.driveFileId === source.driveFileId),
         ),
-      );
+      ).map((source) => source.driveFileId);
       const removedRedundantIds = new Set<string>();
-      for (let leftIdx = 0; leftIdx < activeProcessedSources.length; leftIdx++) {
-        const leftSource = activeProcessedSources[leftIdx];
+      for (let leftIdx = 0; leftIdx < activeProcessedSourceIds.length; leftIdx++) {
+        let leftSource = profile.sources.find((source) => source.driveFileId === activeProcessedSourceIds[leftIdx]);
+        if (!leftSource) continue;
         if (removedRedundantIds.has(leftSource.driveFileId)) continue;
-        for (let rightIdx = leftIdx + 1; rightIdx < activeProcessedSources.length; rightIdx++) {
-          const rightSource = activeProcessedSources[rightIdx];
+        for (let rightIdx = leftIdx + 1; rightIdx < activeProcessedSourceIds.length; rightIdx++) {
+          leftSource = profile.sources.find((source) => source.driveFileId === activeProcessedSourceIds[leftIdx]);
+          const rightSource = profile.sources.find((source) => source.driveFileId === activeProcessedSourceIds[rightIdx]);
+          if (!leftSource || !rightSource) continue;
           if (removedRedundantIds.has(rightSource.driveFileId)) continue;
+          if (
+            leftSource.rawDeletedAt ||
+            leftSource.mergedIntoFileId ||
+            rightSource.rawDeletedAt ||
+            rightSource.mergedIntoFileId
+          ) continue;
 
           let containmentRelation: 'left_contains_right' | 'right_contains_left' | 'equivalent' | null = null;
-          if (
-            leftSource.contentIndexComplete &&
-            leftSource.contentIndexPages?.length &&
-            rightSource.contentIndexComplete &&
-            rightSource.contentIndexPages?.length
-          ) {
-            const cmp = compareDocumentContainment(
-              { pages: leftSource.contentIndexPages, complete: true },
-              { pages: rightSource.contentIndexPages, complete: true },
+          const leftHash = leftSource.fileHash?.trim().toLowerCase();
+          const rightHash = rightSource.fileHash?.trim().toLowerCase();
+          if (leftHash && rightHash && /^[a-f0-9]{64}$/.test(leftHash) && leftHash === rightHash) {
+            containmentRelation = 'equivalent';
+          } else {
+            const leftIndex = createDocumentContentIndex(leftSource.contentIndexPages);
+            leftIndex.complete = Boolean(
+              leftSource.contentIndexComplete &&
+              hasCompleteDocumentPageCoverage(leftIndex, leftSource.totalPages, leftSource.processedPages),
             );
+            const rightIndex = createDocumentContentIndex(rightSource.contentIndexPages);
+            rightIndex.complete = Boolean(
+              rightSource.contentIndexComplete &&
+              hasCompleteDocumentPageCoverage(rightIndex, rightSource.totalPages, rightSource.processedPages),
+            );
+            if (!leftIndex.complete || !rightIndex.complete) continue;
+            const cmp = compareDocumentContainment(leftIndex, rightIndex);
             if (
               cmp.relation === 'left_contains_right' ||
               cmp.relation === 'right_contains_left' ||
               cmp.relation === 'equivalent'
             ) {
-              containmentRelation = cmp.relation;
-            }
-          }
-
-          if (!containmentRelation) {
-            const leftEvents = profile.timeline.filter((ev) => ev.sourceFileId === leftSource.driveFileId);
-            const rightEvents = profile.timeline.filter((ev) => ev.sourceFileId === rightSource.driveFileId);
-            for (const leftEv of leftEvents) {
-              for (const rightEv of rightEvents) {
-                const structCmp = compareStructuredEventContainment(leftEv, rightEv);
-                if (structCmp !== 'none') {
-                  containmentRelation = structCmp;
-                  break;
-                }
+              if (
+                (cmp.relation === 'left_contains_right' &&
+                  isDocumentSafelyContained(rightIndex, leftIndex)) ||
+                (cmp.relation === 'right_contains_left' &&
+                  isDocumentSafelyContained(leftIndex, rightIndex)) ||
+                (cmp.relation === 'equivalent' &&
+                  isDocumentSafelyContained(leftIndex, rightIndex) &&
+                  isDocumentSafelyContained(rightIndex, leftIndex))
+              ) {
+                containmentRelation = cmp.relation;
               }
-              if (containmentRelation) break;
             }
           }
 
           if (!containmentRelation) continue;
+          if (containmentRelation !== 'equivalent') continue;
 
           let canonical = leftSource;
           let redundant = rightSource;
-          if (containmentRelation === 'right_contains_left') {
+          if (compareHealthSourceRetention(leftSource, rightSource) > 0) {
             canonical = rightSource;
             redundant = leftSource;
-          } else if (containmentRelation === 'equivalent') {
-            const leftScore = (leftSource.contentIndexPages?.length || 0) * 1_000_000 + (leftSource.fileSize || 0);
-            const rightScore = (rightSource.contentIndexPages?.length || 0) * 1_000_000 + (rightSource.fileSize || 0);
-            if (rightScore > leftScore) {
-              canonical = rightSource;
-              redundant = leftSource;
-            }
           }
 
           const now = new Date().toISOString();
@@ -301,7 +342,7 @@ export async function cleanupWorkspaceDuplicates(
           const contribution = {
             fileName: redundant.fileName,
             fileHash: redundant.fileHash || '',
-            hashAlgorithm: 'sha256' as const,
+            hashAlgorithm: /^[a-f0-9]{32}$/i.test(redundant.fileHash || '') ? 'md5' as const : 'sha256' as const,
             uploadedAt: redundant.uploadedAt,
             disposition,
             reason,
@@ -309,17 +350,11 @@ export async function cleanupWorkspaceDuplicates(
             totalPages: redundant.totalPages,
             sourceDriveFileId: redundant.driveFileId,
           };
-          const canonicalContributions = [
-            ...(canonical.sourceContributions || []),
-            ...(redundant.sourceContributions || []),
-            contribution,
-          ].filter((item, index, list) =>
-            list.findIndex((candidate) =>
-              candidate.fileHash === item.fileHash &&
-              candidate.hashAlgorithm === item.hashAlgorithm &&
-              candidate.fileName === item.fileName,
-            ) === index,
-          );
+          const canonicalContributions = mergeHealthSourceContributions(
+            canonical.sourceContributions,
+            redundant.sourceContributions,
+            [contribution],
+          ) || [];
           const remappedTimeline = profile.timeline.map((event) => {
             if (event.sourceFileId !== redundant.driveFileId) return event;
             const additionalSources = new Map(
@@ -352,11 +387,26 @@ export async function cleanupWorkspaceDuplicates(
           const preparedProfile = consolidated.profile;
           let prepared = await saveProfileFn(member.profileFileId, preparedProfile);
           if (prepared.syncPending) continue;
+          const persistedCanonical = prepared.sources.find((source) => source.driveFileId === canonical.driveFileId);
+          const persistedRedundant = prepared.sources.find((source) => source.driveFileId === redundant.driveFileId);
+          if (
+            !persistedCanonical ||
+            !persistedRedundant ||
+            persistedCanonical.rawDeletedAt ||
+            persistedCanonical.mergedIntoFileId ||
+            !persistedCanonical.sourceContributions?.some(
+              (item) => item.sourceDriveFileId === redundant.driveFileId,
+            ) ||
+            (persistedRedundant.mergedIntoFileId &&
+              persistedRedundant.mergedIntoFileId !== canonical.driveFileId)
+          ) continue;
           profile = prepared;
 
           let cleanupOutcome: TrashDriveFileOutcome = 'trashed';
+          let rawDeletionCompleted = false;
           try {
             const rawOutcome = await deleteFileFn(redundant.driveFileId);
+            rawDeletionCompleted = true;
             if (rawOutcome === 'unlinked' || rawOutcome === 'permission_denied') {
               cleanupOutcome = rawOutcome;
             }
@@ -384,13 +434,14 @@ export async function cleanupWorkspaceDuplicates(
             removedRedundantIds.add(redundant.driveFileId);
             if (cleanupOutcome !== 'permission_denied') deletedRawFiles++;
           } catch (error) {
-            if (restoreFileFn && cleanupOutcome === 'trashed') {
+            if (restoreFileFn && rawDeletionCompleted && cleanupOutcome === 'trashed') {
               try {
                 await restoreFileFn(redundant.driveFileId);
               } catch {
-                // ignore restore error
+                errors++;
               }
             }
+            errors++;
             console.warn(`[Cleanup Raw] Không thể dọn tệp trùng nội dung ${redundant.driveFileId}:`, error);
           }
 
@@ -398,6 +449,7 @@ export async function cleanupWorkspaceDuplicates(
         }
       }
     } catch (err) {
+      errors++;
       console.warn(`[Cleanup Raw] Lỗi dọn tệp của ${member.name}:`, err);
     }
   }
@@ -422,10 +474,16 @@ export async function cleanupWorkspaceDuplicates(
         await saveProfileFn(member.profileFileId, consolidated.profile);
       }
     } catch (err) {
+      errors++;
       console.warn(`[Cleanup Timeline] Lỗi dọn hồ sơ của ${member.name}:`, err);
     }
   }
 
-  onProgress?.({ percent: 100, message: 'Đã dọn dẹp thành công toàn bộ thư mục về trạng thái duy nhất!' });
-  return { deletedRawFiles, mergedEvents };
+  onProgress?.({
+    percent: 100,
+    message: errors > 0
+      ? `Đã rà soát xong nhưng có ${errors} lỗi cần kiểm tra.`
+      : 'Đã dọn dẹp thành công toàn bộ thư mục về trạng thái duy nhất!',
+  });
+  return { deletedRawFiles, mergedEvents, errors };
 }
