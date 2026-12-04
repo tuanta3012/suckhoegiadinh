@@ -49,6 +49,7 @@ import {
 } from './geminiUnifiedExecutor';
 import { getOrCreateSharedGeminiRequestContext } from './geminiRequestContext';
 import { runUnifiedHealthDocumentOcr } from './healthDocumentOcrRunner';
+import { buildAssistantOverviewContext } from './healthAssistantOverview';
 import {
   isApprovedMedicalCitationUrl,
   normalizeHealthAssistantHistory,
@@ -209,7 +210,11 @@ function toPromptFamilyContexts(
   }));
 }
 
-function compactProfileForAssistant(profile: HealthProfile): HealthProfile {
+interface AssistantPromptProfile extends HealthProfile {
+  assistantOverview: ReturnType<typeof buildAssistantOverviewContext>;
+}
+
+function compactProfileForAssistant(profile: HealthProfile): AssistantPromptProfile {
   const sortedTimeline = Array.isArray(profile?.timeline)
     ? [...profile.timeline].sort(
         (a, b) => new Date(a.date || a.recordedAt).getTime() - new Date(b.date || b.recordedAt).getTime(),
@@ -272,6 +277,7 @@ function compactProfileForAssistant(profile: HealthProfile): HealthProfile {
       nextFollowUp: computedSummary?.nextFollowUp ?? profile?.summary?.nextFollowUp,
     },
     ...(profile?.cycles && profile.cycles.length > 0 ? { cycles: profile.cycles.slice(0, 4) } : {}),
+    assistantOverview: buildAssistantOverviewContext(profile),
     createdAt: profile?.createdAt || '',
     updatedAt: profile?.updatedAt || '',
   };

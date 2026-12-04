@@ -45,6 +45,11 @@ function latestDate(values: string[] = []): string | undefined {
     .at(-1);
 }
 
+function formatCompactDate(date: string): string {
+  const [year, month, day] = date.split('-');
+  return `${day}${month}${year.slice(-2)}`;
+}
+
 export function createOcrDocumentFileName(
   originalFileName: string,
   title?: string,
@@ -55,7 +60,7 @@ export function createOcrDocumentFileName(
   const normalizedTitle = normalizeVietnamese(title)
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
-    .slice(0, 100)
+    .slice(0, 40)
     .replace(/-+$/g, '');
   const issueDate = normalizeIssueDate(documentIssuedDate) ||
     normalizeIssueDate(reportTime) ||
@@ -66,5 +71,22 @@ export function createOcrDocumentFileName(
   const hasExtension = extensionIndex > 0;
   const extension = hasExtension ? originalFileName.slice(extensionIndex) : '';
 
-  return `${normalizedTitle}-${issueDate}${extension}`;
+  return `${normalizedTitle}-${formatCompactDate(issueDate)}${extension}`;
+}
+
+export function makeUniqueFileName(fileName: string, existingFileNames: string[]): string {
+  const existing = new Set(existingFileNames.map((name) => name.toLocaleLowerCase()));
+  if (!existing.has(fileName.toLocaleLowerCase())) return fileName;
+
+  const extensionIndex = fileName.lastIndexOf('.');
+  const hasExtension = extensionIndex > 0;
+  const baseName = hasExtension ? fileName.slice(0, extensionIndex) : fileName;
+  const extension = hasExtension ? fileName.slice(extensionIndex) : '';
+  let suffix = 2;
+  let candidate = `${baseName}-${suffix}${extension}`;
+  while (existing.has(candidate.toLocaleLowerCase())) {
+    suffix++;
+    candidate = `${baseName}-${suffix}${extension}`;
+  }
+  return candidate;
 }

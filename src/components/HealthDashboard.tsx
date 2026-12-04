@@ -241,7 +241,7 @@ import { compressImageIfNeeded } from '../utils/imageCompressor';
 import { compressPdfIfNeeded } from '../utils/pdfCompressor';
 import { auth } from '../utils/googleDriveService';
 import { formatDateVN, normalizeVietnameseProperName } from '../utils/formatters';
-import { createOcrDocumentFileName } from '../utils/documentFileName';
+import { createOcrDocumentFileName, makeUniqueFileName } from '../utils/documentFileName';
 import {
   doesMetricMatchTimelineKeyword,
   filterTimelineEvents,
@@ -6208,7 +6208,7 @@ export function HealthDashboard({
             );
           }
         }
-        const uploadFileName = createOcrDocumentFileName(
+        const proposedFileName = createOcrDocumentFileName(
           processedFile.name,
           preExtractedResult?.extracted.title,
           preExtractedResult?.extracted.documentIssuedDate,
@@ -6218,6 +6218,11 @@ export function HealthDashboard({
               .map((vaccination) => vaccination.administeredDate),
             preExtractedResult?.extracted.date || '',
           ],
+        );
+        const existingDriveFiles = await listRawFiles(effectiveMember);
+        const uploadFileName = makeUniqueFileName(
+          proposedFileName,
+          existingDriveFiles.filter((driveFile) => !driveFile.trashed).map((driveFile) => driveFile.name),
         );
         const uploadFile = uploadFileName === processedFile.name
           ? processedFile

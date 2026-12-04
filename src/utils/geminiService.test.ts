@@ -346,6 +346,13 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
     expect(vi.mocked(globalThis.fetch).mock.calls[0][0])
       .toBe('https://api.example.com/api/gemini/ask-assistant');
     expect(generateContentStreamMock).not.toHaveBeenCalled();
+    const sentBody = JSON.parse(String(vi.mocked(globalThis.fetch).mock.calls[0][1]?.body));
+    expect(sentBody.profile.assistantOverview).toMatchObject({
+      asOfDate: expect.any(String),
+      medicationSchedule: { date: expect.any(String), totalDoses: 0 },
+      followUps: { appointments: [] },
+      healthMetricCharts: [],
+    });
   });
 
   it('routes APK OCR through the backend with the same workspace keys', async () => {

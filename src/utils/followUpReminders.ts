@@ -8,7 +8,7 @@ export interface FollowUpReminder {
   daysRemaining: number;
 }
 
-function parseLocalDate(value: string): Date | undefined {
+export function parseFollowUpDate(value: string): Date | undefined {
   const isoDate = value.match(/^(\d{4})-(\d{2})-(\d{2})$/);
   if (!isoDate) {
     const parsed = new Date(value);
@@ -114,7 +114,7 @@ export function getFollowUpRemindersForSignedInMember(
   return profile.timeline
     .filter((event) => Boolean(event.nextFollowUp))
     .flatMap((event) => {
-      const followUpDate = parseLocalDate(event.nextFollowUp!);
+      const followUpDate = parseFollowUpDate(event.nextFollowUp!);
       if (!followUpDate) return [];
       const eventDay = Date.UTC(
         followUpDate.getFullYear(),

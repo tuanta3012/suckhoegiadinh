@@ -1,7 +1,7 @@
 {
   "name": "suc-khoe-gia-dinh",
   "private": true,
-  "version": "1.0.23",
+  "version": "1.0.24",
   "buildaab": false,
   "type": "module",
   "scripts": {
