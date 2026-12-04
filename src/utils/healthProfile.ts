@@ -2047,7 +2047,14 @@ export function summarizeTimeline(
       if (!candidate.nextFollowUp) return false;
       const parsedFollowUp = parseFlexibleDateParts(candidate.nextFollowUp);
       if (parsedFollowUp.iso && latestEventDateIso) {
-        if (parsedFollowUp.iso < todayIso) return false;
+        if (parsedFollowUp.iso < todayIso) {
+          const elapsedMs =
+            Date.parse(`${todayIso}T00:00:00Z`) - Date.parse(`${parsedFollowUp.iso}T00:00:00Z`);
+          const elapsedDays = Math.floor(elapsedMs / 86400000);
+          // Keep a recently elapsed appointment visible briefly for follow-up context.
+          // Older appointments are stale and must not be presented as the next follow-up.
+          if (!Number.isFinite(elapsedDays) || elapsedDays > 30) return false;
+        }
         // Nếu đã có sự kiện khám xảy ra sau ngày hẹn (và sau ngày đặt hẹn), mốc hẹn cũ đã qua thời hiệu
         if (latestEventDateIso > parsedFollowUp.iso && latestEventDateIso > candidate.eventDate) {
           return false;
