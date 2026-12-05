@@ -27,6 +27,8 @@ describe('geminiModels', () => {
     expect(normalizeAnalysisModelId('gemini-8-flash')).toBe('gemini-3.8-flash');
     expect(normalizeAnalysisModelId('gemini-6-flash')).toBe('gemini-3.6-flash');
     expect(normalizeAnalysisModelId('gemini-3.5-flash')).toBe('gemini-3.5-flash-lite');
+    expect(normalizeAnalysisModelId('gemini-3.1-flash-lite')).toBe('gemini-3.5-flash-lite');
+    expect(normalizeModelName('models/gemini-3.1-flash-lite')).toBe('gemini-3.5-flash-lite');
     expect(normalizeAnalysisModelId('flash-lite')).toBe('gemini-3.5-flash-lite');
     expect(normalizeAnalysisModelId('models/gemini-4-hydrogen')).toBe('gemini-4-hydrogen');
   });

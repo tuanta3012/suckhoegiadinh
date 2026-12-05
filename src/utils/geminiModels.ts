@@ -25,6 +25,7 @@ const LEGACY_ANALYSIS_MODEL_ALIASES: Record<string, AnalysisModelId> = {
   'gemini-hydrogen': 'gemini-4-hydrogen',
   'flash': 'gemini-4-hydrogen',
   'gemini-3.5-flash': 'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite': 'gemini-3.5-flash-lite',
   'gemini-flash-lite': 'gemini-3.5-flash-lite',
   'flash-lite': 'gemini-3.5-flash-lite',
 };

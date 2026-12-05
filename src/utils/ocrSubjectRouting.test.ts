@@ -61,6 +61,30 @@ describe('OCR subject routing', () => {
     ]).matched).toBeUndefined();
   });
 
+  it('keeps close same-date profiles for review and ranks the closest name first', () => {
+    const mai: FamilyMember = {
+      ...member,
+      id: 'mai',
+      name: 'Nguyễn Thị Mai',
+      birthDate: '1984-05-10',
+    };
+    const maiLy: FamilyMember = {
+      ...member,
+      id: 'mai-ly',
+      name: 'Nguyễn Thị Mai Ly',
+      birthDate: '1984-05-10',
+    };
+
+    const result = findMemberByOcrPatientName(
+      'Nguyễn Thị Mai',
+      [maiLy, mai],
+      '1984-05-10',
+    );
+
+    expect(result.matched).toBeUndefined();
+    expect(result.probableMatches.map((candidate) => candidate.id)).toEqual(['mai', 'mai-ly']);
+  });
+
   it('auto-matches a unique full-name member despite DOB placeholder/typo or gender mismatch, while disambiguating duplicate names', () => {
     const tuAnh: FamilyMember = {
       ...member,
@@ -197,12 +221,14 @@ describe('OCR subject routing', () => {
     const family: FamilyMember[] = [
       { ...member, id: 'm1', name: 'Trương Anh Tuấn', birthDate: '1984-05-10', gender: 'male' },
     ];
-    expect(findMemberByOcrPatientName(
+    const result = findMemberByOcrPatientName(
       'Trương Anh Tuân',
       family,
       '1990-05-10',
       'Nam',
-    ).matched).toBeUndefined();
+    );
+    expect(result.matched).toBeUndefined();
+    expect(result.probableMatches.map((candidate) => candidate.id)).toEqual(['m1']);
   });
 
   it('requires confirmation when a near name matches multiple members', () => {

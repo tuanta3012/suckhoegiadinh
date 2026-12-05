@@ -267,6 +267,7 @@ import {
   isOcrBufferMemberName,
   isOcrSubjectMatchedToMember,
   isRecognizablePatientName,
+  normalizeNameTokens,
   sanitizeOcrPatientName,
   shouldReuseEmptyOcrPlaceholder,
   type DuplicateMemberPair,
@@ -948,6 +949,11 @@ export function HealthDashboard({
     }
   }, [driveAuthorized]);
   const [identityResolutionDraft, setIdentityResolutionDraft] = useState<DigitizationDraft | null>(null);
+  const identityResolutionDraftRef = useRef<DigitizationDraft | null>(null);
+  const updateIdentityResolutionDraft = (draft: DigitizationDraft | null) => {
+    identityResolutionDraftRef.current = draft;
+    setIdentityResolutionDraft(draft);
+  };
   const [isCreatingSubjectMember, setIsCreatingSubjectMember] = useState(false);
   const [pendingSubjectMember, setPendingSubjectMember] = useState<FamilyMember | null>(null);
   const [dismissedDuplicatePairIds, setDismissedDuplicatePairIds] = useState<string[]>([]);
@@ -1388,6 +1394,7 @@ export function HealthDashboard({
   const sourceQueueRef = useRef<QueuedSourceItem[]>([]);
   const pendingUploadIdsRef = useRef<Array<string | undefined>>([]);
   const processingPendingUploadIdsRef = useRef(new Set<string>());
+  const pendingUploadFilePromisesRef = useRef(new Map<string, Promise<File>>());
   const uploadOperationIdsRef = useRef(new Map<string, string>());
   const uploadOperationIdsByFileRef = useRef(new WeakMap<File, string>());
   const queueOcrPrefetchEntriesRef = useRef(new Map<string, OcrPrefetchEntry>());
@@ -1402,6 +1409,11 @@ export function HealthDashboard({
   const lastSyncedVersionDigestRef = useRef('');
   const autoCalendarSyncInFlightRef = useRef(false);
   const autoCalendarSyncPromiseRef = useRef<Promise<AutoCalendarSyncOutcome> | null>(null);
+  const autoCalendarSyncPendingRef = useRef<{
+    members: FamilyMember[];
+    profiles: Record<string, HealthProfile>;
+    force: boolean;
+  } | null>(null);
   const lastAutoCalendarSyncKeyRef = useRef('');
   const autoCalendarApiDisabledRef = useRef(false);
   const pickedMemberIdForBatchRef = useRef<string | undefined>(undefined);
@@ -1477,7 +1489,7 @@ export function HealthDashboard({
         '',
     );
     setDigitizationDraft(null);
-    setIdentityResolutionDraft(null);
+    updateIdentityResolutionDraft(null);
     setPendingSubjectMember(null);
     setIsCreatingSubjectMember(false);
     setChatMessages([]);
@@ -2003,6 +2015,51 @@ export function HealthDashboard({
     }
     drainQueueOcrPrefetchJobs();
   }
+  function loadPendingUploadFile(operation: PendingUpload): Promise<File> {
+    const existing = pendingUploadFilePromisesRef.current.get(operation.id);
+    if (existing) return existing;
+    const pendingFile = fileFromPendingUpload(operation);
+    pendingUploadFilePromisesRef.current.set(operation.id, pendingFile);
+    void pendingFile.catch(() => {
+      if (pendingUploadFilePromisesRef.current.get(operation.id) === pendingFile) {
+        pendingUploadFilePromisesRef.current.delete(operation.id);
+      }
+    });
+    return pendingFile;
+  }
+  function startPendingUploadOcrPrefetch(
+    items: Array<{ operation: PendingUpload; member: FamilyMember }>,
+    isAutoDetect: boolean,
+  ) {
+    for (const { operation, member } of items.slice(1)) {
+      if (queueOcrPrefetchEntriesRef.current.has(operation.id)) continue;
+      const entry = createOcrPrefetchEntry();
+      queueOcrPrefetchEntriesRef.current.set(operation.id, entry);
+      queueOcrPrefetchJobsRef.current.push({
+        itemToken: operation.id,
+        loadFile: async (signal) => {
+          const file = await loadPendingUploadFile(operation);
+          if (signal.aborted) {
+            throw signal.reason instanceof Error
+              ? signal.reason
+              : new Error('Queued OCR was cancelled.');
+          }
+          try {
+            return file.type.includes('pdf') || file.name.toLowerCase().endsWith('.pdf')
+              ? (await compressPdfIfNeeded(file)).file
+              : await compressImageIfNeeded(file);
+          } catch {
+            return file;
+          }
+        },
+        estimatedBytes: operation.fileSize,
+        member,
+        isAutoDetect,
+        entry,
+      });
+    }
+    drainQueueOcrPrefetchJobs();
+  }
   function cancelPrefetchedOcr(itemToken: string) {
     const entry = queueOcrPrefetchEntriesRef.current.get(itemToken);
     if (!entry) return;
@@ -2307,6 +2364,10 @@ export function HealthDashboard({
       batchStagingMemberIdRef.current = undefined;
       await cleanupEmptyOcrBufferMember();
       if (updatedMemberIds.length > 0) {
+        void triggerAutoCalendarSync(
+          workspaceRef.current?.family.members || allMembers,
+          profilesRef.current,
+        );
         void runFamilyDoctorSummaryAfterQueue(updatedMemberIds);
       }
     }
@@ -2938,56 +2999,51 @@ export function HealthDashboard({
     nextProfiles: Record<string, HealthProfile>,
     options: { force?: boolean } = {},
   ): Promise<AutoCalendarSyncOutcome> => {
-    if (autoCalendarSyncPromiseRef.current) {
-      if (!options.force) {
-        return autoCalendarSyncPromiseRef.current;
+    const syncOnce = async (
+      syncMembers: FamilyMember[],
+      syncProfiles: Record<string, HealthProfile>,
+      force: boolean,
+    ): Promise<AutoCalendarSyncOutcome> => {
+      const authIdentity = authIdentityRef.current;
+      if (
+        !authIdentity.driveAuthorized ||
+        !authIdentity.userEmail ||
+        (typeof navigator !== 'undefined' && !navigator.onLine) ||
+        autoCalendarSyncInFlightRef.current ||
+        (!force && autoCalendarApiDisabledRef.current)
+      ) {
+        return { status: 'skipped' };
       }
-      await autoCalendarSyncPromiseRef.current.catch(() => undefined);
-    }
 
-    const authIdentity = authIdentityRef.current;
-    if (
-      !authIdentity.driveAuthorized ||
-      !authIdentity.userEmail ||
-      (typeof navigator !== 'undefined' && !navigator.onLine) ||
-      autoCalendarSyncInFlightRef.current ||
-      (!options.force && autoCalendarApiDisabledRef.current)
-    ) {
-      return { status: 'skipped' };
-    }
+      const followUps = collectFutureFollowUpsForMember(
+        syncMembers,
+        syncProfiles,
+        authIdentity.userEmail,
+      );
+      if (!followUps.member) return { status: 'no_member' };
 
-    const followUps = collectFutureFollowUpsForMember(
-      nextMembers,
-      nextProfiles,
-      authIdentity.userEmail,
-    );
-    if (!followUps.member) {
-      return { status: 'no_member' };
-    }
+      const syncKey = JSON.stringify({
+        email: authIdentity.userEmail.trim().toLowerCase(),
+        memberId: followUps.member.id,
+        todayIso: followUps.todayIso,
+        items: followUps.items.map((item) => ({
+          key: item.appointmentKey,
+          date: item.followUpDate,
+          summary: item.summary,
+          facility: item.facility || '',
+          hash: item.contentHash,
+        })),
+      });
 
-    const syncKey = JSON.stringify({
-      email: authIdentity.userEmail.trim().toLowerCase(),
-      memberId: followUps.member.id,
-      todayIso: followUps.todayIso,
-      items: followUps.items.map((item) => ({
-        key: item.appointmentKey,
-        date: item.followUpDate,
-        summary: item.summary,
-        facility: item.facility || '',
-        hash: item.contentHash,
-      })),
-    });
+      if (!force && lastAutoCalendarSyncKeyRef.current === syncKey) {
+        return { status: 'skipped' };
+      }
 
-    if (!options.force && lastAutoCalendarSyncKeyRef.current === syncKey) {
-      return { status: 'skipped' };
-    }
-
-    const run = (async (): Promise<AutoCalendarSyncOutcome> => {
       autoCalendarSyncInFlightRef.current = true;
       try {
         const plan = await previewPrimaryCalendarSync(
-          nextMembers,
-          nextProfiles,
+          syncMembers,
+          syncProfiles,
           authIdentity.userEmail,
         );
         autoCalendarApiDisabledRef.current = false;
@@ -3059,12 +3115,41 @@ export function HealthDashboard({
         return { status: 'error', message };
       } finally {
         autoCalendarSyncInFlightRef.current = false;
-        autoCalendarSyncPromiseRef.current = null;
+      }
+    };
+
+    if (autoCalendarSyncPromiseRef.current) {
+      const pending = autoCalendarSyncPendingRef.current;
+      autoCalendarSyncPendingRef.current = {
+        members: nextMembers,
+        profiles: nextProfiles,
+        force: Boolean(options.force || pending?.force),
+      };
+      return autoCalendarSyncPromiseRef.current;
+    }
+
+    const run = (async (): Promise<AutoCalendarSyncOutcome> => {
+      let request = {
+        members: nextMembers,
+        profiles: nextProfiles,
+        force: Boolean(options.force),
+      };
+      while (true) {
+        autoCalendarSyncPendingRef.current = null;
+        const outcome = await syncOnce(request.members, request.profiles, request.force);
+        const pending = autoCalendarSyncPendingRef.current;
+        if (!pending) return outcome;
+        request = pending;
       }
     })();
-
-    autoCalendarSyncPromiseRef.current = run;
-    return run;
+    let trackedRun: Promise<AutoCalendarSyncOutcome>;
+    trackedRun = run.finally(() => {
+      if (autoCalendarSyncPromiseRef.current === trackedRun) {
+        autoCalendarSyncPromiseRef.current = null;
+      }
+    });
+    autoCalendarSyncPromiseRef.current = trackedRun;
+    return trackedRun;
   }, []);
 
   const refreshSyncVersionDigest = useCallback(async (targetWorkspace: HealthDriveWorkspace) => {
@@ -3636,7 +3721,7 @@ export function HealthDashboard({
       setSelectedMemberId('');
       setRootIdInput('');
       setDigitizationDraft(null);
-      setIdentityResolutionDraft(null);
+      updateIdentityResolutionDraft(null);
       setPendingSubjectMember(null);
       setIsCreatingSubjectMember(false);
       setOcrRecoveryJobs([]);
@@ -6089,8 +6174,9 @@ export function HealthDashboard({
       if (pendingUploadId) processingPendingUploadIdsRef.current.delete(pendingUploadId);
       return;
     }
-    const prefetchEntry = queueContext
-      ? queueOcrPrefetchEntriesRef.current.get(queueContext.itemToken)
+    const prefetchEntryKey = queueContext?.itemToken || pendingUploadId;
+    const prefetchEntry = prefetchEntryKey
+      ? queueOcrPrefetchEntriesRef.current.get(prefetchEntryKey)
       : undefined;
     const ocrController = startActiveOcrController();
     beginUploadOp(opToken);
@@ -6481,7 +6567,7 @@ export function HealthDashboard({
             !uploadedDuplicateNeedsTracking &&
             canSkipOcr
           ) {
-            if (queueContext) cancelPrefetchedOcr(queueContext.itemToken);
+            if (prefetchEntryKey) cancelPrefetchedOcr(prefetchEntryKey);
             const memberMsg = match.memberName && match.memberName !== effectiveMember.name
               ? `trong hồ sơ của ${match.memberName}`
               : `trong hồ sơ của ${effectiveMember.name}`;
@@ -6719,9 +6805,9 @@ export function HealthDashboard({
         if (shouldStartOcrBeforeUpload) {
           setTrackerState((prev) => ({
             ...prev,
-            progressMessage: `Đang nhận diện tiêu đề và ngày tài liệu "${processedFile.name}" trước khi tải lên Drive...`,
+            progressMessage: `Đang chạy OCR song song với tải "${processedFile.name}" lên Drive...`,
           }));
-          notifyBatchProgress(file.name, effectiveMember.name, 'Nhận diện tên tài liệu trước khi tải Drive', 30);
+          notifyBatchProgress(file.name, effectiveMember.name, 'OCR song song với tải Drive', 30);
           parallelOcrPromise = extractHealthEventWithProgress(
             processedFile,
             effectiveMember,
@@ -6741,21 +6827,6 @@ export function HealthDashboard({
         }
 
         const extractionPromise = parallelOcrPromise || prefetchEntry?.promise;
-        if (!preExtractedResult && extractionPromise) {
-          try {
-            preExtractedResult = await extractionPromise;
-          } catch (error) {
-            if (isOcrCancelledError(error, ocrController.signal)) throw error;
-            digitizationLogger.log(
-              'warn',
-              'drive_upload_filename_ocr',
-              `Không thể trích xuất tiêu đề/ngày trước khi tải "${processedFile.name}"; dùng tên chuẩn hóa dự phòng: ${
-                error instanceof Error ? error.message : 'Lỗi OCR không xác định.'
-              }`,
-              { fileName: processedFile.name, memberId: effectiveMember.id },
-            );
-          }
-        }
         const proposedFileName = createOcrDocumentFileName(
           processedFile.name,
           preExtractedResult?.extracted.title,
@@ -6894,6 +6965,7 @@ export function HealthDashboard({
     const drainPendingUploads = async () => {
       if (
         cancelled ||
+        identityResolutionDraftRef.current ||
         pendingUploadDrainInFlightRef.current ||
         isUploading ||
         isUploadingRef.current ||
@@ -6914,24 +6986,54 @@ export function HealthDashboard({
           `${PROFILE_ROOT_KEY}_${userEmail.trim().toLowerCase()}`,
         );
         const latestWorkspace = workspaceRef.current || workspace;
-        for (const operation of pending) {
-          if (cancelled || queueStatusRef.current !== null || activeQueueRunIdRef.current !== null) return;
+        const eligiblePending = pending.flatMap((operation) => {
           if (
             operation.workspaceRootId !== latestWorkspace.rootFolderId &&
             (operation.workspaceRootId !== 'local_offline_workspace' || assignedRootId !== latestWorkspace.rootFolderId)
-          ) continue;
-          if (processingPendingUploadIdsRef.current.has(operation.id)) continue;
+          ) return [];
+          if (processingPendingUploadIdsRef.current.has(operation.id)) return [];
           const targetMember =
             latestWorkspace.family.members.find((member) => member.id === operation.member.id) ||
             findMemberForEmail(latestWorkspace.family.members, operation.member.email);
-          if (!targetMember) continue;
+          if (!targetMember) return [];
+          return [{ operation, member: targetMember }];
+        });
+        if (eligiblePending.length > 0) {
+          activeQueuePrimaryFileSizeRef.current = eligiblePending[0].operation.fileSize;
+          startPendingUploadOcrPrefetch(
+            eligiblePending,
+            pickedMemberIdForBatchRef.current === undefined,
+          );
+        }
+        for (const [index, { operation, member: targetMember }] of eligiblePending.entries()) {
+          if (
+            cancelled ||
+            identityResolutionDraftRef.current ||
+            queueStatusRef.current !== null ||
+            activeQueueRunIdRef.current !== null
+          ) return;
           processingPendingUploadIdsRef.current.add(operation.id);
-          const file = await fileFromPendingUpload(operation);
-          await beginDigitization(file, {
-            memberId: targetMember.id,
-            pendingUploadId: operation.id,
-            uploadedFile: operation.uploadedFile,
-          });
+          activeQueuePrimaryFileSizeRef.current = operation.fileSize;
+          try {
+            const file = await loadPendingUploadFile(operation);
+            await beginDigitization(file, {
+              memberId: targetMember.id,
+              pendingUploadId: operation.id,
+              uploadedFile: operation.uploadedFile,
+            });
+          } finally {
+            pendingUploadFilePromisesRef.current.delete(operation.id);
+            queueOcrPrefetchEntriesRef.current.delete(operation.id);
+            processingPendingUploadIdsRef.current.delete(operation.id);
+          }
+          if (identityResolutionDraftRef.current) {
+            for (const { operation: laterOperation } of eligiblePending.slice(index + 1)) {
+              cancelPrefetchedOcr(laterOperation.id);
+              pendingUploadFilePromisesRef.current.delete(laterOperation.id);
+            }
+            return;
+          }
+          if (cancelled) return;
         }
       } catch (error) {
         console.error('[Drive sync] Could not resume pending local uploads.', error);
@@ -6955,7 +7057,16 @@ export function HealthDashboard({
       window.removeEventListener('online', onOnline);
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [driveAuthorized, isUploading, uploadQueue.length, sourceQueue.length, userEmail, workspace?.rootFolderId, showToast]);
+  }, [
+    driveAuthorized,
+    identityResolutionDraft,
+    isUploading,
+    uploadQueue.length,
+    sourceQueue.length,
+    userEmail,
+    workspace?.rootFolderId,
+    showToast,
+  ]);
   function applyExtractionProgress(update: ExtractionProgressUpdate) {
     setTrackerState((prev) => {
       const nextStep: TrackerStep =
@@ -7043,14 +7154,16 @@ export function HealthDashboard({
             result.extracted.date || '',
           ],
         );
-        const renamed = await renameRawHealthFile(sourceOwner, driveFileId, desiredName);
-        sourceFileName = renamed.name;
-        setTrackerState((previous) => ({
-          ...previous,
-          driveFile: previous.driveFile?.id === driveFileId
-            ? { ...previous.driveFile, name: renamed.name }
-            : previous.driveFile,
-        }));
+        if (desiredName !== sourceFileName) {
+          const renamed = await renameRawHealthFile(sourceOwner, driveFileId, desiredName);
+          sourceFileName = renamed.name;
+          setTrackerState((previous) => ({
+            ...previous,
+            driveFile: previous.driveFile?.id === driveFileId
+              ? { ...previous.driveFile, name: renamed.name }
+              : previous.driveFile,
+          }));
+        }
       } else {
         sourceFileName = createOcrDocumentFileName(
           sourceFileName,
@@ -7095,7 +7208,7 @@ export function HealthDashboard({
             ...latestProfile,
             sources: latestProfile.sources.map((sourceItem) =>
               sourceItem.driveFileId === driveFileId
-                ? { ...sourceItem, subjectStatus: 'unresolved' }
+                ? { ...sourceItem, fileName: sourceFileName, subjectStatus: 'unresolved' }
                 : sourceItem,
             ),
             updatedAt: new Date().toISOString(),
@@ -7104,7 +7217,7 @@ export function HealthDashboard({
           profilesRef.current = { ...profilesRef.current, [member.id]: saved };
           setProfiles((previous) => ({ ...previous, [member.id]: saved }));
         }
-        setIdentityResolutionDraft({
+        updateIdentityResolutionDraft({
           ...draft,
         });
         showToast(
@@ -7122,7 +7235,7 @@ export function HealthDashboard({
             ...latestProfile,
             sources: latestProfile.sources.map((sourceItem) =>
               sourceItem.driveFileId === driveFileId
-                ? { ...sourceItem, subjectStatus: 'unresolved' }
+                ? { ...sourceItem, fileName: sourceFileName, subjectStatus: 'unresolved' }
                 : sourceItem,
             ),
             updatedAt: new Date().toISOString(),
@@ -7131,7 +7244,7 @@ export function HealthDashboard({
           profilesRef.current = { ...profilesRef.current, [member.id]: saved };
           setProfiles((previous) => ({ ...previous, [member.id]: saved }));
         }
-        setIdentityResolutionDraft(draft);
+        updateIdentityResolutionDraft(draft);
         showToast(
           `OCR nhận diện "${patientName}" nhưng không thể khớp an toàn với một hồ sơ duy nhất. Hãy xác nhận chủ thể trước khi lưu.`,
           'info',
@@ -7205,6 +7318,13 @@ export function HealthDashboard({
       return 'error';
     }
   }
+  async function loadSubjectMemberProfile(targetMember: FamilyMember): Promise<HealthProfile> {
+    const remote = await loadHealthProfile(targetMember.profileFileId);
+    const loaded = parseHealthProfile(remote, targetMember);
+    profilesRef.current = { ...profilesRef.current, [targetMember.id]: loaded };
+    setProfiles((previous) => ({ ...previous, [targetMember.id]: loaded }));
+    return loaded;
+  }
   async function findOrCreateOcrMember(
     patientName: string,
     extracted: Partial<HealthEvent>,
@@ -7252,57 +7372,38 @@ export function HealthDashboard({
       );
       if (!profilesRef.current[resolvedMatched.id]) {
         try {
-          const reloaded = await reloadProfiles(workspaceRef.current || currentWorkspace);
-          profilesRef.current = reloaded;
-          setProfiles(reloaded);
+          await loadSubjectMemberProfile(resolvedMatched);
         } catch (e) {
-          console.warn('[OCR Subject Match] Could not reload profiles for matched member:', e);
+          console.warn('[OCR Subject Match] Could not load the matched member profile:', e);
         }
       }
       return resolvedMatched;
     }
 
-    // Nếu có 1 ứng viên gần đúng (ví dụ trùng tên nhưng lệch nhẹ năm sinh/giới tính), tự động chọn ứng viên đó để tránh tạo trùng
-    if (candidates.length === 1) {
-      let resolvedCandidate = candidates[0];
-      if (
-        currentWorkspace.rootFolderId !== 'local_offline_workspace' &&
-        driveAuthorized &&
-        (isLocalFolderId(resolvedCandidate.driveFolderId) || isLocalProfileFileId(resolvedCandidate.profileFileId))
-      ) {
-        const healed = await ensureDriveMemberMaterialized(resolvedCandidate, currentWorkspace);
-        resolvedCandidate = healed.member;
-      }
-      digitizationLogger.log(
-        'info',
-        'subject_candidate_match',
-        `Tự động chọn ứng viên duy nhất "${resolvedCandidate.name}" cho chủ thể OCR "${patientName}"`,
-        { patientName, candidateId: resolvedCandidate.id }
-      );
-      if (!profilesRef.current[resolvedCandidate.id]) {
-        try {
-          const reloaded = await reloadProfiles(workspaceRef.current || currentWorkspace);
-          profilesRef.current = reloaded;
-          setProfiles(reloaded);
-        } catch (e) {
-          // ignore
-        }
-      }
-      return resolvedCandidate;
-    }
-
-    // Nếu trùng tên hoặc gần trùng (cùng ngày sinh + đảo thứ tự/tên tương đồng) -> hỏi người dùng xác nhận thay vì tự động tạo hồ sơ trùng
+    const unresolvedCandidates = [
+      ...new Map([...probableMatches, ...candidates].map((candidate) => [candidate.id, candidate])).values(),
+    ];
     const hasSameNameConflict = hasSameNameMemberConflict(patientName, currentMembers);
-    if (probableMatches.length > 0 || hasSameNameConflict) {
+    if (unresolvedCandidates.length > 0 || hasSameNameConflict) {
       digitizationLogger.log(
         'warn',
         'subject_ambiguous_match',
-        `Chủ thể OCR "${patientName}" có hồ sơ gần trùng khớp (${probableMatches.map((m) => m.name).join(', ') || 'cùng tên'}); chờ người dùng xác nhận để tránh tạo hồ sơ trùng.`,
+        `Chủ thể OCR "${patientName}" có hồ sơ gần trùng khớp (${unresolvedCandidates.map((m) => m.name).join(', ') || 'cùng tên'}); chờ người dùng xác nhận để tránh tạo hồ sơ trùng.`,
         {
           patientName,
           birthDate: extracted.patientBirthDate,
-          probableMatchIds: probableMatches.map((m) => m.id),
+          probableMatchIds: unresolvedCandidates.map((m) => m.id),
         },
+      );
+      return undefined;
+    }
+
+    if (normalizeNameTokens(patientName).length < 2) {
+      digitizationLogger.log(
+        'warn',
+        'subject_insufficient_identity',
+        `Không tự tạo hồ sơ từ tên OCR chưa đầy đủ "${patientName}".`,
+        { patientName },
       );
       return undefined;
     }
@@ -7452,9 +7553,7 @@ export function HealthDashboard({
 
     if (!profilesRef.current[targetMember.id]) {
       try {
-        const reloaded = await reloadProfiles(updatedWorkspace);
-        profilesRef.current = reloaded;
-        setProfiles(reloaded);
+        await loadSubjectMemberProfile(targetMember);
       } catch (e) {
         const fallbackProfile = createHealthProfile(targetMember);
         profilesRef.current = { ...profilesRef.current, [targetMember.id]: fallbackProfile };
@@ -8157,16 +8256,16 @@ export function HealthDashboard({
             });
         workspaceRef.current = updatedWorkspace;
         setWorkspace(updatedWorkspace);
-        profilesRef.current = await reloadProfiles(updatedWorkspace);
         targetMember = updatedWorkspace.family.members.find((member) => member.id === memberId);
         if (!targetMember) throw new Error('Không tải được hồ sơ thành viên vừa tạo.');
+            await loadSubjectMemberProfile(targetMember);
         setPendingSubjectMember(targetMember);
       }
       setSelectedMemberId(targetMember.id);
       selectedMemberIdRef.current = targetMember.id;
       const saved = await saveExtractedDocumentAutomatically(draft, targetMember, true);
       if (!saved) throw new Error('Đã tạo thành viên nhưng chưa lưu được dữ liệu OCR. Hãy thử lại.');
-      setIdentityResolutionDraft(null);
+      updateIdentityResolutionDraft(null);
       setPendingSubjectMember(null);
       processNextInQueue(draft.queueContext);
     } catch (error) {
@@ -8187,7 +8286,7 @@ export function HealthDashboard({
       selectedMemberIdRef.current = targetMember.id;
       const saved = await saveExtractedDocumentAutomatically(draft, targetMember, true);
       if (!saved) throw new Error(`Chưa lưu được dữ liệu OCR vào hồ sơ của ${targetMember.name}. Hãy thử lại.`);
-      setIdentityResolutionDraft(null);
+      updateIdentityResolutionDraft(null);
       setPendingSubjectMember(null);
       showToast(`Đã gán tài liệu vào hồ sơ của ${targetMember.name}.`, 'success');
       processNextInQueue(draft.queueContext);
@@ -8208,6 +8307,7 @@ export function HealthDashboard({
     }
     abortActiveOcr('Người dùng đã dừng hàng đợi OCR.');
     cancelAllQueueOcrPrefetches();
+    pendingUploadFilePromisesRef.current.clear();
     activeQueueRunIdRef.current = null;
     activeQueueItemTokenRef.current = null;
     completedQueueTokensRef.current.clear();
@@ -8223,7 +8323,7 @@ export function HealthDashboard({
     updateQueueStatus(null);
     updatePickedMemberIdForBatch(undefined);
     batchStagingMemberIdRef.current = undefined;
-    setIdentityResolutionDraft(null);
+    updateIdentityResolutionDraft(null);
     setPendingSubjectMember(null);
     setDigitizationError('');
     setTrackerState((prev) => ({
@@ -8235,6 +8335,10 @@ export function HealthDashboard({
     showToast('Đã dừng toàn bộ hàng đợi xử lý.', 'info');
     void cleanupEmptyOcrBufferMember();
     if (updatedMemberIds.length > 0) {
+      void triggerAutoCalendarSync(
+        workspaceRef.current?.family.members || members,
+        profilesRef.current,
+      );
       void runFamilyDoctorSummaryAfterQueue(updatedMemberIds);
     }
   }
@@ -8259,7 +8363,7 @@ export function HealthDashboard({
   }
   function deferUnresolvedSubject() {
     const draftContext = identityResolutionDraft?.queueContext;
-    setIdentityResolutionDraft(null);
+    updateIdentityResolutionDraft(null);
     setPendingSubjectMember(null);
     setDigitizationError('');
     showToast(

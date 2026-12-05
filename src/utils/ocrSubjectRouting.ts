@@ -341,6 +341,23 @@ function nameSimilarity(nameA: string, nameB: string): number {
   return Math.max(fullSimilarity, tokenSimilarity);
 }
 
+function rankOcrSubjectCandidates(
+  patientName: string,
+  candidates: FamilyMember[],
+  patientBirthDate?: string,
+): FamilyMember[] {
+  const birthDate = normalizeBirthDate(patientBirthDate);
+  const uniqueCandidates = [...new Map(candidates.map((candidate) => [candidate.id, candidate])).values()];
+  return uniqueCandidates.sort((left, right) => {
+    const similarityDifference =
+      nameSimilarity(patientName, right.name) - nameSimilarity(patientName, left.name);
+    if (similarityDifference !== 0) return similarityDifference;
+    const leftBirthMatches = Number(Boolean(birthDate && normalizeBirthDate(left.birthDate) === birthDate));
+    const rightBirthMatches = Number(Boolean(birthDate && normalizeBirthDate(right.birthDate) === birthDate));
+    return rightBirthMatches - leftBirthMatches;
+  });
+}
+
 export function areNamesProbablySamePerson(
   nameA: string,
   nameB: string,
@@ -416,9 +433,13 @@ export function findMemberByOcrPatientName(
   const birthDate = normalizeBirthDate(patientBirthDate);
   const gender = normalizeGender(patientGender);
 
-  const probableMatches = findProbableDuplicateMembersForInput(
-    { name: patientName, birthDate: patientBirthDate, gender: patientGender },
-    realMembers,
+  const probableMatches = rankOcrSubjectCandidates(
+    patientName,
+    findProbableDuplicateMembersForInput(
+      { name: patientName, birthDate: patientBirthDate, gender: patientGender },
+      realMembers,
+    ),
+    birthDate,
   );
 
   // Exact normalized names plus matching day and month are strong evidence
@@ -431,10 +452,29 @@ export function findMemberByOcrPatientName(
     const exactNameBirthDate = exactNameMatches.length === 1
       ? normalizeBirthDate(exactNameMatches[0].birthDate)
       : undefined;
+    const hasCompetingBirthMatch = Boolean(
+      exactNameMatches.length === 1 &&
+      realMembers.some((member) => {
+        if (
+          member.id === exactNameMatches[0].id ||
+          !areGendersCompatible(gender, member.gender) ||
+          nameSimilarity(patientName, member.name) < 0.72
+        ) {
+          return false;
+        }
+        const memberBirthDate = normalizeBirthDate(member.birthDate);
+        return Boolean(
+          memberBirthDate &&
+          memberBirthDate.slice(5) === birthDate.slice(5) &&
+          Math.abs(Number(memberBirthDate.slice(0, 4)) - Number(birthDate.slice(0, 4))) <= 2,
+        );
+      }),
+    );
     if (
       exactNameMatches.length === 1 &&
       exactNameBirthDate?.slice(5) === birthDate.slice(5) &&
-      Math.abs(Number(exactNameBirthDate.slice(0, 4)) - Number(birthDate.slice(0, 4))) <= 2
+      Math.abs(Number(exactNameBirthDate.slice(0, 4)) - Number(birthDate.slice(0, 4))) <= 2 &&
+      !hasCompetingBirthMatch
     ) {
       return {
         matched: exactNameMatches[0],
@@ -447,8 +487,11 @@ export function findMemberByOcrPatientName(
   // If there is a probable duplicate with the exact same birthdate (e.g. "Minh Truong" vs "Trương Quang Minh"),
   // automatically route to the existing profile without requiring manual confirmation.
   if (birthDate) {
-    const exactBirthMatches = probableMatches.filter(
-      (m) => normalizeBirthDate(m.birthDate) === birthDate,
+    const exactBirthMatches = realMembers.filter(
+      (member) =>
+        normalizeBirthDate(member.birthDate) === birthDate &&
+        areGendersCompatible(gender, member.gender) &&
+        nameSimilarity(patientName, member.name) >= 0.72,
     );
     if (exactBirthMatches.length === 1) {
       const exactBirthMatch = exactBirthMatches[0];
@@ -471,8 +514,20 @@ export function findMemberByOcrPatientName(
     const isBirthDateConfirmed = Boolean(
       birthDate && normalizeBirthDate(single.birthDate) === birthDate,
     );
+    const hasCompetingExactBirthMatch = Boolean(
+      isBirthDateConfirmed &&
+      realMembers.some((member) =>
+        member.id !== single.id &&
+        normalizeBirthDate(member.birthDate) === birthDate &&
+        areGendersCompatible(gender, member.gender) &&
+        nameSimilarity(patientName, member.name) >= 0.72,
+      ),
+    );
 
-    if (isMemberFullyContained || isExactTokenSet || isBirthDateConfirmed) {
+    if (
+      (isMemberFullyContained || isExactTokenSet || isBirthDateConfirmed) &&
+      !hasCompetingExactBirthMatch
+    ) {
       const memberBirth = normalizeBirthDate(single.birthDate);
       const birthConflict = Boolean(birthDate && memberBirth && birthDate !== memberBirth);
       const genderConflict = !areGendersCompatible(gender, single.gender);
@@ -483,7 +538,7 @@ export function findMemberByOcrPatientName(
   }
 
   const ocrTokens = normalizeNameTokens(normalizedName);
-  const fuzzyMatches = realMembers
+  const fuzzyCandidates = realMembers
     .map((member) => ({
       member,
       similarity: nameSimilarity(patientName, member.name),
@@ -491,30 +546,53 @@ export function findMemberByOcrPatientName(
       memberTokens: normalizeNameTokens(member.name),
     }))
     .filter(({ member, similarity, memberBirth, memberTokens }) => {
-      if (similarity < 0.72) return false;
+      const conflictingBirthYear = Boolean(
+        birthDate && memberBirth && birthDate.slice(0, 4) !== memberBirth.slice(0, 4),
+      );
+      if (similarity < (conflictingBirthYear ? 0.88 : 0.72)) return false;
       if (!areGendersCompatible(gender, member.gender)) return false;
       if (!birthDate || !memberBirth) {
-        // Without DOB confirmation on both sides, never auto-merge distinct given names (e.g. Bình vs Minh)
         const ocrLast = ocrTokens[ocrTokens.length - 1];
         const memberLast = memberTokens[memberTokens.length - 1];
         if (ocrLast && memberLast && ocrLast !== memberLast) {
           return false;
         }
-        return similarity >= 0.88;
       }
-      if (birthDate === memberBirth) return similarity >= 0.72;
-      if (birthDate.slice(0, 4) === memberBirth.slice(0, 4)) {
-        return similarity >= 0.82;
-      }
-      return false;
+      return true;
     });
+  const fuzzyMatches = fuzzyCandidates.filter(({ similarity, memberBirth }) => {
+    if (!birthDate || !memberBirth) return similarity >= 0.88;
+    if (birthDate === memberBirth) return similarity >= 0.72;
+    if (birthDate.slice(0, 4) === memberBirth.slice(0, 4)) {
+      return similarity >= 0.82;
+    }
+    return false;
+  });
+  const possibleMatches = rankOcrSubjectCandidates(
+    patientName,
+    [...probableMatches, ...fuzzyCandidates.map(({ member }) => member)],
+    birthDate,
+  );
   if (fuzzyMatches.length === 1) {
     const fuzzyMatch = fuzzyMatches[0];
+    const runnerUp = possibleMatches.find((candidate) => {
+      if (candidate.id === fuzzyMatch.member.id) return false;
+      const candidateBirth = normalizeBirthDate(candidate.birthDate);
+      return !(
+        birthDate &&
+        candidateBirth &&
+        birthDate.slice(0, 4) !== candidateBirth.slice(0, 4)
+      );
+    });
+    const hasClearMargin =
+      !runnerUp ||
+      fuzzyMatch.similarity - nameSimilarity(patientName, runnerUp.name) >= 0.08;
     if (
       (birthDate && fuzzyMatch.memberBirth
         ? birthDate === fuzzyMatch.memberBirth || birthDate.slice(0, 4) === fuzzyMatch.memberBirth.slice(0, 4)
         : fuzzyMatch.similarity >= 0.88)
       && fuzzyMatch.similarity >= 0.82
+      && hasClearMargin
     ) {
       return { matched: fuzzyMatch.member, candidates: [fuzzyMatch.member], probableMatches: [] };
     }
@@ -524,7 +602,7 @@ export function findMemberByOcrPatientName(
     (member) => normalizePatientName(member.name) === normalizedName,
   );
   if (nameMatches.length === 0) {
-    return { candidates: [], probableMatches };
+    return { candidates: [], probableMatches: possibleMatches };
   }
 
   const candidates = nameMatches.filter((member) => {
@@ -534,11 +612,14 @@ export function findMemberByOcrPatientName(
     if (gender && memberGender && gender !== memberGender) return false;
     return true;
   });
-  if (candidates.length === 1 && probableMatches.length + fuzzyMatches.length > 1) {
+  if (
+    candidates.length === 1 &&
+    possibleMatches.some((candidate) => candidate.id !== candidates[0].id)
+  ) {
     return {
       matched: undefined,
       candidates,
-      probableMatches: probableMatches.length > 0 ? probableMatches : fuzzyMatches.map((item) => item.member),
+      probableMatches: possibleMatches,
     };
   }
   if (candidates.length === 1) {
@@ -555,7 +636,10 @@ export function findMemberByOcrPatientName(
       if (gender && memberGender && gender !== memberGender) return false;
       return true;
     });
-    if (softCandidates.length === 1) {
+    if (
+      softCandidates.length === 1 &&
+      possibleMatches.every((candidate) => candidate.id === softCandidates[0].id)
+    ) {
       return { matched: softCandidates[0], candidates: softCandidates, probableMatches: [] };
     }
   }
@@ -577,7 +661,10 @@ export function findMemberByOcrPatientName(
         birthDate.slice(0, 4) === memberBirthDate.slice(0, 4) ||
         Math.abs(Number(birthDate.slice(0, 4)) - Number(memberBirthDate.slice(0, 4))) <= 1
       );
-    if (birthYearAllowed) {
+    if (
+      birthYearAllowed &&
+      possibleMatches.every((candidate) => candidate.id === soleMatch.id)
+    ) {
       return { matched: soleMatch, candidates: nameMatches, probableMatches: [] };
     }
   }
@@ -585,7 +672,11 @@ export function findMemberByOcrPatientName(
   return {
     matched: undefined,
     candidates,
-    probableMatches: candidates.length > 0 ? candidates : nameMatches,
+    probableMatches: rankOcrSubjectCandidates(
+      patientName,
+      [...possibleMatches, ...(candidates.length > 0 ? candidates : nameMatches)],
+      birthDate,
+    ),
   };
 }
 
