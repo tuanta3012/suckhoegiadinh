@@ -122,7 +122,7 @@ export function getFollowUpRemindersForSignedInMember(
         followUpDate.getDate(),
       );
       const daysRemaining = Math.round((eventDay - today) / 86400000);
-      return daysRemaining >= -14
+      return daysRemaining >= 0
         ? [{ member, event, followUpDate: event.nextFollowUp!, daysRemaining }]
         : [];
     })

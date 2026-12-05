@@ -264,6 +264,98 @@ export async function cleanupWorkspaceDuplicates(
       }
 
       // 1b. Dọn dẹp các tệp raw có nội dung trùng lặp / bị bao trùm bởi bản đầy đủ hơn
+      const removedRedundantIds = new Set<string>();
+      const pendingContainedSources = profile.sources.filter((source) =>
+        source.status === 'processed' &&
+        source.subjectStatus !== 'unresolved' &&
+        !source.rawDeletedAt &&
+        Boolean(source.mergedIntoFileId) &&
+        Boolean(source.mergedDisposition) &&
+        !source.relocatedToMemberId &&
+        Boolean(source.digitizedAt) &&
+        !cleanupBlockedIds.has(source.driveFileId) &&
+        rawFiles.some((file) => file.id === source.driveFileId && !file.trashed),
+      );
+      for (const redundant of pendingContainedSources) {
+        const canonical = profile.sources.find((source) => source.driveFileId === redundant.mergedIntoFileId);
+        const hasSavedContribution = canonical?.sourceContributions?.some(
+          (item) => item.sourceDriveFileId === redundant.driveFileId,
+        );
+        const hasCanonicalEvent = profile.timeline.some((event) =>
+          event.sourceFileId === canonical?.driveFileId ||
+          event.additionalSources?.some((item) => item.driveFileId === canonical?.driveFileId),
+        );
+        if (
+          !canonical ||
+          canonical.rawDeletedAt ||
+          canonical.mergedIntoFileId ||
+          !hasSavedContribution ||
+          !hasCanonicalEvent
+        ) {
+          cleanupBlockedIds.add(redundant.driveFileId);
+          errors++;
+          console.warn(
+            `[Cleanup Raw] Không thể xác minh tài liệu chuẩn cho tệp đang chờ dọn ${redundant.driveFileId}.`,
+          );
+          continue;
+        }
+
+        let cleanupOutcome: TrashDriveFileOutcome = 'trashed';
+        let rawDeletionCompleted = false;
+        try {
+          const outcome = await deleteFileFn(redundant.driveFileId);
+          rawDeletionCompleted = true;
+          if (outcome === 'unlinked' || outcome === 'permission_denied') {
+            cleanupOutcome = outcome;
+          }
+          if (cleanupOutcome === 'permission_denied') {
+            cleanupBlockedIds.add(redundant.driveFileId);
+            errors++;
+            console.warn(
+              `[Cleanup Raw] Không đủ quyền dọn tệp đang chờ ${redundant.driveFileId} khỏi Google Drive.`,
+            );
+            continue;
+          }
+
+          const deleteTime = new Date().toISOString();
+          const markedProfile: HealthProfile = {
+            ...profile,
+            sources: profile.sources.map((source) =>
+              source.driveFileId === redundant.driveFileId
+                ? {
+                    ...source,
+                    ...(cleanupOutcome === 'trashed' || cleanupOutcome === 'unlinked'
+                      ? { rawDeletedAt: deleteTime }
+                      : {}),
+                  }
+                : source,
+            ),
+            updatedAt: deleteTime,
+          };
+          profile = await saveProfileFn(member.profileFileId, markedProfile);
+          removedRedundantIds.add(redundant.driveFileId);
+          deletedRawFiles++;
+        } catch (error) {
+          if (restoreFileFn && rawDeletionCompleted && cleanupOutcome === 'trashed') {
+            try {
+              await restoreFileFn(redundant.driveFileId);
+            } catch (restoreError) {
+              errors++;
+              console.error(
+                `[Cleanup Raw] Không thể khôi phục raw ${redundant.driveFileId} sau lỗi lưu trạng thái dọn.`,
+                restoreError,
+              );
+            }
+          }
+          cleanupBlockedIds.add(redundant.driveFileId);
+          errors++;
+          console.warn(
+            `[Cleanup Raw] Không thể hoàn tất dọn tệp đang chờ ${redundant.driveFileId}:`,
+            error,
+          );
+        }
+      }
+
       const activeProcessedSourceIds = profile.sources.filter((source) =>
         source.status === 'processed' &&
         source.subjectStatus !== 'unresolved' &&
@@ -277,7 +369,6 @@ export async function cleanupWorkspaceDuplicates(
           event.additionalSources?.some((item) => item.driveFileId === source.driveFileId),
         ),
       ).map((source) => source.driveFileId);
-      const removedRedundantIds = new Set<string>();
       for (let leftIdx = 0; leftIdx < activeProcessedSourceIds.length; leftIdx++) {
         let leftSource = profile.sources.find((source) => source.driveFileId === activeProcessedSourceIds[leftIdx]);
         if (!leftSource) continue;

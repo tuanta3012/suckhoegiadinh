@@ -111,8 +111,8 @@ describe('timelineDisplayFilter', () => {
     expect(distilled.doctorName).toBe('ThS.BS. Võ Viết Trung; BS. Nguyễn Thị Hiếu Hoa');
 
     // Thời gian tách gọn, ẩn Mã HS & Thiết bị
-    expect(distilled.samplingTime).toBe('08:09 AM');
-    expect(distilled.reportTime).toBe('10:55 AM');
+    expect(distilled.samplingTime).toBe('08:09');
+    expect(distilled.reportTime).toBe('10:55');
 
     // Chẩn đoán loại bỏ Z00.0, mô tả bình thường, mảnh vỡ siêu âm, trùng lặp TI-RADS/men gan & chẩn đoán ghép
     expect(distilled.diagnoses).toHaveLength(2);

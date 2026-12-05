@@ -69,6 +69,20 @@ function isUsableOcrExtractionRecord(parsed: Record<string, unknown>): boolean {
   return hasClinicalData || hasDocumentHeader;
 }
 
+function normalizeRecoveredFollowUpDate(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const match = value.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return undefined;
+  const [, yearText, monthText, dayText] = match;
+  const date = new Date(Date.UTC(Number(yearText), Number(monthText) - 1, Number(dayText)));
+  if (
+    date.getUTCFullYear() !== Number(yearText) ||
+    date.getUTCMonth() !== Number(monthText) - 1 ||
+    date.getUTCDate() !== Number(dayText)
+  ) return undefined;
+  return `${yearText}-${monthText}-${dayText}`;
+}
+
 export async function runUnifiedHealthDocumentOcr(
   options: RunUnifiedOcrOptions,
 ): Promise<{
@@ -347,10 +361,89 @@ export async function runUnifiedHealthDocumentOcr(
     };
   };
 
+  const recoverMissingFollowUpDate = async (
+    result: { extracted: Record<string, unknown>; modelUsed: string },
+    batches: PdfPageBatch[],
+  ): Promise<{ extracted: Record<string, unknown>; modelUsed: string }> => {
+    if (typeof result.extracted.nextFollowUp === 'string' && result.extracted.nextFollowUp.trim()) {
+      return result;
+    }
+    const pageTexts = Array.isArray(result.extracted.contentIndexPages)
+      ? result.extracted.contentIndexPages.filter((page): page is string => typeof page === 'string')
+      : [];
+    if (pageTexts.length === 0) return result;
+
+    const followUpMention = /tái\s*khám|hẹn\s*(?:tái\s*)?khám|khám\s*lại|tái\s*kiểm\s*tra|follow[\s-]?up|appointment/i;
+    const candidateBatches = batches.filter((batch) =>
+      pageTexts
+        .slice(batch.firstPage - 1, batch.lastPage)
+        .some((text) => followUpMention.test(text)),
+    ).slice(0, 2);
+
+    for (const batch of candidateBatches) {
+      if (options.signal?.aborted) {
+        throw options.signal.reason instanceof Error ? options.signal.reason : new Error('OCR was cancelled.');
+      }
+      try {
+        options.onProgress?.('Đang đối chiếu riêng ngày tái khám ở phần ghi chú của tài liệu...');
+        const { text, modelUsed } = await executeGeminiWithPool({
+          task: 'digitization',
+          contents: [
+            { inlineData: { mimeType: effectiveMime, data: batch.base64Data } },
+            {
+              text: `Chỉ kiểm tra phần có lịch hẹn trong trang ${batch.firstPage}-${batch.lastPage} của tài liệu. Trích xuất ngày tái khám/hẹn khám/tái kiểm tra nếu được ghi rõ. Không dùng ngày phát hành, ngày khám, ngày trả kết quả, ngày sinh hoặc suy đoán. Nếu không có ngày tái khám rõ ràng, trả null. Trả về duy nhất JSON: {"nextFollowUp":"YYYY-MM-DD" hoặc null}.`,
+            },
+          ],
+          systemInstruction,
+          responseMimeType: 'application/json',
+          timeoutMs: GEMINI_TIMEOUTS.ocrTotalMs,
+          signal: options.signal,
+          onProgress: options.onProgress,
+          clientGeminiKeys: options.clientGeminiKeys,
+          requestContext: options.requestContext,
+          requestId: options.requestId,
+        });
+        const recoveredDate = normalizeRecoveredFollowUpDate(
+          cleanExtractedJson(parseRobustJson(text)).nextFollowUp,
+        );
+        if (recoveredDate) {
+          digitizationLogger.log(
+            'info',
+            'ocr_follow_up_recovery',
+            `Đã khôi phục ngày tái khám ${recoveredDate} từ phần ghi chú của tài liệu.`,
+            { fileName: fileNameStr, firstPage: batch.firstPage, lastPage: batch.lastPage, modelUsed },
+          );
+          return {
+            ...result,
+            extracted: { ...result.extracted, nextFollowUp: recoveredDate },
+            modelUsed: Array.from(new Set([result.modelUsed, modelUsed])).join(', '),
+          };
+        }
+      } catch (error) {
+        if (options.signal?.aborted || isRequestCancelledError(error, options.signal)) {
+          throw error;
+        }
+        digitizationLogger.log(
+          'warn',
+          'ocr_follow_up_recovery',
+          'Không thể đối chiếu riêng ngày tái khám; giữ nguyên kết quả OCR ban đầu.',
+          {
+            fileName: fileNameStr,
+            firstPage: batch.firstPage,
+            lastPage: batch.lastPage,
+            reason: error instanceof Error ? error.message : String(error),
+          },
+        );
+      }
+    }
+    return result;
+  };
+
   try {
     const result = await executeBatchList(plan.batches, plan.mode === 'whole_file');
+    const recovered = await recoverMissingFollowUpDate(result, plan.batches);
     return {
-      ...result,
+      ...recovered,
       totalPages: plan.totalPages,
       processedPages: plan.totalPages,
       mode: plan.mode,
@@ -388,8 +481,9 @@ export async function runUnifiedHealthDocumentOcr(
       throw options.signal.reason instanceof Error ? options.signal.reason : new Error('OCR was cancelled.');
     }
     const result = await executeBatchList(fallbackBatches, false);
+    const recovered = await recoverMissingFollowUpDate(result, fallbackBatches);
     return {
-      ...result,
+      ...recovered,
       totalPages: plan.totalPages,
       processedPages: plan.totalPages,
       mode: 'chunked',

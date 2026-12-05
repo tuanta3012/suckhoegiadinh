@@ -215,6 +215,33 @@ describe('runUnifiedHealthDocumentOcr', () => {
     expect(Array.isArray(result.extracted.metrics)).toBe(true);
     expect((result.extracted.metrics as Array<{ standardKey?: string }>)[0]?.standardKey).toBe('GLUCOSE');
   });
+
+  it('runs a focused extraction when page text mentions follow-up but OCR missed its date', async () => {
+    mocks.executeGeminiWithPool
+      .mockResolvedValueOnce({
+        text: JSON.stringify({
+          title: 'Kết quả khám',
+          pageTexts: ['Ghi chú: Hẹn tái khám ngày 20/12/2026.'],
+        }),
+        modelUsed: 'gemini-3.5-flash-lite',
+        projectId: 'account-1',
+      })
+      .mockResolvedValueOnce({
+        text: JSON.stringify({ nextFollowUp: '2026-12-20' }),
+        modelUsed: 'gemini-3.5-flash-lite',
+        projectId: 'account-1',
+      });
+
+    const result = await runUnifiedHealthDocumentOcr({
+      base64Data: 'image-data',
+      mimeType: 'image/jpeg',
+      fileName: 'report.jpg',
+      interBatchDelayMs: 0,
+    });
+
+    expect(mocks.executeGeminiWithPool).toHaveBeenCalledTimes(2);
+    expect(result.extracted.nextFollowUp).toBe('2026-12-20');
+  });
 });
 
 

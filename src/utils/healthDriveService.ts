@@ -36,6 +36,7 @@ import {
   setPreferredAnalysisModel,
 } from './geminiSharedResources';
 import { normalizeAnalysisModelId, type AnalysisModelId } from './geminiModels';
+import { makeUniqueFileName } from './documentFileName';
 
 const DRIVE_API = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3';
@@ -47,6 +48,7 @@ const AI_RESOURCES_FILE_NAME = 'ai-resources.json';
 const HEALTH_APP_ID = 'com.suckhoegiadinh.app';
 const workspaceAssignmentSyncQueues = new Map<string, Promise<void>>();
 const rawUploadFlights = new Map<string, Promise<DriveFile>>();
+const rawFileNameQueues = new Map<string, Promise<void>>();
 
 export interface SharedAiResources {
   keys: string[];
@@ -1720,49 +1722,105 @@ export async function uploadRawHealthFile(
   file: File,
   uploadOperationId?: string,
 ): Promise<DriveFile> {
-  if (!uploadOperationId) {
-    return uploadContent(file.name, file.type || 'application/octet-stream', file, member.driveFolderId);
-  }
-
-  const normalizedOperationId = uploadOperationId.replace(/-/g, '').toLowerCase();
-  if (!/^[a-f0-9]{32}$/.test(normalizedOperationId)) {
+  const normalizedOperationId = uploadOperationId?.replace(/-/g, '').toLowerCase();
+  if (normalizedOperationId && !/^[a-f0-9]{32}$/.test(normalizedOperationId)) {
     throw new Error('Mã lần tải tài liệu không hợp lệ; không thể đảm bảo tên tệp duy nhất.');
   }
-  const flightKey = `${member.driveFolderId}:${normalizedOperationId}`;
-  const existingFlight = rawUploadFlights.get(flightKey);
+  const flightKey = normalizedOperationId
+    ? `${member.driveFolderId}:${normalizedOperationId}`
+    : undefined;
+  const existingFlight = flightKey ? rawUploadFlights.get(flightKey) : undefined;
   if (existingFlight) return existingFlight;
 
-  const uploadPromise = (async () => {
-    const params = new URLSearchParams({
-      q: `${driveQuery(member.driveFolderId)} and appProperties has { key='upload_operation_id' and value='${normalizedOperationId}' }`,
-      fields: `nextPageToken,files(${FILE_FIELDS},appProperties)`,
-      pageSize: '100',
-      supportsAllDrives: 'true',
-      includeItemsFromAllDrives: 'true',
-      orderBy: 'createdTime',
-    });
-    const result = await driveRequest<{ files?: DriveFile[] }>(
-      `${DRIVE_API}/files?${params.toString()}`,
+  const uploadPromise = enqueueRawFileNameOperation(member.driveFolderId, async () => {
+    let existing: DriveFile | undefined;
+    if (normalizedOperationId) {
+      const params = new URLSearchParams({
+        q: `${driveQuery(member.driveFolderId)} and appProperties has { key='upload_operation_id' and value='${normalizedOperationId}' }`,
+        fields: `nextPageToken,files(${FILE_FIELDS},appProperties)`,
+        pageSize: '100',
+        supportsAllDrives: 'true',
+        includeItemsFromAllDrives: 'true',
+        orderBy: 'createdTime',
+      });
+      const result = await driveRequest<{ files?: DriveFile[] }>(
+        `${DRIVE_API}/files?${params.toString()}`,
+      );
+      existing = result.files?.[0];
+    }
+
+    const files = await listFiles(member.driveFolderId);
+    const fileName = makeUniqueFileName(
+      file.name,
+      files.filter((item) => item.id !== existing?.id).map((item) => item.name),
     );
-    const existing = result.files?.[0];
-    if (existing) return existing;
+    if (existing) {
+      return existing.name === fileName ? existing : renameDriveFile(existing.id, fileName);
+    }
 
     return uploadContent(
-      file.name,
+      fileName,
       file.type || 'application/octet-stream',
       file,
       member.driveFolderId,
-      { upload_operation_id: normalizedOperationId },
+      normalizedOperationId ? { upload_operation_id: normalizedOperationId } : undefined,
     );
-  })();
-  rawUploadFlights.set(flightKey, uploadPromise);
+  });
+
+  if (flightKey) rawUploadFlights.set(flightKey, uploadPromise);
   try {
     return await uploadPromise;
   } finally {
-    if (rawUploadFlights.get(flightKey) === uploadPromise) {
+    if (flightKey && rawUploadFlights.get(flightKey) === uploadPromise) {
       rawUploadFlights.delete(flightKey);
     }
   }
+}
+
+function enqueueRawFileNameOperation<T>(folderId: string, operation: () => Promise<T>): Promise<T> {
+  const previous = rawFileNameQueues.get(folderId) || Promise.resolve();
+  let release: () => void = () => {};
+  const lock = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const queued = previous.then(() => lock);
+  rawFileNameQueues.set(folderId, queued);
+
+  return previous
+    .then(operation)
+    .finally(() => {
+      release();
+      if (rawFileNameQueues.get(folderId) === queued) {
+        rawFileNameQueues.delete(folderId);
+      }
+    });
+}
+
+async function renameDriveFile(fileId: string, newName: string): Promise<DriveFile> {
+  return driveRequest<DriveFile>(
+    `${DRIVE_API}/files/${encodeURIComponent(fileId)}?fields=${encodeURIComponent(FILE_FIELDS)}&supportsAllDrives=true`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: newName }),
+    },
+  );
+}
+
+export async function renameRawHealthFile(
+  member: FamilyMember,
+  fileId: string,
+  desiredName: string,
+): Promise<DriveFile> {
+  return enqueueRawFileNameOperation(member.driveFolderId, async () => {
+    const files = await listFiles(member.driveFolderId);
+    const current = files.find((file) => file.id === fileId);
+    const uniqueName = makeUniqueFileName(
+      desiredName,
+      files.filter((file) => file.id !== fileId).map((file) => file.name),
+    );
+    return current?.name === uniqueName ? current : renameDriveFile(fileId, uniqueName);
+  });
 }
 
 export async function moveDriveFileToMember(

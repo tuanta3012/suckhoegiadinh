@@ -2,39 +2,84 @@
  * Date and Vietnamese person-name normalization utilities.
  */
 
+const VIETNAM_DATE_FORMATTER = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Ho_Chi_Minh',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
+const VIETNAM_TIME_FORMATTER = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Asia/Ho_Chi_Minh',
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+});
+
+function formatVietnamDateParts(date: Date, padZeros: boolean): string {
+  const parts = VIETNAM_DATE_FORMATTER.formatToParts(date);
+  const day = parts.find((part) => part.type === 'day')?.value;
+  const month = parts.find((part) => part.type === 'month')?.value;
+  const year = parts.find((part) => part.type === 'year')?.value;
+  if (!day || !month || !year) return '';
+
+  return `${padZeros ? day : String(Number(day))}/${padZeros ? month : String(Number(month))}/${year}`;
+}
+
 export function formatDateVN(dateStr?: string | null, padZeros: boolean = true): string {
   if (!dateStr || !dateStr.trim()) return '';
   const trimmed = dateStr.trim();
 
-  if (/^\d{1,2}\/\d{1,2}\/\d{4}$/.test(trimmed)) {
-    const parts = trimmed.split('/');
-    if (padZeros) {
-      return `${parts[0].padStart(2, '0')}/${parts[1].padStart(2, '0')}/${parts[2]}`;
-    }
-    return trimmed;
+  const slashDateMatch = trimmed.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:$|[ T])/);
+  if (slashDateMatch) {
+    const [, day, month, year] = slashDateMatch;
+    return `${padZeros ? day.padStart(2, '0') : String(Number(day))}/${padZeros ? month.padStart(2, '0') : String(Number(month))}/${year}`;
   }
 
-  const isoMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})/);
-  if (isoMatch) {
-    const [, year, month, day] = isoMatch;
+  const isoDateMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (isoDateMatch) {
+    const [, year, month, day] = isoDateMatch;
     return padZeros
       ? `${day.padStart(2, '0')}/${month.padStart(2, '0')}/${year}`
       : `${parseInt(day, 10)}/${parseInt(month, 10)}/${year}`;
   }
 
-  try {
-    const d = new Date(trimmed);
-    if (!isNaN(d.getTime())) {
-      const day = padZeros ? String(d.getDate()).padStart(2, '0') : String(d.getDate());
-      const month = padZeros ? String(d.getMonth() + 1).padStart(2, '0') : String(d.getMonth() + 1);
-      const year = d.getFullYear();
-      return `${day}/${month}/${year}`;
-    }
-  } catch {
-    // ignore
+  const isoLocalDateTimeMatch = trimmed.match(/^(\d{4}-\d{2}-\d{2})(?:T|\s)/);
+  if (isoLocalDateTimeMatch && !/(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed)) {
+    return formatDateVN(isoLocalDateTimeMatch[1], padZeros);
   }
 
+  const date = new Date(trimmed);
+  if (!Number.isNaN(date.getTime())) return formatVietnamDateParts(date, padZeros);
+
   return trimmed;
+}
+
+export function formatTimeVN(value?: string | Date | null): string {
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? '' : VIETNAM_TIME_FORMATTER.format(value);
+  }
+  if (!value || !value.trim()) return '';
+
+  const trimmed = value.trim();
+  if (/^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed)) {
+    const date = new Date(trimmed);
+    if (!Number.isNaN(date.getTime())) return VIETNAM_TIME_FORMATTER.format(date);
+  }
+
+  const timeMatch = trimmed.match(/(^|[^\d])(\d{1,2})(?:\s*(?::|h|giờ)\s*)(\d{2})(?::\d{2})?\s*(AM|PM)?\b/i);
+  if (!timeMatch) return trimmed;
+
+  const [, prefix, rawHour, minute, meridiem] = timeMatch;
+  let hour = Number(rawHour);
+  if (minute.length !== 2 || hour > 23) return trimmed;
+  if (meridiem) {
+    if (hour < 1 || hour > 12) return trimmed;
+    hour = hour % 12 + (meridiem.toUpperCase() === 'PM' ? 12 : 0);
+  }
+
+  const normalized = `${prefix}${String(hour).padStart(2, '0')}:${minute}`;
+  return trimmed.replace(timeMatch[0], normalized);
 }
 
 /**

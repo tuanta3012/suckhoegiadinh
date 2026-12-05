@@ -243,13 +243,22 @@ export function RawFilesManagerModal({
         const targetFileName = canonicalSource?.fileName || source.mergedIntoFileName;
         const mergedBadgeLabel = isDuplicate
           ? 'Trùng lặp'
-          : source.mergedIntoFileId || isDeletedRaw
-            ? 'Hợp nhất'
-            : undefined;
+          : source.mergedDisposition === 'included'
+            ? 'Đã bao hàm'
+            : source.mergedIntoFileId || isDeletedRaw
+              ? 'Đã gộp'
+              : undefined;
+        const cleanupHint = isDeletedRaw ? '' : ' · bản gốc chưa dọn';
         const mergedDescription = mergedBadgeLabel
           ? targetFileName
-            ? `↳ Gộp vào: ${targetFileName}`
-            : '↳ Đã gộp vào hồ sơ'
+            ? source.mergedDisposition === 'included'
+              ? `↳ Nội dung nằm trọn trong: ${targetFileName}${cleanupHint}`
+              : isDuplicate
+                ? `↳ Trùng với: ${targetFileName}${cleanupHint}`
+                : `↳ Gộp vào: ${targetFileName}${cleanupHint}`
+            : source.mergedDisposition === 'included'
+              ? `↳ Nội dung nằm trọn trong tài liệu khác${cleanupHint}`
+              : '↳ Đã gộp vào hồ sơ'
           : undefined;
         const linkedEvent = (prof?.timeline || []).find(
           (event) =>
@@ -330,8 +339,16 @@ export function RawFilesManagerModal({
           if (contribution.fileHash) representedContributionKeys.add(`hash:${contribution.fileHash}`);
 
           const syntheticId = `absorbed:${canonical.driveFileId}:${idx}:${contribution.fileName}`;
-          const mergedBadgeLabel = isDuplicate ? 'Trùng lặp' : 'Hợp nhất';
-          const mergedDescription = `↳ Gộp vào: ${canonical.fileName}`;
+          const mergedBadgeLabel = isDuplicate
+            ? 'Trùng lặp'
+            : contribution.disposition === 'included'
+              ? 'Đã bao hàm'
+              : 'Đã gộp';
+          const mergedDescription = isDuplicate
+            ? `↳ Trùng với: ${canonical.fileName}`
+            : contribution.disposition === 'included'
+              ? `↳ Nội dung nằm trọn trong: ${canonical.fileName}`
+              : `↳ Gộp vào: ${canonical.fileName}`;
           const canonicalEvent = prof?.timeline.find(
             (event) =>
               event.id === contribution.mergedIntoEventId ||
@@ -786,6 +803,7 @@ export function RawFilesManagerModal({
               const previousEntry = visibleEntries[index - 1];
               const nextEntry = visibleEntries[index + 1];
               const isInVisibleEventGroup = Boolean(eventGroupId) && eventGroupCount > 1;
+              const isDimmed = isDuplicate || isMergedAway;
               const hasPreviousGroupEntry = isInVisibleEventGroup && previousEntry?.eventGroupId === eventGroupId;
               const hasNextGroupEntry = isInVisibleEventGroup && nextEntry?.eventGroupId === eventGroupId;
 
@@ -809,7 +827,7 @@ export function RawFilesManagerModal({
                   )}
                   <div
                     className={`py-2 px-2.5 rounded-xl transition-all ${
-                    isDuplicate
+                    isDimmed
                       ? 'opacity-60 bg-slate-50/70 border border-slate-200/60 hover:opacity-90'
                       : isErrorOrPending
                         ? 'bg-amber-50/50 border border-amber-200/50 my-1'
@@ -821,7 +839,7 @@ export function RawFilesManagerModal({
                     <div className="flex items-center gap-2 min-w-0 flex-1">
                       <span
                         className={`w-6 h-6 rounded-lg flex items-center justify-center shrink-0 ${
-                          isDuplicate
+                          isDimmed
                             ? 'bg-slate-200/70 text-slate-500'
                             : isErrorOrPending
                               ? 'bg-amber-100 text-amber-700'
@@ -836,7 +854,7 @@ export function RawFilesManagerModal({
                       </span>
                       <span
                         className={`text-xs truncate ${
-                          isDuplicate ? 'font-medium text-slate-600' : 'font-bold text-slate-900'
+                          isDimmed ? 'font-medium text-slate-600' : 'font-bold text-slate-900'
                         }`}
                         title={source.fileName}
                       >
@@ -896,8 +914,8 @@ export function RawFilesManagerModal({
                       {[
                         memberFilter === 'all' ? member.name : null,
                         entry.eventDate
-                          ? `Ngày sự kiện: ${formatDateVN(entry.eventDate)}`
-                          : 'Chưa rõ ngày sự kiện',
+                          ? formatDateVN(entry.eventDate)
+                          : 'Chưa rõ ngày',
                       ]
                         .filter(Boolean)
                         .join(' · ')}

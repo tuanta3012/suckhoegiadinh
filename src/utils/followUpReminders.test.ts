@@ -79,18 +79,20 @@ describe('getFollowUpRemindersForSignedInMember', () => {
     )).toEqual([]);
   });
 
-  it('ignores malformed dates and dates more than 14 days in the past', () => {
+  it('ignores malformed dates and all dates before today', () => {
     const member = makeMember('member-c', 'c@example.com');
-    const profile = makeProfile(member, '2026-11-01');
+    const profile = makeProfile(member, '2026-12-03');
     profile.timeline.push(makeEvent('invalid', '2026-02-30'));
-    profile.timeline.push(makeEvent('old', '2026-11-20'));
+    profile.timeline.push(makeEvent('yesterday', '2026-12-03'));
+    profile.timeline.push(makeEvent('today', '2026-12-05'));
 
-    expect(getFollowUpRemindersForSignedInMember(
+    const reminders = getFollowUpRemindersForSignedInMember(
       [member],
       { [member.id]: profile },
       member.email || null,
-      new Date(2026, 11, 10, 12),
-    )).toEqual([]);
+      new Date(2026, 11, 5, 12),
+    );
+    expect(reminders.map((item) => item.event.id)).toEqual(['today']);
   });
 });
 

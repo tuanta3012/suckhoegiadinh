@@ -81,25 +81,42 @@ describe('resolveSingleFamilyManifestFile', () => {
     it('reuses the existing Drive file for a retried upload operation', async () => {
       const existing = {
         id: 'drive-file-existing',
-        name: 'ket-qua-210926-aabbccdd11223344.pdf',
+        name: 'old-ket-qua-210926-aabbccdd11223344.pdf',
         mimeType: 'application/pdf',
         createdTime: '2026-09-21T10:00:00.000Z',
         appProperties: { upload_operation_id: operationId.replace(/-/g, '') },
       };
-      globalThis.fetch = vi.fn().mockResolvedValue(
-        new Response(JSON.stringify({ files: [existing] }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        }),
-      );
+      globalThis.fetch = vi.fn(async (input, init) => {
+        const url = String(input);
+        if (url.includes('appProperties')) {
+          return new Response(JSON.stringify({ files: [existing] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.startsWith('https://www.googleapis.com/drive/v3/files?')) {
+          return new Response(JSON.stringify({ files: [existing] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.includes('/drive/v3/files/drive-file-existing?')) {
+          const metadata = JSON.parse(String(init?.body)) as { name: string };
+          return new Response(JSON.stringify({ ...existing, name: metadata.name }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        throw new Error(`Unexpected Drive request: ${url}`);
+      });
 
       await expect(uploadRawHealthFile(
         member,
-        new File(['pdf data'], existing.name, { type: 'application/pdf' }),
+        new File(['pdf data'], 'ket-qua-210926.pdf', { type: 'application/pdf' }),
         operationId,
-      )).resolves.toEqual(existing);
+      )).resolves.toMatchObject({ ...existing, name: 'ket-qua-210926.pdf' });
 
-      expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+      expect(globalThis.fetch).toHaveBeenCalledTimes(3);
       expect(String(vi.mocked(globalThis.fetch).mock.calls[0][0])).toContain('appProperties');
       expect(String(vi.mocked(globalThis.fetch).mock.calls[0][0])).toContain('upload_operation_id');
     });
@@ -142,6 +159,53 @@ describe('resolveSingleFamilyManifestFile', () => {
         app: 'com.suckhoegiadinh.app',
         upload_operation_id: operationId.replace(/-/g, ''),
       });
+    });
+
+    it('adds only a parenthesized sequence when another Drive file already has the desired name', async () => {
+      let uploadedName = '';
+      globalThis.fetch = vi.fn(async (input, init) => {
+        const url = String(input);
+        if (url.startsWith('https://www.googleapis.com/drive/v3/files?')) {
+          const isOperationLookup = url.includes('appProperties');
+          return new Response(JSON.stringify({
+            files: isOperationLookup
+              ? []
+              : [{
+                  id: 'existing-file',
+                  name: 'don-thuoc-041226.pdf',
+                  mimeType: 'application/pdf',
+                  createdTime: '2026-12-04T10:00:00.000Z',
+                }],
+          }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.startsWith('https://www.googleapis.com/upload/drive/v3/files?')) {
+          const body = await (init?.body as Blob).text();
+          const metadata = body.match(/Content-Type: application\/json; charset=UTF-8\r\n\r\n([\s\S]*?)\r\n--/);
+          uploadedName = (JSON.parse(metadata?.[1] || '{}') as { name: string }).name;
+          return new Response(JSON.stringify({
+            id: 'drive-file-new',
+            name: uploadedName,
+            mimeType: 'application/pdf',
+            createdTime: '2026-12-05T10:00:00.000Z',
+          }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        throw new Error(`Unexpected Drive request: ${url}`);
+      });
+
+      const uploaded = await uploadRawHealthFile(
+        member,
+        new File(['pdf data'], 'don-thuoc-041226.pdf', { type: 'application/pdf' }),
+        operationId,
+      );
+
+      expect(uploaded.name).toBe('don-thuoc-041226 (1).pdf');
+      expect(uploadedName).toBe(uploaded.name);
     });
   });
 

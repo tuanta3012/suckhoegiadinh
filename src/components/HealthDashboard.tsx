@@ -102,6 +102,7 @@ import {
   loadHealthProfile,
   listRawFiles,
   moveDriveFileToMember,
+  renameRawHealthFile,
   saveHealthProfile,
   trashOrUnlinkDriveFile,
   deleteOrUnlinkDriveFile,
@@ -241,8 +242,8 @@ import { clearLegacyHealthDemoData } from '../utils/legacyHealthDemo';
 import { compressImageIfNeeded } from '../utils/imageCompressor';
 import { compressPdfIfNeeded } from '../utils/pdfCompressor';
 import { auth } from '../utils/googleDriveService';
-import { formatDateVN, normalizeVietnameseProperName } from '../utils/formatters';
-import { createOcrDocumentFileName } from '../utils/documentFileName';
+import { formatDateVN, formatTimeVN, normalizeVietnameseProperName } from '../utils/formatters';
+import { createOcrDocumentFileName, makeUniqueFileName } from '../utils/documentFileName';
 import {
   doesMetricMatchTimelineKeyword,
   filterTimelineEvents,
@@ -4665,14 +4666,28 @@ export function HealthDashboard({
                 ...(sourceEvent?.vaccinations || []).map((item) => item.administeredDate),
                 sourceEvent?.date || '',
               ],
-              operation.id,
             );
             const uploadFile = uploadFileName === file.name
               ? file
               : new File([file], uploadFileName, { type: file.type, lastModified: file.lastModified });
             uploaded = await uploadRawHealthFile(targetMember, uploadFile, operation.id);
-            await localSyncOutbox.setUploadedFile(operation, uploaded, nextWorkspace.rootFolderId);
           }
+          const sourceEvent = localProfile.timeline.find((event) =>
+            event.sourceFileId === source.driveFileId ||
+            event.additionalSources?.some((item) => item.driveFileId === source.driveFileId),
+          );
+          const finalFileName = createOcrDocumentFileName(
+            uploaded.name,
+            sourceEvent?.title,
+            sourceEvent?.documentIssuedDate,
+            sourceEvent?.labMetadata?.reportTime,
+            [
+              ...(sourceEvent?.vaccinations || []).map((item) => item.administeredDate),
+              sourceEvent?.date || '',
+            ],
+          );
+          uploaded = await renameRawHealthFile(targetMember, uploaded.id, finalFileName);
+          await localSyncOutbox.setUploadedFile(operation, uploaded, nextWorkspace.rootFolderId);
           sourceIdMap.set(source.driveFileId, uploaded.id);
           importedSources.push({
             ...source,
@@ -6284,7 +6299,11 @@ export function HealthDashboard({
         const reusedUploaded: DriveFile = {
           ...(options?.uploadedFile || {}),
           id: existingDriveFileId,
-          name: options?.uploadedFile?.name || processedFile.name,
+          name: Object.values(profilesRef.current)
+            .flatMap((profile) => profile.sources)
+            .find((source) => source.driveFileId === existingDriveFileId)?.fileName ||
+            options?.uploadedFile?.name ||
+            processedFile.name,
           mimeType: options?.uploadedFile?.mimeType || processedFile.type || 'application/octet-stream',
           createdTime: options?.uploadedFile?.createdTime || new Date().toISOString(),
         };
@@ -6325,7 +6344,7 @@ export function HealthDashboard({
             digitizationLogger.log(
               'warn',
               'drive_upload_filename_ocr',
-              `Không thể trích xuất tiêu đề/ngày trước khi tải "${processedFile.name}"; giữ tên gốc: ${
+              `Không thể trích xuất tiêu đề/ngày trước khi tải "${processedFile.name}"; dùng tên chuẩn hóa dự phòng: ${
                 error instanceof Error ? error.message : 'Lỗi OCR không xác định.'
               }`,
               { fileName: processedFile.name, memberId: effectiveMember.id },
@@ -6342,7 +6361,6 @@ export function HealthDashboard({
               .map((vaccination) => vaccination.administeredDate),
             preExtractedResult?.extracted.date || '',
           ],
-          uploadOperationId,
         );
         const uploadFile = proposedFileName === processedFile.name
           ? processedFile
@@ -6602,10 +6620,48 @@ export function HealthDashboard({
       const source = Object.values(profilesRef.current)
         .flatMap((profile) => profile.sources)
         .find((item) => item.driveFileId === driveFileId);
+      let sourceFileName = source?.fileName || file.name;
+      if (driveFileId && !driveFileId.startsWith('local_file_')) {
+        const sourceOwnerId = Object.entries(profilesRef.current).find(([, profile]) =>
+          profile.sources.some((item) => item.driveFileId === driveFileId),
+        )?.[0];
+        const sourceOwner = workspaceRef.current?.family.members.find(
+          (candidate) => candidate.id === sourceOwnerId,
+        ) || member;
+        const desiredName = createOcrDocumentFileName(
+          sourceFileName,
+          result.extracted.title,
+          result.extracted.documentIssuedDate,
+          result.extracted.labMetadata?.reportTime,
+          [
+            ...(result.extracted.vaccinations || []).map((item) => item.administeredDate),
+            result.extracted.date || '',
+          ],
+        );
+        const renamed = await renameRawHealthFile(sourceOwner, driveFileId, desiredName);
+        sourceFileName = renamed.name;
+        setTrackerState((previous) => ({
+          ...previous,
+          driveFile: previous.driveFile?.id === driveFileId
+            ? { ...previous.driveFile, name: renamed.name }
+            : previous.driveFile,
+        }));
+      } else {
+        sourceFileName = createOcrDocumentFileName(
+          sourceFileName,
+          result.extracted.title,
+          result.extracted.documentIssuedDate,
+          result.extracted.labMetadata?.reportTime,
+          [
+            ...(result.extracted.vaccinations || []).map((item) => item.administeredDate),
+            result.extracted.date || '',
+          ],
+        );
+      }
       const draft: DigitizationDraft = {
         source: {
           id: driveFileId,
-          name: source?.fileName || file.name,
+          name: sourceFileName,
           mimeType: source?.mimeType || file.type || 'application/octet-stream',
           createdTime: source?.uploadedAt || new Date().toISOString(),
         },
@@ -7224,11 +7280,21 @@ export function HealthDashboard({
       const remappedProfile: HealthProfile = {
         ...profile,
         timeline: remappedTimeline,
-        sources: profile.sources.map((source) =>
-          source.driveFileId === canonical.driveFileId
-            ? { ...source, sourceContributions: canonicalContributions }
-            : source,
-        ),
+        sources: profile.sources.map((source) => {
+          if (source.driveFileId === canonical.driveFileId) {
+            return { ...source, sourceContributions: canonicalContributions };
+          }
+          if (source.driveFileId === redundant.driveFileId) {
+            return {
+              ...source,
+              mergedIntoFileId: canonical.driveFileId,
+              mergedIntoFileName: canonical.fileName,
+              mergedDisposition: disposition,
+              mergedReason: mergeReason,
+            };
+          }
+          return source;
+        }),
         updatedAt: cleanupNow,
       };
       const updatedProfile = consolidateProfileWithTombstones(remappedProfile, cleanupNow).profile;
@@ -7241,8 +7307,10 @@ export function HealthDashboard({
         return;
       }
       if (!isLocalWorkspace && savedBeforeTrash.syncPending) {
+        profilesRef.current = { ...profilesRef.current, [member.id]: savedBeforeTrash };
+        setProfiles((previous) => ({ ...previous, [member.id]: savedBeforeTrash }));
         showToast(
-          `Đã hợp nhất "${redundant.fileName}"; chờ đồng bộ Drive trước khi dọn tệp thừa.`,
+          `Đã ghi nhận "${redundant.fileName}" là nội dung đã gộp, nhưng chưa dọn tệp gốc vì hồ sơ còn chờ đồng bộ Drive.`,
           'info',
         );
         return;
@@ -7265,8 +7333,8 @@ export function HealthDashboard({
         !persistedRedundant ||
         persistedCanonical.rawDeletedAt ||
         persistedCanonical.mergedIntoFileId ||
-        (persistedRedundant.mergedIntoFileId &&
-          persistedRedundant.mergedIntoFileId !== canonical.driveFileId) ||
+        persistedRedundant.mergedIntoFileId !== canonical.driveFileId ||
+        persistedRedundant.mergedDisposition !== disposition ||
         !provenanceSaved ||
         !canonicalEventSaved
       ) {
@@ -7471,6 +7539,22 @@ export function HealthDashboard({
       disposition === 'duplicate'
         ? 'Trùng toàn bộ nội dung với tài liệu đã có (không tải bản trùng lên Drive)'
         : 'Nội dung là một phần nằm trọn trong tài liệu đầy đủ hơn (không tải bản trùng lên Drive)';
+    const contributionFileName = makeUniqueFileName(
+      createOcrDocumentFileName(
+        file.name,
+        result.extracted.title,
+        result.extracted.documentIssuedDate,
+        result.extracted.labMetadata?.reportTime,
+        [
+          ...(result.extracted.vaccinations || []).map((item) => item.administeredDate),
+          result.extracted.date || '',
+        ],
+      ),
+      profile.sources.flatMap((source) => [
+        source.fileName,
+        ...(source.sourceContributions || []).map((item) => item.fileName),
+      ]),
+    );
 
     const draft: DigitizationDraft = {
       source: {
@@ -7484,7 +7568,7 @@ export function HealthDashboard({
       contentIndexPages: canonical.contentIndexPages || [],
       contentIndexComplete: Boolean(canonical.contentIndexComplete),
       sourceContributions: [{
-        fileName: file.name,
+        fileName: contributionFileName,
         fileHash,
         originalFileHash,
         hashAlgorithm: 'sha256',
@@ -7502,16 +7586,17 @@ export function HealthDashboard({
       digitizationLogger.log(
         'info',
         'containment_preflight',
-        `Tài liệu "${file.name}" đã được gộp vào bản chính "${canonical.fileName}" (${disposition === 'duplicate' ? 'trùng toàn bộ' : 'trùng một phần / bị bao hàm'}); không tải bản trùng lên Drive.`,
+        `Tài liệu "${contributionFileName}" đã được gộp vào bản chính "${canonical.fileName}" (${disposition === 'duplicate' ? 'trùng toàn bộ' : 'trùng một phần / bị bao hàm'}); không tải bản trùng lên Drive.`,
         {
-          incomingFileName: file.name,
+          incomingFileName: contributionFileName,
+          originalFileName: file.name,
           canonicalFileId: canonical.driveFileId,
           canonicalFileName: canonical.fileName,
           disposition,
         },
       );
       showToast(
-        `Đã gộp "${file.name}" vào "${canonical.fileName}"; không lưu bản trùng.`,
+        `Đã gộp "${contributionFileName}" vào "${canonical.fileName}"; không lưu bản trùng.`,
         'success',
       );
     }
@@ -8736,7 +8821,7 @@ export function HealthDashboard({
       selectedMemberIdRef.current === requestMemberId &&
       workspaceRef.current?.rootFolderId === requestWorkspaceRootId &&
       authIdentityRef.current.userEmail === requestUserEmail;
-    const timeStr = new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' });
+    const timeStr = formatTimeVN(new Date());
     const history = chatMessages.slice(-10).map(({ role, text }) => ({ role, text }));
     setChatInput('');
     setChatMessages((prev) => [...prev, { role: 'user', text: question, timestamp: timeStr }]);
@@ -8832,7 +8917,7 @@ export function HealthDashboard({
       upsertAssistantDraft(
         finalAnswer || 'Trợ lý AI chưa có phản hồi phù hợp. Vui lòng thử lại.',
         finalCitations,
-        new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }),
+        formatTimeVN(new Date()),
       );
     } catch (error) {
       if (!isCurrentRequest()) return;
@@ -8857,7 +8942,7 @@ export function HealthDashboard({
       upsertAssistantDraft(
         streamedText ? `${streamedText}\n\n(${friendlyErrorText})` : friendlyErrorText,
         streamedCitations,
-        new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }),
+        formatTimeVN(new Date()),
       );
     } finally {
       if (isCurrentRequest()) setIsChatting(false);

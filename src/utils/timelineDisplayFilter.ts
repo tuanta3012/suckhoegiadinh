@@ -15,7 +15,7 @@ import {
   removeVietnameseAccents,
   standardizeMedicalSpelling,
 } from './deduplicationService';
-import { formatDateVN } from './formatters';
+import { formatDateVN, formatTimeVN } from './formatters';
 import {
   formatFallbackMetricDisplayName,
   getHealthMetricStandardKey,
@@ -206,8 +206,12 @@ export function cleanLabTimestampsDisplay(event: HealthEvent): {
       .trim();
   }
 
-  const cleanSampling = sampling ? stripMatchingEventDatePrefix(sampling, event.date) : '';
-  const cleanReport = report ? stripMatchingEventDatePrefix(report, event.date) : '';
+  const cleanSampling = sampling
+    ? formatTimeVN(stripMatchingEventDatePrefix(sampling, event.date))
+    : '';
+  const cleanReport = report
+    ? formatTimeVN(stripMatchingEventDatePrefix(report, event.date))
+    : '';
 
   return {
     ...(cleanSampling ? { samplingTime: cleanSampling } : {}),

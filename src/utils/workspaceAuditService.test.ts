@@ -526,31 +526,35 @@ describe('cleanupWorkspaceDuplicates', () => {
     ).toBe('ev-rx-main');
   });
 
-  it('cleans a complete source whose OCR content is safely contained in a fuller document', async () => {
+  it.each([
+    { orderLabel: 'fuller source first', sourceOrder: ['file-full', 'file-sub'] },
+    { orderLabel: 'fuller source later', sourceOrder: ['file-sub', 'file-full'] },
+  ])('cleans the contained source regardless of source order ($orderLabel)', async ({ sourceOrder }) => {
     const rawFiles: DriveFile[] = [
-      { id: 'file-full', name: 'full.pdf', mimeType: 'application/pdf', createdTime: '2026-03-10', size: '200', md5Checksum: 'a'.repeat(32) },
-      { id: 'file-sub', name: 'sub.pdf', mimeType: 'application/pdf', createdTime: '2026-03-11', size: '100', md5Checksum: 'b'.repeat(32) },
+      { id: 'file-full', name: 'full.pdf', mimeType: 'application/pdf', createdTime: '2026-03-11', size: '200', md5Checksum: 'a'.repeat(32) },
+      { id: 'file-sub', name: 'sub.pdf', mimeType: 'application/pdf', createdTime: '2026-03-10', size: '100', md5Checksum: 'b'.repeat(32) },
     ];
-    let profile = createProfile([
-      {
-        ...makeSource('file-full'),
-        fileName: 'full.pdf',
-        fileHash: 'a'.repeat(64),
-        contentIndexComplete: true,
-        contentIndexPages: [
-          'Phiếu khám tổng quát bệnh nhân Nguyễn Văn An ngày 10 tháng 3 năm 2026. Glucose 5.2 mmol/L HbA1c 5.4 phần trăm Creatinin 78 micromol trên lít. Bác sĩ kết luận sức khỏe ổn định, kê đơn thuốc và hẹn tái khám sau sáu tháng.',
-        ],
-      },
-      {
-        ...makeSource('file-sub'),
-        fileName: 'sub.pdf',
-        fileHash: 'b'.repeat(64),
-        contentIndexComplete: true,
-        contentIndexPages: [
-          'Phiếu khám tổng quát bệnh nhân Nguyễn Văn An ngày 10 tháng 3 năm 2026. Glucose 5.2 mmol/L HbA1c 5.4 phần trăm Creatinin 78 micromol trên lít.',
-        ],
-      },
-    ]);
+    const fullSource = {
+      ...makeSource('file-full'),
+      fileName: 'full.pdf',
+      fileHash: 'a'.repeat(64),
+      contentIndexComplete: true,
+      contentIndexPages: [
+        'Phiếu khám tổng quát bệnh nhân Nguyễn Văn An ngày 10 tháng 3 năm 2026. Glucose 5.2 mmol/L HbA1c 5.4 phần trăm Creatinin 78 micromol trên lít. Bác sĩ kết luận sức khỏe ổn định, kê đơn thuốc và hẹn tái khám sau sáu tháng.',
+      ],
+    };
+    const subSource = {
+      ...makeSource('file-sub'),
+      fileName: 'sub.pdf',
+      fileHash: 'b'.repeat(64),
+      contentIndexComplete: true,
+      contentIndexPages: [
+        'Phiếu khám tổng quát bệnh nhân Nguyễn Văn An ngày 10 tháng 3 năm 2026. Glucose 5.2 mmol/L HbA1c 5.4 phần trăm Creatinin 78 micromol trên lít.',
+      ],
+    };
+    let profile = createProfile(
+      sourceOrder[0] === 'file-full' ? [fullSource, subSource] : [subSource, fullSource],
+    );
     profile.timeline = [
       {
         ...profile.timeline[0],
@@ -611,6 +615,59 @@ describe('cleanupWorkspaceDuplicates', () => {
           disposition: 'included',
         }),
       ]));
+  });
+
+  it('retries cleanup for a previously contained source after Drive access is restored', async () => {
+    const contribution = {
+      fileName: 'sub.pdf',
+      fileHash: 'b'.repeat(64),
+      hashAlgorithm: 'sha256' as const,
+      uploadedAt: '2026-03-10T08:00:00.000Z',
+      disposition: 'included' as const,
+      reason: 'Nội dung nằm trọn trong tài liệu đầy đủ hơn',
+      sourceDriveFileId: 'file-sub',
+    };
+    let profile = createProfile([
+      {
+        ...makeSource('file-full'),
+        fileName: 'full.pdf',
+        sourceContributions: [contribution],
+      },
+      {
+        ...makeSource('file-sub'),
+        fileName: 'sub.pdf',
+        mergedIntoFileId: 'file-full',
+        mergedIntoFileName: 'full.pdf',
+        mergedDisposition: 'included',
+        mergedReason: contribution.reason,
+      },
+    ]);
+    profile.timeline[0] = {
+      ...profile.timeline[0],
+      sourceFileId: 'file-full',
+      sourceFileName: 'full.pdf',
+      additionalSources: [{ driveFileId: 'file-sub', fileName: 'sub.pdf' }],
+    };
+    const rawFiles: DriveFile[] = [
+      { id: 'file-full', name: 'full.pdf', mimeType: 'application/pdf', createdTime: '2026-03-11', md5Checksum: 'a'.repeat(32) },
+      { id: 'file-sub', name: 'sub.pdf', mimeType: 'application/pdf', createdTime: '2026-03-10', md5Checksum: 'b'.repeat(32) },
+    ];
+    const deleteFile = vi.fn(async () => 'trashed' as const);
+
+    const result = await cleanupWorkspaceDuplicates(
+      workspace,
+      async () => profile,
+      async (_fileId, updated) => {
+        profile = updated;
+        return updated;
+      },
+      async () => rawFiles,
+      deleteFile,
+    );
+
+    expect(result.deletedRawFiles).toBe(1);
+    expect(deleteFile).toHaveBeenCalledExactlyOnceWith('file-sub');
+    expect(profile.sources.find((source) => source.driveFileId === 'file-sub')?.rawDeletedAt).toBeTruthy();
   });
 });
 

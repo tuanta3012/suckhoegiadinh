@@ -1,11 +1,10 @@
 /**
- * Client-side lightweight image compressor for fast OCR and minimal bandwidth usage.
- * Maintains full medical text legibility while reducing image file size by up to 85%.
+ * Client-side image preparation that preserves fine text detail for OCR.
  */
 export async function compressImageIfNeeded(
   file: File,
-  maxDimension = 2200,
-  quality = 0.9,
+  maxDimension = 3600,
+  quality = 0.96,
 ): Promise<File> {
   if (
     !file.type.startsWith('image/') ||
@@ -27,33 +26,23 @@ export async function compressImageIfNeeded(
       const shortSide = Math.min(width, height);
       const longSide = Math.max(width, height);
       const aspectRatio = shortSide > 0 ? longSide / shortSide : 1;
-
-      if (width <= maxDimension && height <= maxDimension) {
-        if (file.size < 500 * 1024) {
-          resolve(file);
-          return;
-        }
-      } else if (aspectRatio > 2.2) {
-        // Tall stitched screenshot or panoramic lab printout: protect short-axis sharpness so columns stay legible
+      if (aspectRatio > 2.2) {
         const shortCap = Math.min(shortSide, maxDimension);
-        const longCap = Math.max(6400, maxDimension);
+        const longCap = Math.max(6400, maxDimension * 2);
         const scale = Math.min(1, shortCap / shortSide, longCap / longSide);
         width = Math.round(width * scale);
         height = Math.round(height * scale);
-      } else if (width > height) {
-        height = Math.round((height * maxDimension) / width);
-        width = maxDimension;
       } else {
-        width = Math.round((width * maxDimension) / height);
-        height = maxDimension;
+        const scale = Math.min(1, maxDimension / longSide);
+        width = Math.round(width * scale);
+        height = Math.round(height * scale);
       }
 
-      // Guard WebView canvas limits (~12 MP) while maximizing readable table detail
-      const maxPixels = 12_000_000;
+      const maxPixels = 16_000_000;
       if (width * height > maxPixels) {
         const pixelScale = Math.sqrt(maxPixels / (width * height));
-        width = Math.round(width * pixelScale);
-        height = Math.round(height * pixelScale);
+        width = Math.max(1, Math.round(width * pixelScale));
+        height = Math.max(1, Math.round(height * pixelScale));
       }
 
       if (width <= 0 || height <= 0) {
@@ -73,9 +62,11 @@ export async function compressImageIfNeeded(
 
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = 'high';
+      ctx.filter = 'contrast(1.06)';
       ctx.fillStyle = '#FFFFFF';
       ctx.fillRect(0, 0, width, height);
       ctx.drawImage(img, 0, 0, width, height);
+      ctx.filter = 'none';
 
       canvas.toBlob(
         (blob) => {

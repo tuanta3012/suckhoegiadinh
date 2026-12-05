@@ -134,11 +134,11 @@ export async function buildMultiPageCameraPdf(
   const pdfDoc = await PDFDocument.create();
 
   for (const rawFile of files) {
-    let prepared = await compressImageIfNeeded(rawFile, 1800, 0.86);
+    let prepared = await compressImageIfNeeded(rawFile, 3600, 0.96);
     let bytes = new Uint8Array(await prepared.arrayBuffer());
 
     if (!isJpegBytes(bytes) && !isPngBytes(bytes)) {
-      prepared = await convertImageFileToJpeg(prepared, 0.86);
+      prepared = await convertImageFileToJpeg(prepared, 0.96);
       bytes = new Uint8Array(await prepared.arrayBuffer());
     }
 
@@ -179,7 +179,7 @@ export async function finalizeCapturedCameraPages(
     throw new Error('Chưa có ảnh chụp nào để xử lý.');
   }
   if (mode === 'single' || files.length === 1) {
-    return compressImageIfNeeded(files[0], 1800, 0.88);
+    return compressImageIfNeeded(files[0], 3600, 0.96);
   }
   return buildMultiPageCameraPdf(files);
 }
