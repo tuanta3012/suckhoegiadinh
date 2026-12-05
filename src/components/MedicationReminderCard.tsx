@@ -20,7 +20,7 @@ import type {
   MedicationSlotId,
 } from '../types';
 import { BackPriority, useBackHandler } from '../utils/backNavigation';
-import { formatDateVN } from '../utils/formatters';
+import { formatDateVN, formatTimeVN } from '../utils/formatters';
 import {
   DEFAULT_MEDICATION_SLOT_TIMES,
   MEDICATION_SLOTS,
@@ -536,7 +536,7 @@ export function MedicationReminderCard({
                           {slot.label}
                         </span>
                         <span className="text-[11px] text-slate-500 tabular-nums whitespace-nowrap">
-                          {slot.time}
+                          {formatTimeVN(slot.time)}
                         </span>
                       </div>
 

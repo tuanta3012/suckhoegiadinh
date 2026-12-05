@@ -181,6 +181,41 @@ describe('runUnifiedHealthDocumentOcr', () => {
     expect(result.processedPages).toBe(4);
   });
 
+  it('uses up to six configured keys for independent PDF batches', async () => {
+    mocks.planPdfOcrBatches.mockResolvedValue({
+      mode: 'chunked',
+      totalPages: 12,
+      batches: Array.from({ length: 6 }, (_, index) => ({
+        firstPage: index * 2 + 1,
+        lastPage: index * 2 + 2,
+        base64Data: `batch-${index + 1}`,
+      })),
+    });
+    let active = 0;
+    let maxActive = 0;
+    mocks.executeGeminiWithPool.mockImplementation(async () => {
+      active++;
+      maxActive = Math.max(maxActive, active);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      active--;
+      return {
+        text: JSON.stringify({ title: 'Batch result', contentIndexPages: ['P1'] }),
+        modelUsed: 'gemini-3.5-flash-lite',
+        projectId: 'account-pool',
+      };
+    });
+
+    await runUnifiedHealthDocumentOcr({
+      base64Data: 'document-data',
+      mimeType: 'application/pdf',
+      fileName: 'multipage.pdf',
+      clientGeminiKeys: Array.from({ length: 6 }, (_, index) => `key-${index + 1}`),
+    });
+
+    expect(maxActive).toBe(6);
+    expect(mocks.executeGeminiWithPool).toHaveBeenCalledTimes(6);
+  });
+
   it('retries once when OCR returns unparseable or empty JSON and succeeds on retry', async () => {
     mocks.planPdfOcrBatches.mockResolvedValue({
       mode: 'whole_file',

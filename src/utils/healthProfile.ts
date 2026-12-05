@@ -2309,6 +2309,28 @@ function normalizeEventForCanonicalStorage(event: HealthEvent): HealthEvent {
 
 function sanitizeTimelineEvent(raw: any): HealthEvent | null {
   if (!raw || typeof raw !== 'object') return null;
+  const eventDateIso = normalizeSourceDate(typeof raw.date === 'string' ? raw.date : '');
+  const rawNextFollowUp = typeof raw.nextFollowUp === 'string' ? raw.nextFollowUp.trim() : '';
+  const nextFollowUpIso = normalizeSourceDate(rawNextFollowUp);
+  const invalidFollowUpDate = Boolean(
+    eventDateIso && nextFollowUpIso && nextFollowUpIso <= eventDateIso,
+  );
+  const invalidFollowUpNote = invalidFollowUpDate
+    ? nextFollowUpIso === eventDateIso
+      ? `Ngày tái khám ${nextFollowUpIso} trùng ngày khám/phát hành tài liệu nên đã bị loại khỏi lịch tái khám.`
+      : `Ngày tái khám ${nextFollowUpIso} không sau ngày sự kiện ${eventDateIso} nên đã bị loại khỏi lịch tái khám.`
+    : undefined;
+  const existingReviewNote =
+    typeof raw.reviewNote === 'string' && raw.reviewNote.trim() ? raw.reviewNote.trim() : undefined;
+  const reviewNote = [
+    existingReviewNote,
+    invalidFollowUpNote &&
+    !existingReviewNote?.toLowerCase().includes(invalidFollowUpNote.toLowerCase())
+      ? invalidFollowUpNote
+      : undefined,
+  ]
+    .filter((note): note is string => Boolean(note))
+    .join(' ');
   const preservedType =
     typeof raw.__preserveExplicitType === 'string' && EVENT_TYPES.has(raw.__preserveExplicitType)
       ? (raw.__preserveExplicitType as HealthEvent['type'])
@@ -2455,7 +2477,7 @@ function sanitizeTimelineEvent(raw: any): HealthEvent | null {
     physicalExam,
     ...(recommendations && recommendations.length > 0 ? { recommendations } : {}),
     advice: raw.advice ? String(raw.advice) : undefined,
-    nextFollowUp: raw.nextFollowUp ? String(raw.nextFollowUp) : undefined,
+    nextFollowUp: rawNextFollowUp && !invalidFollowUpDate ? rawNextFollowUp : undefined,
     expectedResultDate: raw.expectedResultDate ? String(raw.expectedResultDate) : undefined,
     expectedResultDescription: raw.expectedResultDescription
       ? String(raw.expectedResultDescription).trim()
@@ -2464,8 +2486,12 @@ function sanitizeTimelineEvent(raw: any): HealthEvent | null {
     patientName: cleanedPatientName,
     patientBirthDate: raw.patientBirthDate ? String(raw.patientBirthDate) : undefined,
     patientGender: raw.patientGender ? String(raw.patientGender) : undefined,
-    ...(typeof raw.needsReview === 'boolean' ? { needsReview: raw.needsReview } : {}),
-    ...(typeof raw.reviewNote === 'string' && raw.reviewNote.trim() ? { reviewNote: raw.reviewNote.trim() } : {}),
+    ...(invalidFollowUpDate
+      ? { needsReview: true }
+      : typeof raw.needsReview === 'boolean'
+        ? { needsReview: raw.needsReview }
+        : {}),
+    ...(reviewNote ? { reviewNote } : {}),
     ...(typeof raw.reviewedAt === 'string' && raw.reviewedAt.trim() ? { reviewedAt: raw.reviewedAt.trim() } : {}),
     ...(extractedData ? { extractedData } : {}),
   }) as HealthEvent;
@@ -2651,7 +2677,11 @@ function reconcileTimelineWithSourceIndexes(
     const appointmentDates = new Set<string>();
     const resultDates = new Map<string, Set<string>>();
     const normalizedSourceText = removeVietnameseAccents(sourceText).toLowerCase();
-    for (const date of extractLabeledFollowUpDates(sourceText)) {
+    const eventDateIso = normalizeSourceDate(event.date || '');
+    const documentIssuedDateIso = normalizeSourceDate(event.documentIssuedDate || '');
+    const appointmentReferenceDate = documentIssuedDateIso || eventDateIso;
+    for (const date of extractLabeledFollowUpDates(sourceText, appointmentReferenceDate)) {
+      if (eventDateIso && date <= eventDateIso) continue;
       appointmentDates.add(date);
     }
     let dateMatch: RegExpExecArray | null;
@@ -2825,6 +2855,22 @@ function reconcileTimelineWithSourceIndexes(
         reviewNotes.push(
           `Nguồn OCR ghi nhiều ngày dự kiến trả kết quả (${[...resultDates.keys()].join(', ')}); cần đối chiếu.`,
         );
+      }
+
+      const documentDates = new Set(
+        [eventDateIso, documentIssuedDateIso]
+          .filter((date): date is string => Boolean(date)),
+      );
+      const normalizedNextFollowUp = normalizeSourceDate(nextFollowUp || '');
+      if (
+        normalizedNextFollowUp &&
+        documentDates.has(normalizedNextFollowUp) &&
+        !appointmentDates.has(normalizedNextFollowUp)
+      ) {
+        reviewNotes.push(
+          `Ngày ${normalizedNextFollowUp} trùng ngày khám/phát hành tài liệu nhưng không có nhãn hẹn khám rõ; đã bỏ khỏi lịch tái khám.`,
+        );
+        nextFollowUp = appointmentDates.size === 1 ? [...appointmentDates][0] : undefined;
       }
 
       if (nextFollowUp && expectedResultDate && nextFollowUp === expectedResultDate) {

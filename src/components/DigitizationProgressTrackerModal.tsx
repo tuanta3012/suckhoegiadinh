@@ -17,6 +17,7 @@ import type { FamilyMember, HealthEvent } from '../types';
 import type { DriveFile } from '../utils/healthDriveService';
 import { BackPriority, useBackHandler } from '../utils/backNavigation';
 import { digitizationLogger } from '../utils/digitizationLogger';
+import { formatDateVN } from '../utils/formatters';
 
 export type TrackerStep =
   | 'uploading_drive'
@@ -337,7 +338,7 @@ export function DigitizationProgressTrackerModal({
                     {partialExtracted.date && (
                       <span className="flex items-center gap-1 font-semibold text-slate-800">
                         <Calendar className="w-3 h-3 text-amber-600" />
-                        <span>{partialExtracted.date}</span>
+                        <span>{formatDateVN(partialExtracted.date)}</span>
                       </span>
                     )}
                   </div>

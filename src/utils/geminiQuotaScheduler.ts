@@ -134,6 +134,7 @@ export class GeminiQuotaScheduler {
   constructor(
     private readonly projects: GeminiProject[],
     private readonly maxConcurrentPerProject = 1,
+    private readonly maxConcurrentRequests = 6,
   ) {
     this.hydratePersistedBlocks();
   }
@@ -226,6 +227,13 @@ export class GeminiQuotaScheduler {
         throw new Error(`No available projects remain for ${model}.`);
       }
       let nextWaitMs = timeoutMs - (Date.now() - startedAt);
+      const activeRequestCount = Array.from(this.activeRequests.values())
+        .reduce((total, activeCount) => total + activeCount, 0);
+      if (activeRequestCount >= this.maxConcurrentRequests) {
+        if (nextWaitMs <= 0) break;
+        await waitForCapacity(Math.max(1, Math.min(nextWaitMs, 100)), signal);
+        continue;
+      }
       let blockedByCapacity = false;
 
       for (const project of candidates) {

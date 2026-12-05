@@ -1459,6 +1459,126 @@ describe('health profile', () => {
     expect(isNarrativeSummaryCurrent(parsed)).toBe(false);
   });
 
+  it('does not confuse return-if-symptoms-worsen advice or the document date with a booked follow-up', () => {
+    const text = [
+      'Cấp toa cho về và tư vấn chế độ dinh dưỡng. Hẹn tái khám sau 14 ngày.',
+      'Tái khám ngay khi đau bụng nhiều hơn, sốt, nôn ói hoặc có triệu chứng bất thường.',
+      'Ngày hẹn khám lại: 18/12/2026.',
+      'Follow-up appointment on',
+      'Ghi chú: Đến khám lại ngay khi có dấu hiệu bất thường.',
+      'Ngày 04 tháng 12 năm 2026.',
+    ].join('\n');
+    const parsed = parseHealthProfile({
+      schemaVersion: 2,
+      member,
+      timeline: [{
+        ...event,
+        sourceFileId: 'prescription-source',
+        sourceFileName: 'don-thuoc.pdf',
+        date: '2026-12-04',
+        documentIssuedDate: '2026-12-04',
+        nextFollowUp: '2026-12-18',
+      }],
+      sources: [{
+        driveFileId: 'prescription-source',
+        fileName: 'don-thuoc.pdf',
+        mimeType: 'application/pdf',
+        uploadedAt: '2026-12-04T08:00:00.000Z',
+        status: 'processed',
+        contentIndexComplete: true,
+        contentIndexPages: [text],
+      }],
+      summary: { latestDiagnoses: [], latestMetrics: {} },
+    }, member);
+
+    expect(parsed.timeline[0].nextFollowUp).toBe('2026-12-18');
+    expect(parsed.timeline[0].reviewNote || '').not.toContain('nhiều ngày tái khám');
+  });
+
+  it('infers the year of a directly labeled day/month appointment from the document issue date', () => {
+    const parsed = parseHealthProfile({
+      schemaVersion: 2,
+      member,
+      timeline: [{
+        ...event,
+        sourceFileId: 'appointment-source',
+        sourceFileName: 'don-thuoc.pdf',
+        date: '2026-02-09',
+        documentIssuedDate: '2026-02-09',
+        nextFollowUp: undefined,
+      }],
+      sources: [{
+        driveFileId: 'appointment-source',
+        fileName: 'don-thuoc.pdf',
+        mimeType: 'application/pdf',
+        uploadedAt: '2026-02-09T08:00:00.000Z',
+        status: 'processed',
+        contentIndexComplete: true,
+        contentIndexPages: [
+          'Hẹn tái khám/Revisit Appointment: Sáng 09/05 tại phòng PK Nội 1 - Tầng 2, khoa Khám bệnh.',
+        ],
+      }],
+      summary: { latestDiagnoses: [], latestMetrics: {} },
+    }, member);
+
+    expect(parsed.timeline[0].nextFollowUp).toBe('2026-05-09');
+  });
+
+  it('clears a same-day visit date that was incorrectly stored as the next follow-up', () => {
+    const parsed = parseHealthProfile({
+      schemaVersion: 2,
+      member,
+      timeline: [{
+        ...event,
+        sourceFileId: 'visit-source',
+        date: '2026-11-27',
+        nextFollowUp: '2026-11-27',
+      }],
+      sources: [{
+        driveFileId: 'visit-source',
+        fileName: 'visit.pdf',
+        mimeType: 'application/pdf',
+        uploadedAt: '2026-11-27T08:00:00.000Z',
+        status: 'processed',
+        contentIndexPages: [
+          'Tái khám ngay khi có dấu hiệu bất thường. Ngày 27/11/2026.',
+        ],
+      }],
+      summary: { latestDiagnoses: [], latestMetrics: {} },
+    }, member);
+
+    expect(parsed.timeline[0].nextFollowUp).toBeUndefined();
+    expect(parsed.timeline[0].reviewNote).toContain('trùng ngày khám/phát hành tài liệu');
+  });
+
+  it('removes follow-up dates that are not later than the event date even without linked OCR sources', () => {
+    const parsed = parseHealthProfile({
+      schemaVersion: 2,
+      member,
+      timeline: [
+        {
+          ...event,
+          id: 'same-day-follow-up',
+          sourceFileId: 'legacy-same-day',
+          date: '2026-11-27',
+          nextFollowUp: '2026-11-27',
+        },
+        {
+          ...event,
+          id: 'earlier-follow-up',
+          sourceFileId: 'legacy-earlier',
+          date: '2026-11-27',
+          nextFollowUp: '2026-11-26',
+        },
+      ],
+      summary: { latestDiagnoses: [], latestMetrics: {} },
+    }, member);
+
+    expect(parsed.timeline.map((item) => item.nextFollowUp)).toEqual([undefined, undefined]);
+    expect(parsed.timeline.map((item) => item.needsReview)).toEqual([true, true]);
+    expect(parsed.timeline[1].reviewNote).toContain('không sau ngày sự kiện');
+  });
+
   it('does not re-timestamp unchanged source-index review notes on every profile read', () => {
     const rawProfile = {
       schemaVersion: 2,

@@ -11733,7 +11733,7 @@ export function HealthDashboard({
             </div>
             <div className="bg-slate-50 px-4 py-1.5 border-t border-slate-100">
               <p className="text-[10px] text-slate-500 text-center font-medium">
-                Tự động lưu vào Dòng thời gian sau khi xong · Tối đa {getOcrParallelLimits().maxParallelFiles} luồng ({getOcrParallelLimits().keyCount} API key).
+                Tự động lưu vào Dòng thời gian sau khi xong · Tối đa {getOcrParallelLimits().maxParallelFiles} tài liệu xử lý song song ({getOcrParallelLimits().keyCount} API key đã cấu hình; tối đa 6 yêu cầu Gemini cùng lúc).
               </p>
             </div>
           </div>
@@ -12529,7 +12529,7 @@ function DigitizationReviewModal({
                   Phát hiện sự kiện tương tự đã có trong hồ sơ
                 </span>
                 <span className="text-[11px] text-amber-900 block mt-0.5">
-                  Sự kiện cũ: <b>{duplicateMatch.matchedEvent.title}</b> ({duplicateMatch.matchedEvent.date})
+                  Sự kiện cũ: <b>{duplicateMatch.matchedEvent.title}</b> ({formatDateVN(duplicateMatch.matchedEvent.date)})
                   {duplicateMatch.matchedEvent.facility && ` tại ${duplicateMatch.matchedEvent.facility}`}
                 </span>
                 <div className="flex flex-wrap gap-1 mt-1 text-[10px] text-amber-800 font-medium">

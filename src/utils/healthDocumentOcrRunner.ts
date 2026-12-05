@@ -237,7 +237,7 @@ export async function runUnifiedHealthDocumentOcr(
     // When multiple independent API keys/projects are configured and a PDF is split into
     // multiple batches, process chunks concurrently across keys with no artificial sleep.
     if (batches.length > 1 && availableKeyCount > 1) {
-      const workerCount = Math.min(availableKeyCount, batches.length, 4);
+      const workerCount = Math.min(availableKeyCount, batches.length, 6);
       const orderedResults: Array<ExtractedPageBatch | undefined> = new Array(batches.length);
       const modelNameSet = new Set<string>();
       let nextBatchIndex = 0;
@@ -407,7 +407,7 @@ export async function runUnifiedHealthDocumentOcr(
       ...recommendations,
     ].filter((text): text is string => typeof text === 'string' && Boolean(text.trim()));
     const allRecognizedTexts = [...indexedPageTexts, ...completePageTexts, ...structuredTexts];
-    const explicitDates = new Set(allRecognizedTexts.flatMap(extractLabeledFollowUpDates));
+    const explicitDates = new Set(allRecognizedTexts.flatMap((text) => extractLabeledFollowUpDates(text)));
     if (explicitDates.size === 1) {
       const recoveredDate = [...explicitDates][0];
       digitizationLogger.log(

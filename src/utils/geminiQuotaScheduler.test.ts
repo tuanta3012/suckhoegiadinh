@@ -205,6 +205,28 @@ describe('GeminiQuotaScheduler', () => {
     lease1.release();
     lease2.release();
   });
+
+  it('caps aggregate active requests across projects', async () => {
+    const projects = Array.from({ length: 7 }, (_, index) => ({
+      id: `project-${index + 1}`,
+      apiKey: `project-api-key-${index + 1}`,
+    }));
+    const scheduler = new GeminiQuotaScheduler(projects, 3, 6);
+    const leases = await Promise.all(
+      Array.from({ length: 6 }, () =>
+        scheduler.acquire('digitization', 'model-a', { rpm: 20 }, new Set(), 500),
+      ),
+    );
+
+    expect(new Set(leases.map((lease) => lease.project.id)).size).toBe(6);
+    const waiting = scheduler.acquire('digitization', 'model-a', { rpm: 20 }, new Set(), 1_000);
+    leases[0].release();
+    const next = await waiting;
+    expect(next.project.id).toBe(leases[0].project.id);
+
+    leases.slice(1).forEach((lease) => lease.release());
+    next.release();
+  });
 });
 
 

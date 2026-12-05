@@ -8,6 +8,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
+import { formatDateVN } from '../utils/formatters';
 
 interface HealthMetricChartPoint {
   date: string;
@@ -39,7 +40,7 @@ export default function HealthMetricsChart({
     return (
       <div className="p-4 sm:p-5 text-center bg-slate-50 rounded-xl space-y-2 border border-slate-100">
         <div className="inline-flex flex-wrap items-center justify-center gap-2 rounded-lg bg-white px-3 py-1.5 border border-slate-200 shadow-2xs">
-          <span className="text-xs font-semibold text-slate-500">{singlePoint.date}</span>
+          <span className="text-xs font-semibold text-slate-500">{formatDateVN(singlePoint.date)}</span>
           <span className="text-sm font-extrabold text-slate-900 tabular-nums">
             {formattedValue} {singlePoint.unit}
           </span>
