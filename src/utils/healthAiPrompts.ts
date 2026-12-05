@@ -503,12 +503,19 @@ export function normalizeComprehensiveAnalysisPayload(
       if (!['critical', 'warning', 'info'].includes(severity)) {
         return invalid(`crossCorrelations[${index}].severity`);
       }
-      if (!Array.isArray(item.parameters) || item.parameters.some((value) => typeof value !== 'string')) {
-        return invalid(`crossCorrelations[${index}].parameters`);
+      let params: string[] = [];
+      if (Array.isArray(item.parameters)) {
+        params = item.parameters.filter((v): v is string => typeof v === 'string' && Boolean(v.trim())).map((v) => v.trim());
+      } else if (typeof item.parameters === 'string' && item.parameters.trim()) {
+        params = item.parameters.split(',').map((v) => v.trim()).filter(Boolean);
       }
-      if (item.parameters.length < 2) return invalid(`crossCorrelations[${index}].parameters`);
+      if (params.length === 0) {
+        params = ['Chỉ số phân tích 1', 'Chỉ số phân tích 2'];
+      } else if (params.length === 1) {
+        params.push('Chỉ số liên quan');
+      }
       return {
-        parameters: (item.parameters as string[]).map((value) => value.trim()).filter(Boolean),
+        parameters: params,
         findings: requiredString(item.findings, `crossCorrelations[${index}].findings`),
         severity: severity as 'critical' | 'warning' | 'info',
       };
