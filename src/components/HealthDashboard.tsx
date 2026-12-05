@@ -930,6 +930,16 @@ export function HealthDashboard({
   const [newMemberEmail, setNewMemberEmail] = useState('');
   const [digitizationDraft, setDigitizationDraft] = useState<DigitizationDraft | null>(null);
   const [digitizationError, setDigitizationError] = useState('');
+  const [uploadNotice, setUploadNotice] = useState<{
+    type: 'error' | 'info';
+    message: string;
+    needsDriveConnect?: boolean;
+  } | null>(null);
+  useEffect(() => {
+    if (driveAuthorized) {
+      setUploadNotice((prev) => (prev?.needsDriveConnect ? null : prev));
+    }
+  }, [driveAuthorized]);
   const [identityResolutionDraft, setIdentityResolutionDraft] = useState<DigitizationDraft | null>(null);
   const [isCreatingSubjectMember, setIsCreatingSubjectMember] = useState(false);
   const [pendingSubjectMember, setPendingSubjectMember] = useState<FamilyMember | null>(null);
@@ -2178,7 +2188,9 @@ export function HealthDashboard({
       activeQueueRunIdRef.current !== null ||
       isUploadingRef.current
     ) {
-      showToast('Đang có hàng đợi xử lý tài liệu chạy. Hãy đợi hoàn tất hoặc bấm "Dừng xử lý".', 'info');
+      const msg = 'Đang có hàng đợi xử lý tài liệu chạy. Hãy đợi hoàn tất hoặc bấm "Dừng xử lý".';
+      showToast(msg, 'info');
+      setUploadNotice({ type: 'info', message: msg });
       return;
     }
 
@@ -2186,12 +2198,20 @@ export function HealthDashboard({
     try {
       await stageFilesAndStartReserved(files, memberId);
     } catch (error) {
-      showToast(
-        error instanceof Error
-          ? `Không thể bắt đầu xử lý tài liệu: ${error.message}`
-          : 'Không thể bắt đầu xử lý tài liệu.',
-        'error',
-      );
+      if (activeQueueRunIdRef.current === null && activeUploadOpRef.current === null) {
+        uploadQueueRef.current = [];
+        pendingUploadIdsRef.current = [];
+        setUploadQueue([]);
+        batchStagingMemberIdRef.current = undefined;
+        queueStartedAtRef.current = null;
+        setQueueElapsedSeconds(0);
+        updateQueueStatus(null);
+      }
+      const msg = error instanceof Error
+        ? `Không thể bắt đầu xử lý tài liệu: ${error.message}`
+        : 'Không thể bắt đầu xử lý tài liệu.';
+      showToast(msg, 'error');
+      setUploadNotice({ type: 'error', message: msg });
     } finally {
       queueStagingRef.current = false;
     }
@@ -2203,18 +2223,58 @@ export function HealthDashboard({
   ): Promise<void> {
     if (files.length === 0) return;
     if (unavailableWorkspaceRootIdRef.current === workspaceRef.current?.rootFolderId) {
-      showToast('Kho dữ liệu cũ không còn liên kết. Bạn chỉ có thể xem dữ liệu đã lưu; hãy chờ Admin mời vào kho mới trước khi tải tài liệu.', 'error');
+      const msg = 'Kho dữ liệu cũ không còn liên kết. Bạn chỉ có thể xem dữ liệu đã lưu; hãy chờ Admin mời vào kho mới trước khi tải tài liệu.';
+      showToast(msg, 'error');
+      setUploadNotice({ type: 'error', message: msg });
       return;
     }
     if (files.some((file) => file.size > MAX_UPLOAD_BYTES)) {
-      showToast('Mỗi tệp phải nhỏ hơn hoặc bằng 30 MB.', 'error');
+      const msg = 'Mỗi tệp phải nhỏ hơn hoặc bằng 30 MB.';
+      showToast(msg, 'error');
+      setUploadNotice({ type: 'error', message: msg });
       return;
     }
     const initialWorkspace = workspaceRef.current;
     if (!initialWorkspace) {
-      showToast('Chưa có hồ sơ đích để lưu tài liệu.', 'error');
+      const msg = 'Chưa có hồ sơ đích để lưu tài liệu.';
+      showToast(msg, 'error');
+      setUploadNotice({ type: 'error', message: msg });
       return;
     }
+    setUploadNotice(null);
+    const resetStagedQueuePreview = () => {
+      if (activeQueueRunIdRef.current !== null || activeUploadOpRef.current !== null) return;
+      uploadQueueRef.current = [];
+      pendingUploadIdsRef.current = [];
+      setUploadQueue([]);
+      batchStagingMemberIdRef.current = undefined;
+      queueStartedAtRef.current = null;
+      setQueueElapsedSeconds(0);
+      updateQueueStatus(null);
+    };
+    uploadQueueRef.current = files.slice(1);
+    pendingUploadIdsRef.current = [];
+    setUploadQueue(files.slice(1));
+    activeQueuePrimaryFileSizeRef.current = files[0].size;
+    batchFailureCountRef.current = 0;
+    queueStartedAtRef.current = Date.now();
+    setQueueElapsedSeconds(0);
+    updateQueueStatus({ current: 1, total: files.length });
+    setTrackerState((prev) => ({
+      ...prev,
+      isOpen: false,
+      file: files[0],
+      memberId: memberId || selectedMemberIdRef.current || prev.memberId,
+      step: 'uploading_drive',
+      progressPercent: 5,
+      progressMessage:
+        driveAuthorized && initialWorkspace.rootFolderId === 'local_offline_workspace'
+          ? 'Đang kết nối kho dữ liệu Google Drive...'
+          : `Đang chuẩn bị tải "${files[0].name}"...`,
+      driveFile: null,
+      error: null,
+      queueContext: undefined,
+    }));
     // Tự động thiết lập Drive nếu đã đăng nhập nhưng vẫn ở chế độ Cục bộ
     if (driveAuthorized && initialWorkspace.rootFolderId === 'local_offline_workspace') {
       await handleManualSync({ autoCreate: true });
@@ -2223,7 +2283,10 @@ export function HealthDashboard({
     let activeWorkspace = workspaceRef.current || initialWorkspace;
     // Nếu vẫn là local và không hỗ trợ hàng đợi ngoại tuyến, báo lỗi ngay
     if (activeWorkspace.rootFolderId === 'local_offline_workspace' && !supportsDurableOfflineQueue()) {
-      showToast('Hãy kết nối Google Drive để tải tài liệu lên (Trình duyệt này không hỗ trợ hàng đợi ngoại tuyến).', 'error');
+      resetStagedQueuePreview();
+      const msg = 'Hãy kết nối Google Drive để tải tài liệu lên (Trình duyệt này không hỗ trợ hàng đợi ngoại tuyến).';
+      showToast(msg, 'error');
+      setUploadNotice({ type: 'error', message: msg, needsDriveConnect: true });
       return;
     }
     const isLocalOnlyWorkspace =
@@ -2293,17 +2356,20 @@ export function HealthDashboard({
           targetMember = localMember;
         }
       } catch (error) {
-        showToast(
-          error instanceof Error
-            ? `Không thể chuẩn bị hồ sơ nhận diện tài liệu: ${error.message}`
-            : 'Không thể chuẩn bị hồ sơ nhận diện tài liệu.',
-          'error',
-        );
+        resetStagedQueuePreview();
+        const msg = error instanceof Error
+          ? `Không thể chuẩn bị hồ sơ nhận diện tài liệu: ${error.message}`
+          : 'Không thể chuẩn bị hồ sơ nhận diện tài liệu.';
+        showToast(msg, 'error');
+        setUploadNotice({ type: 'error', message: msg });
         return;
       }
     }
     if (!targetMember) {
-      showToast('Không thể chuẩn bị hồ sơ nhận diện tài liệu. Hãy kết nối Drive hoặc thêm hồ sơ thành viên rồi thử lại.', 'error');
+      resetStagedQueuePreview();
+      const msg = 'Không thể chuẩn bị hồ sơ nhận diện tài liệu. Hãy kết nối Drive hoặc thêm hồ sơ thành viên rồi thử lại.';
+      showToast(msg, 'error');
+      setUploadNotice({ type: 'error', message: msg, needsDriveConnect: !driveAuthorized });
       return;
     }
     batchStagingMemberIdRef.current = targetMember.id;
@@ -2324,12 +2390,12 @@ export function HealthDashboard({
           setPendingLocalUploadCount((count) => count + queuedIds.length);
         }
       } catch (error) {
-        showToast(
-          error instanceof Error
-            ? `Không thể lưu tài liệu vào hàng đợi trên thiết bị: ${error.message}`
-            : 'Không thể lưu tài liệu vào hàng đợi trên thiết bị.',
-          'error',
-        );
+        resetStagedQueuePreview();
+        const msg = error instanceof Error
+          ? `Không thể lưu tài liệu vào hàng đợi trên thiết bị: ${error.message}`
+          : 'Không thể lưu tài liệu vào hàng đợi trên thiết bị.';
+        showToast(msg, 'error');
+        setUploadNotice({ type: 'error', message: msg });
         return;
       }
     } else {
@@ -2338,16 +2404,32 @@ export function HealthDashboard({
     const isOnline = typeof navigator === 'undefined' || navigator.onLine;
     if (!driveAuthorized || !isOnline || activeWorkspace.rootFolderId === 'local_offline_workspace') {
       if (supportsDurableOfflineQueue() && offlineOwnerKey) {
-        showToast(
-          isLocalOnlyWorkspace
-            ? `Đã lưu ${files.length} tài liệu trên thiết bị; chưa đồng bộ lên Google Drive.`
-            : `Đã lưu ${files.length} tài liệu trên thiết bị; sẽ tải lên khi Drive có thể truy cập.`,
-          'info',
-        );
+        const msg = isLocalOnlyWorkspace
+          ? `Đã lưu ${files.length} tài liệu trên thiết bị; chưa đồng bộ lên Google Drive.`
+          : `Đã lưu ${files.length} tài liệu trên thiết bị; sẽ tải lên khi Drive có thể truy cập.`;
+        showToast(msg, 'info');
+        if (!isLocalOnlyWorkspace) {
+          resetStagedQueuePreview();
+          setUploadNotice({
+            type: 'info',
+            message: msg,
+            needsDriveConnect: !driveAuthorized && isOnline,
+          });
+          return;
+        }
       } else {
-        showToast('Không có kết nối Drive và trình duyệt không hỗ trợ hàng đợi ngoại tuyến bền vững.', 'error');
+        resetStagedQueuePreview();
+        const msg = !driveAuthorized && isOnline
+          ? 'Chưa kết nối Google Drive. Vui lòng kết nối Drive để tải tài liệu lên.'
+          : 'Không có kết nối Drive và trình duyệt không hỗ trợ hàng đợi ngoại tuyến bền vững.';
+        showToast(msg, 'error');
+        setUploadNotice({
+          type: 'error',
+          message: msg,
+          needsDriveConnect: !driveAuthorized && isOnline,
+        });
+        return;
       }
-      if (!isLocalOnlyWorkspace) return;
     }
     const firstPendingId = queuedIds[0];
     if (firstPendingId) processingPendingUploadIdsRef.current.add(firstPendingId);
@@ -2368,10 +2450,22 @@ export function HealthDashboard({
     const initialStatus = { current: 1, total: files.length };
     activeQueuePrimaryFileSizeRef.current = files[0].size;
     batchFailureCountRef.current = 0;
-    queueStartedAtRef.current = Date.now();
-    setQueueElapsedSeconds(0);
+    queueStartedAtRef.current = queueStartedAtRef.current ?? Date.now();
     updateQueueStatus(initialStatus);
     const isAutoDetect = !memberId;
+    setTrackerState((prev) => ({
+      ...prev,
+      isOpen: false,
+      file: files[0],
+      memberId: memberId || targetMember.id,
+      step: 'uploading_drive',
+      progressPercent: Math.max(prev.progressPercent, 8),
+      progressMessage: !isAutoDetect
+        ? `Đang chuẩn bị xử lý cho ${targetMember.name}...`
+        : 'Đang chuẩn bị tự động nhận diện và xử lý...',
+      error: null,
+      queueContext: firstQueueContext,
+    }));
     showToast(
       files.length === 1
         ? (!isAutoDetect ? `Đang xử lý tài liệu cho ${targetMember.name}...` : 'Đang tự động nhận diện và xử lý tài liệu...')
@@ -2562,7 +2656,9 @@ export function HealthDashboard({
       activeQueueRunIdRef.current !== null ||
       isUploadingRef.current
     ) {
-      showToast('Đang có hàng đợi xử lý tài liệu chạy. Hãy đợi hoàn tất hoặc bấm "Dừng xử lý".', 'info');
+      const msg = 'Đang có hàng đợi xử lý tài liệu chạy. Hãy đợi hoàn tất hoặc bấm "Dừng xử lý".';
+      showToast(msg, 'info');
+      setUploadNotice({ type: 'info', message: msg });
       return;
     }
     const hasRemoteDriveSource = items.some(
@@ -2570,14 +2666,18 @@ export function HealthDashboard({
     );
     const isOnlineNow = typeof navigator === 'undefined' || navigator.onLine;
     if (hasRemoteDriveSource && (!driveAuthorized || !isOnlineNow)) {
-      showToast(
-        !isOnlineNow
-          ? 'Không có kết nối mạng để tải tài liệu từ Google Drive để OCR.'
-          : 'Hãy kết nối Google Drive trước khi OCR các tài liệu lưu trên Drive.',
-        'error',
-      );
+      const msg = !isOnlineNow
+        ? 'Không có kết nối mạng để tải tài liệu từ Google Drive để OCR.'
+        : 'Hãy kết nối Google Drive trước khi OCR các tài liệu lưu trên Drive.';
+      showToast(msg, 'error');
+      setUploadNotice({
+        type: 'error',
+        message: msg,
+        needsDriveConnect: isOnlineNow && !driveAuthorized,
+      });
       return;
     }
+    setUploadNotice(null);
     if (queueErrorAdvanceTimerRef.current !== null) {
       window.clearTimeout(queueErrorAdvanceTimerRef.current);
       queueErrorAdvanceTimerRef.current = null;
@@ -2601,6 +2701,19 @@ export function HealthDashboard({
     batchFailureCountRef.current = 0;
     queueStartedAtRef.current = Date.now();
     setQueueElapsedSeconds(0);
+    setTrackerState((prev) => ({
+      ...prev,
+      isOpen: false,
+      file: new File([], firstItem.source.fileName, {
+        type: firstItem.source.mimeType || 'application/octet-stream',
+      }),
+      memberId: firstItem.member.id,
+      step: 'reading_document',
+      progressPercent: 10,
+      progressMessage: `Đang chuẩn bị OCR "${firstItem.source.fileName}"...`,
+      error: null,
+      queueContext: firstQueueContext,
+    }));
     updateQueueStatus({ current: 1, total: items.length });
 
     const isAutoDetect = !scopedMember;
@@ -5743,7 +5856,21 @@ export function HealthDashboard({
     uploadOperationIdsByFileRef.current.set(file, uploadOperationId);
     if (!workspaceRef.current) {
       if (pendingUploadId) processingPendingUploadIdsRef.current.delete(pendingUploadId);
-      showToast('Hãy kết nối Google Drive trước khi tải tài liệu.', 'error');
+      const msg = 'Hãy kết nối Google Drive trước khi tải tài liệu.';
+      showToast(msg, 'error');
+      setUploadNotice({ type: 'error', message: msg, needsDriveConnect: !driveAuthorized });
+      if (queueContext && activeQueueRunIdRef.current === queueContext.runId) {
+        activeQueueRunIdRef.current = null;
+        activeQueueItemTokenRef.current = null;
+        completedQueueTokensRef.current.clear();
+        updateQueueStatus(null);
+        batchStagingMemberIdRef.current = undefined;
+        setUploadQueue([]);
+        setSourceQueue([]);
+        uploadQueueRef.current = [];
+        sourceQueueRef.current = [];
+        pendingUploadIdsRef.current = [];
+      }
       return;
     }
     if (
@@ -5771,7 +5898,9 @@ export function HealthDashboard({
       } catch {
         if (pendingUploadId) {
           processingPendingUploadIdsRef.current.delete(pendingUploadId);
-          showToast('Tài liệu đã được lưu trên thiết bị và sẽ được thử tải lên khi Drive có thể truy cập.', 'info');
+          const msg = 'Tài liệu đã được lưu trên thiết bị và sẽ được thử tải lên khi Drive có thể truy cập.';
+          showToast(msg, 'info');
+          setUploadNotice({ type: 'info', message: msg, needsDriveConnect: true });
           activeQueueRunIdRef.current = null;
           activeQueueItemTokenRef.current = null;
           completedQueueTokensRef.current.clear();
@@ -5782,11 +5911,14 @@ export function HealthDashboard({
           uploadQueueRef.current = [];
           sourceQueueRef.current = [];
           pendingUploadIdsRef.current = [];
+          clearActiveOcrController(ocrController);
           endUploadOp(opToken);
           return;
         }
         digitizationLogger.log('error', 'drive', 'Lỗi xác thực Google Drive trước khi upload');
-        showToast('Phiên Google Drive đã hết hạn hoặc chưa được cấp quyền. Vui lòng kết nối lại Drive.', 'error');
+        const msg = 'Phiên Google Drive đã hết hạn hoặc chưa được cấp quyền. Vui lòng kết nối lại Drive.';
+        showToast(msg, 'error');
+        setUploadNotice({ type: 'error', message: msg, needsDriveConnect: true });
         activeQueueRunIdRef.current = null;
         activeQueueItemTokenRef.current = null;
         completedQueueTokensRef.current.clear();
@@ -5797,6 +5929,7 @@ export function HealthDashboard({
         uploadQueueRef.current = [];
         sourceQueueRef.current = [];
         pendingUploadIdsRef.current = [];
+        clearActiveOcrController(ocrController);
         endUploadOp(opToken);
         return;
       }
@@ -5804,7 +5937,22 @@ export function HealthDashboard({
     // TỰ ĐỘNG KHỞI TẠO THÀNH VIÊN ĐẦU TIÊN NẾU CHƯA CÓ (Quick Start Flow)
     // SỬ DỤNG REF để lấy danh sách thành viên mới nhất
     if (currentWorkspace.rootFolderId === 'local_offline_workspace' && !isLocalOnlyWorkspace) {
-      showToast('Hãy kết nối hoặc tạo Workspace Google Drive trước khi tải tài liệu.', 'error');
+      const msg = 'Hãy kết nối hoặc tạo Workspace Google Drive trước khi tải tài liệu.';
+      showToast(msg, 'error');
+      setUploadNotice({ type: 'error', message: msg, needsDriveConnect: !driveAuthorized });
+      if (pendingUploadId) processingPendingUploadIdsRef.current.delete(pendingUploadId);
+      activeQueueRunIdRef.current = null;
+      activeQueueItemTokenRef.current = null;
+      completedQueueTokensRef.current.clear();
+      updateQueueStatus(null);
+      batchStagingMemberIdRef.current = undefined;
+      setUploadQueue([]);
+      setSourceQueue([]);
+      uploadQueueRef.current = [];
+      sourceQueueRef.current = [];
+      pendingUploadIdsRef.current = [];
+      clearActiveOcrController(ocrController);
+      endUploadOp(opToken);
       return;
     }
     const currentMembers = currentWorkspace.family.members;
@@ -8053,13 +8201,24 @@ export function HealthDashboard({
   }
   function handleFileUploadTrigger() {
     if (isCurrentWorkspaceUnavailable) {
-      showToast('Kho dữ liệu cũ không còn liên kết. Bạn chỉ có thể xem dữ liệu đã lưu; hãy chờ Admin mời vào kho mới trước khi tải tài liệu.', 'error');
+      const msg = 'Kho dữ liệu cũ không còn liên kết. Bạn chỉ có thể xem dữ liệu đã lưu; hãy chờ Admin mời vào kho mới trước khi tải tài liệu.';
+      showToast(msg, 'error');
+      setUploadNotice({ type: 'error', message: msg });
       return;
     }
-    if (pickedMemberIdForBatchRef.current !== undefined) {
-      fileInputRef.current?.click();
+    if (
+      queueStagingRef.current ||
+      queueStatusRef.current ||
+      activeQueueRunIdRef.current !== null ||
+      isUploadingRef.current
+    ) {
+      const msg = 'Đang có hàng đợi xử lý tài liệu chạy. Hãy đợi hoàn tất hoặc bấm "Dừng xử lý".';
+      showToast(msg, 'info');
+      setUploadNotice({ type: 'info', message: msg });
       return;
     }
+    setUploadNotice(null);
+    updatePickedMemberIdForBatch(undefined);
     setIsFileTriggerActive(true);
     setIsCameraTriggerActive(false);
     setIsQuickActionTriggerActive(false);
@@ -8067,9 +8226,24 @@ export function HealthDashboard({
   }
   function handleQuickActionTrigger() {
     if (isCurrentWorkspaceUnavailable) {
-      showToast('Kho dữ liệu cũ không còn liên kết. Bạn chỉ có thể xem dữ liệu đã lưu; hãy chờ Admin mời vào kho mới trước khi tải tài liệu.', 'error');
+      const msg = 'Kho dữ liệu cũ không còn liên kết. Bạn chỉ có thể xem dữ liệu đã lưu; hãy chờ Admin mời vào kho mới trước khi tải tài liệu.';
+      showToast(msg, 'error');
+      setUploadNotice({ type: 'error', message: msg });
       return;
     }
+    if (
+      queueStagingRef.current ||
+      queueStatusRef.current ||
+      activeQueueRunIdRef.current !== null ||
+      isUploadingRef.current
+    ) {
+      const msg = 'Đang có hàng đợi xử lý tài liệu chạy. Hãy đợi hoàn tất hoặc bấm "Dừng xử lý".';
+      showToast(msg, 'info');
+      setUploadNotice({ type: 'info', message: msg });
+      return;
+    }
+    setUploadNotice(null);
+    updatePickedMemberIdForBatch(undefined);
     setIsQuickActionTriggerActive(true);
     setIsFileTriggerActive(false);
     setIsCameraTriggerActive(false);
@@ -11635,161 +11809,11 @@ export function HealthDashboard({
         )}
           {activeTab !== 'assistant' &&
             (Boolean(queueStatus) ||
+              Boolean(uploadNotice) ||
               (!trackerState.isOpen && ocrRecoveryJobs.some((job) => job.status !== 'processing'))) && (
               <div className="h-36 shrink-0" aria-hidden="true" />
             )}
         </div>
-        {/* Hidden File Input for Image/PDF Document Upload */}
-        <input
-          ref={fileInputRef}
-          type="file"
-          accept="image/*,.pdf"
-          multiple
-          className="hidden"
-          onChange={(event) => {
-            const files = Array.from(event.target.files || []);
-            if (files.length === 0) return;
-            void stageFilesAndStart(files, pickedMemberIdForBatchRef.current);
-            event.currentTarget.value = '';
-          }}
-        />
-        {queueStatus && (
-          <div className="fixed bottom-20 left-4 right-4 z-50 max-w-lg mx-auto bg-white/95 backdrop-blur-xl shadow-2xl rounded-3xl border border-emerald-100 overflow-hidden animate-in slide-in-from-bottom-4 transition-all">
-            <div className="p-4 flex flex-col gap-3">
-              {/* Header Row */}
-              <div className="flex items-center justify-between gap-3">
-                <div className="flex items-center gap-3 min-w-0">
-                  <div className="w-10 h-10 rounded-2xl bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0 border border-emerald-100">
-                    <RefreshCw className="w-5 h-5 animate-spin" />
-                  </div>
-                  <div className="min-w-0">
-                    <h3 className="font-extrabold text-sm sm:text-base text-slate-900 tracking-tight truncate">
-                      Đang xử lý
-                    </h3>
-                    <p className="text-xs text-slate-600 font-medium truncate mt-0.5">
-                      {trackerState.file?.name || 'Tệp tài liệu'}
-                    </p>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={handleCancelBatchQueue}
-                  className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-black text-xs transition-all shadow-sm active:scale-95 shrink-0 cursor-pointer"
-                >
-                  Dừng xử lý
-                </button>
-              </div>
-              {/* Status Details Row */}
-              <div className="grid grid-cols-2 gap-2 py-1.5 px-3 bg-slate-50 rounded-2xl border border-slate-200 text-[11px]">
-                <div className="text-slate-600 font-medium truncate">
-                  <span className="text-slate-500 font-normal">Tài liệu: </span>
-                  <span className="text-emerald-700 font-bold tabular-nums">
-                    {queueStatus.current}/{queueStatus.total}
-                  </span>
-                </div>
-                <div className="text-slate-600 font-medium truncate text-right">
-                  <span className="text-slate-500 font-normal">Tiếp theo: </span>
-                  <span className="text-slate-800 font-semibold truncate">
-                    {uploadQueue[0]?.name || sourceQueue[0]?.source.fileName || 'Hoàn tất...'}
-                  </span>
-                </div>
-              </div>
-              {/* Progress Bar Section */}
-              <div className="space-y-1.5 pt-0.5">
-                <div className="flex items-center justify-between gap-2 text-[10px] font-black uppercase tracking-widest text-slate-500 px-0.5">
-                  <span>TIẾN ĐỘ TỔNG QUÁT</span>
-                  <span className="flex items-center gap-2 shrink-0 normal-case tracking-normal">
-                    <span
-                      className="inline-flex items-center gap-1 text-slate-600 font-semibold"
-                      aria-label={`Thời gian xử lý: ${queueElapsedSeconds} giây`}
-                    >
-                      <Clock className="w-3 h-3" />
-                      {queueElapsedSeconds} giây
-                    </span>
-                    <span className="text-emerald-700 font-extrabold text-xs">
-                      {Math.min(99, Math.round(((queueStatus.current - 1 + (trackerState.progressPercent || 0) / 100) / queueStatus.total) * 100))}%
-                    </span>
-                  </span>
-                </div>
-                <div className="h-2 w-full bg-slate-100 rounded-full overflow-hidden flex gap-1 p-0.5 border border-slate-200">
-                  {Array.from({ length: queueStatus.total }).map((_, i) => {
-                    const isDone = i < queueStatus.current - 1;
-                    const isCurrent = i === queueStatus.current - 1;
-                    const currentProgress = trackerState.progressPercent || 20;
-                    return (
-                      <div key={i} className="h-full flex-1 bg-slate-200 rounded-full overflow-hidden relative">
-                        {isDone && <div className="h-full w-full bg-emerald-500 rounded-full" />}
-                        {isCurrent && (
-                          <div
-                            className="h-full bg-gradient-to-r from-emerald-500 to-teal-400 rounded-full transition-all duration-300 animate-pulse"
-                            style={{ width: `${Math.min(100, Math.max(10, currentProgress))}%` }}
-                          />
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            </div>
-            <div className="bg-slate-50 px-4 py-1.5 border-t border-slate-100">
-              <p className="text-[10px] text-slate-500 text-center font-medium">
-                Tự động lưu vào Dòng thời gian sau khi xong · Tối đa {getOcrParallelLimits().maxParallelFiles} tài liệu xử lý song song ({getOcrParallelLimits().keyCount} API key đã cấu hình; tối đa 6 yêu cầu Gemini cùng lúc).
-              </p>
-            </div>
-          </div>
-        )}
-        {!trackerState.isOpen && ocrRecoveryJobs.some((job) => job.status !== 'processing') && (
-          <div
-            className={`fixed ${queueStatus ? 'bottom-56' : 'bottom-20'} left-4 right-4 z-40 max-w-md mx-auto rounded-2xl border border-amber-200 bg-amber-50/95 p-3 shadow-xl`}
-          >
-            <div className="mb-2 flex items-center gap-2 text-xs font-bold text-amber-900">
-              <AlertCircle className="h-4 w-4" />
-              Cần xử lý lại ({ocrRecoveryJobs.filter((job) => job.status !== 'processing').length})
-            </div>
-            <div className="max-h-36 space-y-2 overflow-y-auto">
-              {ocrRecoveryJobs.filter((job) => job.status !== 'processing').map((job) => {
-                const member = members.find((candidate) =>
-                  profiles[candidate.id]?.sources.some((source) => source.driveFileId === job.driveFileId),
-                );
-                const source = member
-                  ? profiles[member.id]?.sources.find((item) => item.driveFileId === job.driveFileId)
-                  : undefined;
-                const displayName = job.fileName || source?.fileName || 'Tài liệu y tế';
-                return (
-                  <div key={job.driveFileId} className="flex items-center justify-between gap-2 rounded-xl bg-white/80 p-2">
-                    <div className="min-w-0">
-                      <span className="block truncate text-[11px] font-semibold text-slate-800">
-                        {displayName}
-                      </span>
-                      <span className="block text-[10px] text-slate-500 truncate">
-                        {job.status === 'needs_review'
-                          ? 'Chưa rõ chủ thể — cần chọn thành viên'
-                          : `${member ? `${member.name} · ` : ''}Dừng ở ${job.progressPercent}%`}
-                      </span>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={!member || isUploading || Boolean(queueStatus)}
-                        onClick={() => void resumeInterruptedOcr(job)}
-                        className="rounded-lg bg-emerald-700 px-2.5 py-1.5 text-[10px] font-bold text-white disabled:opacity-50"
-                      >
-                        OCR lại
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => forgetOcrRecoveryJob(job.driveFileId)}
-                        className="text-[10px] font-semibold text-slate-500 hover:text-rose-600"
-                      >
-                        Ẩn
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
       </main>
       {/* 2. BOTTOM TAB BAR (Docked flex footer so main content always scrolls completely above it) */}
       <nav className="relative z-40 shrink-0 w-full bg-white/95 backdrop-blur-md border-t border-slate-200/90 safe-area-bottom shadow-lg">
@@ -11855,6 +11879,205 @@ export function HealthDashboard({
           </button>
         </div>
       </nav>
+      {/* Hidden File Input for Image/PDF Document Upload */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="image/*,.pdf"
+        multiple
+        className="hidden"
+        onChange={(event) => {
+          const files = Array.from(event.target.files || []);
+          event.currentTarget.value = '';
+          if (files.length === 0) return;
+          void stageFilesAndStart(files, pickedMemberIdForBatchRef.current);
+        }}
+      />
+      {/* Global Floating Upload / OCR Queue Progress Card (rendered outside <main> scroll container) */}
+      {queueStatus && (
+        <div className="fixed bottom-20 left-4 right-4 z-[55] max-w-lg mx-auto bg-white/95 backdrop-blur-xl shadow-2xl rounded-3xl border border-emerald-100 overflow-hidden transition-all">
+          <div className="p-4 flex flex-col gap-3">
+            {/* Header Row */}
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-10 h-10 rounded-2xl bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0 border border-emerald-100">
+                  <RefreshCw className="w-5 h-5 animate-spin" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="font-extrabold text-sm sm:text-base text-slate-900 tracking-tight truncate">
+                    Đang xử lý
+                  </h3>
+                  <p className="text-xs text-slate-700 font-semibold truncate mt-0.5">
+                    {trackerState.file?.name || 'Tệp tài liệu'}
+                  </p>
+                  {trackerState.progressMessage && (
+                    <p className="text-[11px] text-slate-500 font-medium truncate">
+                      {trackerState.progressMessage}
+                    </p>
+                  )}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleCancelBatchQueue}
+                className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-black text-xs transition-all shadow-sm active:scale-95 shrink-0 cursor-pointer"
+              >
+                Dừng xử lý
+              </button>
+            </div>
+            {/* Status Details Row */}
+            <div className="grid grid-cols-2 gap-2 py-1.5 px-3 bg-slate-50 rounded-2xl border border-slate-200 text-[11px]">
+              <div className="text-slate-600 font-medium truncate">
+                <span className="text-slate-500 font-normal">Tài liệu: </span>
+                <span className="text-emerald-700 font-bold tabular-nums">
+                  {queueStatus.current}/{queueStatus.total}
+                </span>
+              </div>
+              <div className="text-slate-600 font-medium truncate text-right">
+                <span className="text-slate-500 font-normal">Tiếp theo: </span>
+                <span className="text-slate-800 font-semibold truncate">
+                  {uploadQueue[0]?.name || sourceQueue[0]?.source.fileName || 'Hoàn tất...'}
+                </span>
+              </div>
+            </div>
+            {/* Progress Bar Section */}
+            <div className="space-y-1.5 pt-0.5">
+              <div className="flex items-center justify-between gap-2 text-[10px] font-black uppercase tracking-widest text-slate-500 px-0.5">
+                <span>TIẾN ĐỘ TỔNG QUÁT</span>
+                <span className="flex items-center gap-2 shrink-0 normal-case tracking-normal">
+                  <span
+                    className="inline-flex items-center gap-1 text-slate-600 font-semibold"
+                    aria-label={`Thời gian xử lý: ${queueElapsedSeconds} giây`}
+                  >
+                    <Clock className="w-3 h-3" />
+                    {queueElapsedSeconds} giây
+                  </span>
+                  <span className="text-emerald-700 font-extrabold text-xs">
+                    {Math.min(99, Math.round(((queueStatus.current - 1 + (trackerState.progressPercent || 0) / 100) / queueStatus.total) * 100))}%
+                  </span>
+                </span>
+              </div>
+              <div className="h-2 w-full bg-slate-100 rounded-full overflow-hidden flex gap-1 p-0.5 border border-slate-200">
+                {Array.from({ length: queueStatus.total }).map((_, i) => {
+                  const isDone = i < queueStatus.current - 1;
+                  const isCurrent = i === queueStatus.current - 1;
+                  const currentProgress = trackerState.progressPercent || 20;
+                  return (
+                    <div key={i} className="h-full flex-1 bg-slate-200 rounded-full overflow-hidden relative">
+                      {isDone && <div className="h-full w-full bg-emerald-500 rounded-full" />}
+                      {isCurrent && (
+                        <div
+                          className="h-full bg-gradient-to-r from-emerald-500 to-teal-400 rounded-full transition-all duration-300 animate-pulse"
+                          style={{ width: `${Math.min(100, Math.max(10, currentProgress))}%` }}
+                        />
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+          <div className="bg-slate-50 px-4 py-1.5 border-t border-slate-100">
+            <p className="text-[10px] text-slate-500 text-center font-medium">
+              Tự động lưu vào Dòng thời gian sau khi xong · Tối đa {getOcrParallelLimits().maxParallelFiles} tài liệu xử lý song song ({getOcrParallelLimits().keyCount} API key đã cấu hình; tối đa 6 yêu cầu Gemini cùng lúc).
+            </p>
+          </div>
+        </div>
+      )}
+      {uploadNotice && !queueStatus && (
+        <div
+          role={uploadNotice.type === 'error' ? 'alert' : 'status'}
+          className={`fixed bottom-20 left-4 right-4 z-[56] max-w-lg mx-auto rounded-2xl border p-3.5 shadow-xl backdrop-blur-md ${
+            uploadNotice.type === 'error'
+              ? 'border-rose-200 bg-rose-50/95 text-rose-950'
+              : 'border-sky-200 bg-sky-50/95 text-sky-950'
+          }`}
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertCircle
+              className={`w-4 h-4 shrink-0 mt-0.5 ${
+                uploadNotice.type === 'error' ? 'text-rose-600' : 'text-sky-600'
+              }`}
+            />
+            <div className="flex-1 min-w-0 space-y-2">
+              <p className="text-xs font-semibold leading-relaxed">{uploadNotice.message}</p>
+              {uploadNotice.needsDriveConnect && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUploadNotice(null);
+                    onConnectDrive();
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-3 py-1.5 text-[11px] font-bold text-white shadow-2xs active:scale-95 transition-all"
+                >
+                  <LogIn className="w-3.5 h-3.5" />
+                  <span>Kết nối Google Drive</span>
+                </button>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setUploadNotice(null)}
+              aria-label="Đóng thông báo tải tài liệu"
+              className="p-1 rounded-lg text-slate-500 hover:text-slate-800 hover:bg-white/60 transition-colors shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+      {!trackerState.isOpen && ocrRecoveryJobs.some((job) => job.status !== 'processing') && (
+        <div
+          className={`fixed ${queueStatus || uploadNotice ? 'bottom-56' : 'bottom-20'} left-4 right-4 z-[54] max-w-md mx-auto rounded-2xl border border-amber-200 bg-amber-50/95 p-3 shadow-xl`}
+        >
+          <div className="mb-2 flex items-center gap-2 text-xs font-bold text-amber-900">
+            <AlertCircle className="h-4 w-4" />
+            Cần xử lý lại ({ocrRecoveryJobs.filter((job) => job.status !== 'processing').length})
+          </div>
+          <div className="max-h-36 space-y-2 overflow-y-auto">
+            {ocrRecoveryJobs.filter((job) => job.status !== 'processing').map((job) => {
+              const member = members.find((candidate) =>
+                profiles[candidate.id]?.sources.some((source) => source.driveFileId === job.driveFileId),
+              );
+              const source = member
+                ? profiles[member.id]?.sources.find((item) => item.driveFileId === job.driveFileId)
+                : undefined;
+              const displayName = job.fileName || source?.fileName || 'Tài liệu y tế';
+              return (
+                <div key={job.driveFileId} className="flex items-center justify-between gap-2 rounded-xl bg-white/80 p-2">
+                  <div className="min-w-0">
+                    <span className="block truncate text-[11px] font-semibold text-slate-800">
+                      {displayName}
+                    </span>
+                    <span className="block text-[10px] text-slate-500 truncate">
+                      {job.status === 'needs_review'
+                        ? 'Chưa rõ chủ thể — cần chọn thành viên'
+                        : `${member ? `${member.name} · ` : ''}Dừng ở ${job.progressPercent}%`}
+                    </span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={!member || isUploading || Boolean(queueStatus)}
+                      onClick={() => void resumeInterruptedOcr(job)}
+                      className="rounded-lg bg-emerald-700 px-2.5 py-1.5 text-[10px] font-bold text-white disabled:opacity-50"
+                    >
+                      OCR lại
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => forgetOcrRecoveryJob(job.driveFileId)}
+                      className="text-[10px] font-semibold text-slate-500 hover:text-rose-600"
+                    >
+                      Ẩn
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
       {/* Quick Action Sheet Modal */}
       {showQuickActionModal && (() => {
         const quickTarget = resolveQuickActionTargetLabel(pickedMemberIdForBatch, members);
@@ -12281,7 +12504,15 @@ export function HealthDashboard({
             }
             if (isFileTriggerActive) {
               setIsFileTriggerActive(false);
-              fileInputRef.current?.click();
+              const hasUserActivation =
+                typeof navigator === 'undefined' ||
+                !('userActivation' in navigator) ||
+                navigator.userActivation.isActive;
+              if (hasUserActivation) {
+                fileInputRef.current?.click();
+              } else {
+                setShowQuickActionModal(true);
+              }
               return;
             }
             if (isQuickActionTriggerActive) {
@@ -12294,7 +12525,11 @@ export function HealthDashboard({
             if (files.length === 0) return;
             void stageFilesAndStart(files, newId);
           } catch (e) {
-            // Error handled in handleQuickAddMember
+            setUploadNotice({
+              type: 'error',
+              message: e instanceof Error ? e.message : 'Không thể thêm thành viên.',
+              needsDriveConnect: !driveAuthorized && isOnline,
+            });
           }
         }}
       />
