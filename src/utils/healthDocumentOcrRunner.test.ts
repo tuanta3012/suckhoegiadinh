@@ -216,18 +216,60 @@ describe('runUnifiedHealthDocumentOcr', () => {
     expect((result.extracted.metrics as Array<{ standardKey?: string }>)[0]?.standardKey).toBe('GLUCOSE');
   });
 
-  it('runs a focused extraction when page text mentions follow-up but OCR missed its date', async () => {
+  it('recovers an explicit follow-up date from page text without another OCR request', async () => {
+    mocks.executeGeminiWithPool.mockResolvedValueOnce({
+      text: JSON.stringify({
+        title: 'Kết quả khám',
+        pageTexts: ['Ghi chú: Hẹn tái khám ngày 20/12/2026.'],
+      }),
+      modelUsed: 'gemini-3.5-flash-lite',
+      projectId: 'account-1',
+    });
+
+    const result = await runUnifiedHealthDocumentOcr({
+      base64Data: 'image-data',
+      mimeType: 'image/jpeg',
+      fileName: 'report.jpg',
+      interBatchDelayMs: 0,
+    });
+
+    expect(mocks.executeGeminiWithPool).toHaveBeenCalledTimes(1);
+    expect(result.extracted.nextFollowUp).toBe('2026-12-20');
+  });
+
+  it('also checks extracted advice when OCR page text is incomplete', async () => {
+    mocks.executeGeminiWithPool.mockResolvedValueOnce({
+      text: JSON.stringify({
+        title: 'Kết quả khám',
+        advice: 'Hẹn tái khám ngày 20/12/2026.',
+      }),
+      modelUsed: 'gemini-3.5-flash-lite',
+      projectId: 'account-1',
+    });
+
+    const result = await runUnifiedHealthDocumentOcr({
+      base64Data: 'image-data',
+      mimeType: 'image/jpeg',
+      fileName: 'report.jpg',
+      interBatchDelayMs: 0,
+    });
+
+    expect(mocks.executeGeminiWithPool).toHaveBeenCalledTimes(1);
+    expect(result.extracted.nextFollowUp).toBe('2026-12-20');
+  });
+
+  it('flags a follow-up mention for manual review when its date cannot be recovered', async () => {
     mocks.executeGeminiWithPool
       .mockResolvedValueOnce({
         text: JSON.stringify({
           title: 'Kết quả khám',
-          pageTexts: ['Ghi chú: Hẹn tái khám ngày 20/12/2026.'],
+          pageTexts: ['Ghi chú: Hẹn tái khám tại phòng khám.'],
         }),
         modelUsed: 'gemini-3.5-flash-lite',
         projectId: 'account-1',
       })
       .mockResolvedValueOnce({
-        text: JSON.stringify({ nextFollowUp: '2026-12-20' }),
+        text: JSON.stringify({ nextFollowUp: null }),
         modelUsed: 'gemini-3.5-flash-lite',
         projectId: 'account-1',
       });
@@ -239,7 +281,62 @@ describe('runUnifiedHealthDocumentOcr', () => {
       interBatchDelayMs: 0,
     });
 
-    expect(mocks.executeGeminiWithPool).toHaveBeenCalledTimes(2);
+    expect(result.extracted.nextFollowUp).toBeUndefined();
+    expect(result.extracted.notes).toContain('chưa trích xuất được ngày');
+  });
+
+  it('checks all appointment-bearing batches even when the complete text index is unavailable', async () => {
+    mocks.planPdfOcrBatches.mockResolvedValue({
+      mode: 'chunked',
+      totalPages: 4,
+      batches: [
+        { firstPage: 1, lastPage: 1, base64Data: 'batch-1' },
+        { firstPage: 2, lastPage: 2, base64Data: 'batch-2' },
+        { firstPage: 3, lastPage: 3, base64Data: 'batch-3' },
+        { firstPage: 4, lastPage: 4, base64Data: 'batch-4' },
+      ],
+    });
+    for (const pageText of [
+      'Hẹn tái khám tại phòng khám.',
+      'Hẹn tái khám tại phòng khám.',
+      'Hẹn tái khám tại phòng khám.',
+      undefined,
+    ]) {
+      mocks.executeGeminiWithPool.mockResolvedValueOnce({
+        text: JSON.stringify({
+          title: 'Kết quả khám',
+          ...(pageText ? { pageTexts: [pageText] } : {}),
+        }),
+        modelUsed: 'gemini-3.5-flash-lite',
+        projectId: 'account-1',
+      });
+    }
+    mocks.executeGeminiWithPool
+      .mockResolvedValueOnce({
+        text: JSON.stringify({ nextFollowUp: null }),
+        modelUsed: 'gemini-3.5-flash-lite',
+        projectId: 'account-1',
+      })
+      .mockResolvedValueOnce({
+        text: JSON.stringify({ nextFollowUp: null }),
+        modelUsed: 'gemini-3.5-flash-lite',
+        projectId: 'account-1',
+      })
+      .mockResolvedValueOnce({
+        text: JSON.stringify({ nextFollowUp: '2026-12-20' }),
+        modelUsed: 'gemini-3.5-flash-lite',
+        projectId: 'account-1',
+      });
+
+    const result = await runUnifiedHealthDocumentOcr({
+      base64Data: 'document-data',
+      mimeType: 'application/pdf',
+      fileName: 'report.pdf',
+      interBatchDelayMs: 0,
+    });
+
+    expect(mocks.executeGeminiWithPool).toHaveBeenCalledTimes(7);
+    expect(result.extracted.contentIndexComplete).toBe(false);
     expect(result.extracted.nextFollowUp).toBe('2026-12-20');
   });
 });

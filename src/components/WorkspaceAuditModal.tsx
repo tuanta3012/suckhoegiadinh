@@ -16,6 +16,7 @@ import {
   loadHealthProfile,
   saveHealthProfile,
   listRawFiles,
+  renameRawHealthFile,
   restoreTrashedDriveFile,
   trashOrUnlinkDriveFile,
 } from '../utils/healthDriveService';
@@ -45,6 +46,7 @@ export function WorkspaceAuditModal({
   const [isCleaning, setIsCleaning] = useState(false);
   const [cleanResult, setCleanResult] = useState<{
     deletedRawFiles: number;
+    renamedRawFiles: number;
     mergedEvents: number;
     errors: number;
   } | null>(null);
@@ -87,14 +89,15 @@ export function WorkspaceAuditModal({
         (prog) => {
           setProgressPercent(prog.percent);
           setProgressMsg(prog.message);
-        }
+        },
+        async (member, fileId, desiredName) => renameRawHealthFile(member, fileId, desiredName),
       );
       setCleanResult(result);
       await onCleanupComplete?.();
       showToast(
         result.errors > 0
           ? `Đã rà soát xong nhưng có ${result.errors} lỗi cần kiểm tra.`
-          : `Đã dọn dẹp: Xóa ${result.deletedRawFiles} tệp thừa & Hợp nhất ${result.mergedEvents} sự kiện!`,
+          : `Đã rà soát: đổi tên ${result.renamedRawFiles} tệp trùng, xóa ${result.deletedRawFiles} tệp thừa và hợp nhất ${result.mergedEvents} sự kiện.`,
         result.errors > 0 ? 'error' : 'success',
       );
     } catch (err) {
@@ -193,8 +196,8 @@ export function WorkspaceAuditModal({
                   : <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />}
                 <span>
                   {cleanResult.errors > 0
-                    ? <>Đã rà soát có lỗi: <b>{cleanResult.errors}</b>. Đã xóa <b>{cleanResult.deletedRawFiles}</b> tệp raw và hợp nhất <b>{cleanResult.mergedEvents}</b> sự kiện.</>
-                    : <>Đã dọn dẹp: Xóa <b>{cleanResult.deletedRawFiles}</b> tệp raw thừa & Hợp nhất <b>{cleanResult.mergedEvents}</b> sự kiện.</>}
+                    ? <>Đã rà soát có lỗi: <b>{cleanResult.errors}</b>. Đã đổi tên <b>{cleanResult.renamedRawFiles}</b> tệp trùng, xóa <b>{cleanResult.deletedRawFiles}</b> tệp raw và hợp nhất <b>{cleanResult.mergedEvents}</b> sự kiện.</>
+                    : <>Đã rà soát: đổi tên <b>{cleanResult.renamedRawFiles}</b> tệp trùng, xóa <b>{cleanResult.deletedRawFiles}</b> tệp raw thừa và hợp nhất <b>{cleanResult.mergedEvents}</b> sự kiện.</>}
                 </span>
               </div>
             )}

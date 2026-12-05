@@ -52,6 +52,40 @@ const makeSource = (driveFileId: string): HealthProfile['sources'][number] => ({
 });
 
 describe('cleanupWorkspaceDuplicates', () => {
+  it('renames same-named Drive files and updates profile filenames by file ID', async () => {
+    const rawFiles: DriveFile[] = [
+      { id: 'file-1', name: 'report.pdf', mimeType: 'application/pdf', createdTime: '2026-03-10' },
+      { id: 'file-2', name: 'report.pdf', mimeType: 'application/pdf', createdTime: '2026-03-11' },
+    ];
+    let profile = createProfile([
+      { ...makeSource('file-1'), fileName: 'report.pdf' },
+      { ...makeSource('file-2'), fileName: 'report.pdf' },
+    ]);
+    const renameFile = vi.fn(async (_member, fileId: string, desiredName: string) => {
+      expect(desiredName).toBe('report.pdf');
+      return { ...rawFiles.find((file) => file.id === fileId)!, name: 'report (1).pdf' };
+    });
+
+    const result = await cleanupWorkspaceDuplicates(
+      workspace,
+      async () => profile,
+      async (_fileId, updated) => {
+        profile = updated;
+        return updated;
+      },
+      async () => rawFiles,
+      async () => undefined,
+      undefined,
+      undefined,
+      renameFile,
+    );
+
+    expect(result.renamedRawFiles).toBe(1);
+    expect(renameFile).toHaveBeenCalledTimes(1);
+    expect(profile.sources.find((source) => source.driveFileId === 'file-2')?.fileName)
+      .toBe('report (1).pdf');
+  });
+
   it('does not delete files that only share a name and size', async () => {
     const rawFiles: DriveFile[] = [
       { id: 'file-1', name: 'report.pdf', mimeType: 'application/pdf', createdTime: '2026-03-10', size: '100', md5Checksum: 'a'.repeat(32) },

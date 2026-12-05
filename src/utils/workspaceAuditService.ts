@@ -73,10 +73,12 @@ export async function cleanupWorkspaceDuplicates(
   listRawFilesFn: (member: FamilyMember) => Promise<DriveFile[]>,
   deleteFileFn: (fileId: string) => Promise<void | TrashDriveFileOutcome>,
   restoreFileFn?: (fileId: string) => Promise<void>,
-  onProgress?: (progress: { percent: number; message: string }) => void
-): Promise<{ deletedRawFiles: number; mergedEvents: number; errors: number }> {
+  onProgress?: (progress: { percent: number; message: string }) => void,
+  renameFileFn?: (member: FamilyMember, fileId: string, desiredName: string) => Promise<DriveFile>,
+): Promise<{ deletedRawFiles: number; renamedRawFiles: number; mergedEvents: number; errors: number }> {
   const members = workspace.family.members || [];
   let deletedRawFiles = 0;
+  let renamedRawFiles = 0;
   let mergedEvents = 0;
   let errors = 0;
 
@@ -86,9 +88,118 @@ export async function cleanupWorkspaceDuplicates(
   for (let i = 0; i < members.length; i++) {
     const member = members[i];
     try {
-      const rawFiles = await listRawFilesFn(member);
+      let rawFiles = await listRawFilesFn(member);
       let profile = parseHealthProfile(await loadProfileFn(member.profileFileId), member);
       if (profile.syncPending) continue;
+
+      if (renameFileFn) {
+        const duplicateNameGroups = new Map<string, DriveFile[]>();
+        for (const file of rawFiles) {
+          if (file.trashed || file.mimeType === 'application/vnd.google-apps.folder') continue;
+          const key = file.name.trim().toLocaleLowerCase();
+          const group = duplicateNameGroups.get(key) || [];
+          group.push(file);
+          duplicateNameGroups.set(key, group);
+        }
+
+        for (const group of duplicateNameGroups.values()) {
+          if (group.length < 2) continue;
+          const ordered = [...group].sort((left, right) =>
+            (left.createdTime || '').localeCompare(right.createdTime || '') ||
+            left.id.localeCompare(right.id),
+          );
+          for (const duplicate of ordered.slice(1)) {
+            try {
+              const renamed = await renameFileFn(member, duplicate.id, duplicate.name);
+              if (!renamed.name || rawFiles.some((file) =>
+                file.id !== renamed.id &&
+                !file.trashed &&
+                file.name.toLocaleLowerCase() === renamed.name.toLocaleLowerCase(),
+              )) {
+                throw new Error(`Drive vẫn còn tên tệp bị trùng sau khi đổi "${duplicate.name}".`);
+              }
+              rawFiles = rawFiles.map((file) => file.id === renamed.id ? renamed : file);
+              renamedRawFiles++;
+            } catch (error) {
+              errors++;
+              console.warn(
+                `[Cleanup Raw] Không thể đổi tên tệp trùng "${duplicate.name}" (${duplicate.id}):`,
+                error,
+              );
+            }
+          }
+        }
+      }
+
+      const currentRawNames = new Map(
+        rawFiles
+          .filter((file) => !file.trashed)
+          .map((file) => [file.id, file.name]),
+      );
+      let profileNamesChanged = false;
+      const sourcesWithCurrentNames = profile.sources.map((source) => {
+        let nextSource = source;
+        const currentName = currentRawNames.get(source.driveFileId);
+        const currentTargetName = source.mergedIntoFileId
+          ? currentRawNames.get(source.mergedIntoFileId)
+          : undefined;
+        if (currentName && currentName !== nextSource.fileName) {
+          nextSource = { ...nextSource, fileName: currentName };
+          profileNamesChanged = true;
+        }
+        if (currentTargetName && currentTargetName !== nextSource.mergedIntoFileName) {
+          nextSource = { ...nextSource, mergedIntoFileName: currentTargetName };
+          profileNamesChanged = true;
+        }
+        if (nextSource.sourceContributions?.length) {
+          let contributionsChanged = false;
+          const sourceContributions = nextSource.sourceContributions.map((contribution) => {
+            const contributionName = contribution.sourceDriveFileId
+              ? currentRawNames.get(contribution.sourceDriveFileId)
+              : undefined;
+            if (contributionName && contributionName !== contribution.fileName) {
+              contributionsChanged = true;
+              profileNamesChanged = true;
+              return { ...contribution, fileName: contributionName };
+            }
+            return contribution;
+          });
+          if (contributionsChanged) nextSource = { ...nextSource, sourceContributions };
+        }
+        return nextSource;
+      });
+      const timelineWithCurrentNames = profile.timeline.map((event) => {
+        const sourceFileName = currentRawNames.get(event.sourceFileId);
+        let nextEvent = event;
+        if (sourceFileName && sourceFileName !== event.sourceFileName) {
+          nextEvent = { ...nextEvent, sourceFileName };
+          profileNamesChanged = true;
+        }
+        if (nextEvent.additionalSources?.length) {
+          let additionalSourcesChanged = false;
+          const additionalSources = nextEvent.additionalSources.map((source) => {
+            const currentName = currentRawNames.get(source.driveFileId);
+            if (currentName && currentName !== source.fileName) {
+              additionalSourcesChanged = true;
+              profileNamesChanged = true;
+              return { ...source, fileName: currentName };
+            }
+            return source;
+          });
+          if (additionalSourcesChanged) nextEvent = { ...nextEvent, additionalSources };
+        }
+        return nextEvent;
+      });
+      if (renameFileFn && profileNamesChanged) {
+        profile = await saveProfileFn(member.profileFileId, {
+          ...profile,
+          sources: sourcesWithCurrentNames,
+          timeline: timelineWithCurrentNames,
+          updatedAt: new Date().toISOString(),
+        });
+        if (profile.syncPending) continue;
+      }
+
       const cleanupBlockedIds = new Set<string>();
       const hashGroups = new Map<string, DriveFile[]>();
       for (const file of rawFiles) {
@@ -604,5 +715,5 @@ export async function cleanupWorkspaceDuplicates(
       ? `Đã rà soát xong nhưng có ${errors} lỗi cần kiểm tra.`
       : 'Đã dọn dẹp thành công toàn bộ thư mục về trạng thái duy nhất!',
   });
-  return { deletedRawFiles, mergedEvents, errors };
+  return { deletedRawFiles, renamedRawFiles, mergedEvents, errors };
 }

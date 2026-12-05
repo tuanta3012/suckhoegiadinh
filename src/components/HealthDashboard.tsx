@@ -2823,15 +2823,27 @@ export function HealthDashboard({
         listRawFiles,
         async (fileId) => trashOrUnlinkDriveFile(fileId),
         restoreTrashedDriveFile,
+        undefined,
+        async (member, fileId, desiredName) => renameRawHealthFile(member, fileId, desiredName),
       );
-      if (contentCleanup.deletedRawFiles > 0 || contentCleanup.mergedEvents > 0) {
+      if (
+        contentCleanup.deletedRawFiles > 0 ||
+        contentCleanup.renamedRawFiles > 0 ||
+        contentCleanup.mergedEvents > 0
+      ) {
         await reloadProfiles(targetWorkspace, { skipCalendarSync: true });
         digitizationLogger.log(
           'info',
           'ocr_content_dedup',
-          `Đối chiếu nội dung OCR: đã dọn ${contentCleanup.deletedRawFiles} tệp bị trùng/bao hàm và hợp nhất ${contentCleanup.mergedEvents} sự kiện.`,
+          `Đối soát raw_files: đổi tên ${contentCleanup.renamedRawFiles} tệp trùng tên, dọn ${contentCleanup.deletedRawFiles} tệp bị trùng/bao hàm và hợp nhất ${contentCleanup.mergedEvents} sự kiện.`,
           contentCleanup,
         );
+        if (contentCleanup.renamedRawFiles > 0) {
+          showToast(
+            `Đã đổi tên ${contentCleanup.renamedRawFiles} tài liệu trùng tên trên Drive.`,
+            'success',
+          );
+        }
         if (contentCleanup.deletedRawFiles > 0) {
           showToast(
             `Đã dọn ${contentCleanup.deletedRawFiles} tệp có nội dung trùng hoặc đã nằm trong tài liệu đầy đủ hơn.`,

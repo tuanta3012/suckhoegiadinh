@@ -24,6 +24,13 @@ import {
   splitPdfIntoBatches,
   type PdfPageBatch,
 } from './pdfPageBatches';
+import { extractLabeledFollowUpDates, hasFollowUpMention } from './appointmentDateExtraction';
+
+interface OcrBatchPageTexts {
+  firstPage: number;
+  lastPage: number;
+  pageTexts: string[];
+}
 
 export interface RunUnifiedOcrOptions {
   base64Data: string;
@@ -222,7 +229,11 @@ export async function runUnifiedHealthDocumentOcr(
   const executeBatchList = async (
     batches: PdfPageBatch[],
     isWholeDocumentPass: boolean,
-  ): Promise<{ extracted: Record<string, unknown>; modelUsed: string }> => {
+  ): Promise<{
+    extracted: Record<string, unknown>;
+    modelUsed: string;
+    pageTextsByBatch: OcrBatchPageTexts[];
+  }> => {
     // When multiple independent API keys/projects are configured and a PDF is split into
     // multiple batches, process chunks concurrently across keys with no artificial sleep.
     if (batches.length > 1 && availableKeyCount > 1) {
@@ -295,6 +306,13 @@ export async function runUnifiedHealthDocumentOcr(
       return {
         extracted: mergeExtractedBatches(finalBatches, preferredYear, fileNameStr),
         modelUsed: Array.from(modelNameSet).join(', '),
+        pageTextsByBatch: finalBatches.map((item) => ({
+          firstPage: item.firstPage,
+          lastPage: item.lastPage,
+          pageTexts: Array.isArray(item.extracted.pageTexts)
+            ? item.extracted.pageTexts.filter((page): page is string => typeof page === 'string')
+            : [],
+        })),
       };
     }
 
@@ -358,27 +376,63 @@ export async function runUnifiedHealthDocumentOcr(
     return {
       extracted: mergeExtractedBatches(batchResults, preferredYear, fileNameStr),
       modelUsed: Array.from(new Set(modelNames)).join(', '),
+      pageTextsByBatch: batchResults.map((item) => ({
+        firstPage: item.firstPage,
+        lastPage: item.lastPage,
+        pageTexts: Array.isArray(item.extracted.pageTexts)
+          ? item.extracted.pageTexts.filter((page): page is string => typeof page === 'string')
+          : [],
+      })),
     };
   };
 
   const recoverMissingFollowUpDate = async (
     result: { extracted: Record<string, unknown>; modelUsed: string },
     batches: PdfPageBatch[],
+    pageTextsByBatch: OcrBatchPageTexts[],
   ): Promise<{ extracted: Record<string, unknown>; modelUsed: string }> => {
-    if (typeof result.extracted.nextFollowUp === 'string' && result.extracted.nextFollowUp.trim()) {
+    if (normalizeRecoveredFollowUpDate(result.extracted.nextFollowUp)) {
       return result;
     }
-    const pageTexts = Array.isArray(result.extracted.contentIndexPages)
+    const indexedPageTexts = pageTextsByBatch.flatMap((item) => item.pageTexts);
+    const completePageTexts = Array.isArray(result.extracted.contentIndexPages)
       ? result.extracted.contentIndexPages.filter((page): page is string => typeof page === 'string')
       : [];
-    if (pageTexts.length === 0) return result;
+    const recommendations = Array.isArray(result.extracted.recommendations)
+      ? result.extracted.recommendations.filter((item): item is string => typeof item === 'string')
+      : [];
+    const structuredTexts = [
+      result.extracted.advice,
+      result.extracted.notes,
+      ...recommendations,
+    ].filter((text): text is string => typeof text === 'string' && Boolean(text.trim()));
+    const allRecognizedTexts = [...indexedPageTexts, ...completePageTexts, ...structuredTexts];
+    const explicitDates = new Set(allRecognizedTexts.flatMap(extractLabeledFollowUpDates));
+    if (explicitDates.size === 1) {
+      const recoveredDate = [...explicitDates][0];
+      digitizationLogger.log(
+        'info',
+        'ocr_follow_up_recovery',
+        `Đã khôi phục ngày tái khám ${recoveredDate} từ văn bản OCR của tài liệu.`,
+        { fileName: fileNameStr, source: 'page_text' },
+      );
+      return {
+        ...result,
+        extracted: { ...result.extracted, nextFollowUp: recoveredDate },
+      };
+    }
 
-    const followUpMention = /tái\s*khám|hẹn\s*(?:tái\s*)?khám|khám\s*lại|tái\s*kiểm\s*tra|follow[\s-]?up|appointment/i;
-    const candidateBatches = batches.filter((batch) =>
-      pageTexts
-        .slice(batch.firstPage - 1, batch.lastPage)
-        .some((text) => followUpMention.test(text)),
-    ).slice(0, 2);
+    let candidateBatches = batches.filter((batch) => {
+      const batchPageTexts = pageTextsByBatch.find(
+        (item) => item.firstPage === batch.firstPage && item.lastPage === batch.lastPage,
+      )?.pageTexts;
+      const fallbackPageTexts = completePageTexts.slice(batch.firstPage - 1, batch.lastPage);
+      return (batchPageTexts?.length ? batchPageTexts : fallbackPageTexts).some(hasFollowUpMention);
+    });
+    if (candidateBatches.length === 0 && structuredTexts.some(hasFollowUpMention)) {
+      candidateBatches = batches;
+    }
+    if (candidateBatches.length === 0) return result;
 
     for (const batch of candidateBatches) {
       if (options.signal?.aborted) {
@@ -436,12 +490,29 @@ export async function runUnifiedHealthDocumentOcr(
         );
       }
     }
-    return result;
+    digitizationLogger.log(
+      'warn',
+      'ocr_follow_up_recovery',
+      'Văn bản OCR có nhắc đến lịch hẹn nhưng chưa xác định được ngày; cần rà soát lại tài liệu gốc.',
+      { fileName: fileNameStr, candidateBatchCount: candidateBatches.length },
+    );
+    const reviewNote =
+      'OCR phát hiện nội dung nhắc lịch tái khám/hẹn khám nhưng chưa trích xuất được ngày; vui lòng đối chiếu tài liệu gốc.';
+    const existingNotes = typeof result.extracted.notes === 'string' ? result.extracted.notes.trim() : '';
+    return {
+      ...result,
+      extracted: {
+        ...result.extracted,
+        notes: existingNotes.includes(reviewNote)
+          ? existingNotes
+          : [existingNotes, reviewNote].filter(Boolean).join('\n'),
+      },
+    };
   };
 
   try {
     const result = await executeBatchList(plan.batches, plan.mode === 'whole_file');
-    const recovered = await recoverMissingFollowUpDate(result, plan.batches);
+    const recovered = await recoverMissingFollowUpDate(result, plan.batches, result.pageTextsByBatch);
     return {
       ...recovered,
       totalPages: plan.totalPages,
@@ -481,7 +552,7 @@ export async function runUnifiedHealthDocumentOcr(
       throw options.signal.reason instanceof Error ? options.signal.reason : new Error('OCR was cancelled.');
     }
     const result = await executeBatchList(fallbackBatches, false);
-    const recovered = await recoverMissingFollowUpDate(result, fallbackBatches);
+    const recovered = await recoverMissingFollowUpDate(result, fallbackBatches, result.pageTextsByBatch);
     return {
       ...recovered,
       totalPages: plan.totalPages,

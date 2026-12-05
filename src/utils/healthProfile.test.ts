@@ -1400,7 +1400,7 @@ describe('health profile', () => {
             mergedIntoFileId: 'pdf-main',
             contentIndexComplete: false,
             contentIndexPages: [
-              'Tái khám: 03/12/2026. Kết quả giải phẫu bệnh dự kiến có từ ngày 04/12/2026. Huyết áp: 115/75 mmHg; Mạch: 72 bpm; Nhiệt độ: 36.5°C; SpO2: 98%; Nhịp thở: 16 lần/phút; Chiều cao: 158 cm; Cân nặng: 66.6 kg; BMI: 26.7.',
+              'Tái khám: ngày 3 tháng 12 năm 2026. Kết quả giải phẫu bệnh dự kiến có từ ngày 04/12/2026. Huyết áp: 115/75 mmHg; Mạch: 72 bpm; Nhiệt độ: 36.5°C; SpO2: 98%; Nhịp thở: 16 lần/phút; Chiều cao: 158 cm; Cân nặng: 66.6 kg; BMI: 26.7.',
             ],
           },
           {

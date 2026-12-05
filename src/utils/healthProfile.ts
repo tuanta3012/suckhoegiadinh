@@ -20,6 +20,7 @@ import {
   mergeHealthEvents,
   removeVietnameseAccents,
 } from './deduplicationService';
+import { extractLabeledFollowUpDates } from './appointmentDateExtraction';
 import { formatDateVN } from './formatters';
 import {
   classifyHealthEventType,
@@ -2650,13 +2651,10 @@ function reconcileTimelineWithSourceIndexes(
     const appointmentDates = new Set<string>();
     const resultDates = new Map<string, Set<string>>();
     const normalizedSourceText = removeVietnameseAccents(sourceText).toLowerCase();
-    const appointmentPattern =
-      /(?:tai kham|hen kham|hen tai kham|revisit appointment)[^0-9]{0,50}(\d{1,2}[/-]\d{1,2}[/-]\d{4})/g;
-    let dateMatch: RegExpExecArray | null;
-    while ((dateMatch = appointmentPattern.exec(normalizedSourceText))) {
-      const date = normalizeSourceDate(dateMatch[1]);
-      if (date) appointmentDates.add(date);
+    for (const date of extractLabeledFollowUpDates(sourceText)) {
+      appointmentDates.add(date);
     }
+    let dateMatch: RegExpExecArray | null;
     const resultPattern =
       /(?:ket qua\s+)?(giai phau benh|sinh thiet|mo benh hoc|te bao hoc)[\s\S]{0,100}?(?:du kien|expected)[\s\S]{0,60}?(\d{1,2}[/-]\d{1,2}[/-]\d{4})/g;
     while ((dateMatch = resultPattern.exec(normalizedSourceText))) {
