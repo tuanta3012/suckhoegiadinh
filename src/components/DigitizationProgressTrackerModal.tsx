@@ -18,6 +18,7 @@ import type { DriveFile } from '../utils/healthDriveService';
 import { BackPriority, useBackHandler } from '../utils/backNavigation';
 import { digitizationLogger } from '../utils/digitizationLogger';
 import { formatDateVN } from '../utils/formatters';
+import { isOcrBufferMember } from '../utils/ocrSubjectRouting';
 
 export type TrackerStep =
   | 'uploading_drive'
@@ -309,7 +310,7 @@ export function DigitizationProgressTrackerModal({
                 </h4>
               </div>
               <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200/60">
-                Lưu vào: {member.name}
+                {isOcrBufferMember(member) ? 'Tự động nhận diện chủ thể' : `Lưu vào: ${member.name}`}
               </span>
             </div>
 

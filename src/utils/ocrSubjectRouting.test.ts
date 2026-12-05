@@ -9,6 +9,7 @@ import {
   findOcrBufferMember,
   hasSameNameMemberConflict,
   isOcrBufferMember,
+  isOcrBufferMemberName,
   isOcrSubjectMatchedToMember,
   isRecognizablePatientName,
   sanitizeOcrPatientName,
@@ -426,6 +427,18 @@ describe('OCR subject routing', () => {
     };
     const routing = findMemberByOcrPatientName('Nguyễn Văn Minh', [binh]);
     expect(routing.matched).toBeUndefined();
+  });
+
+  it('correctly classifies OCR buffer names and protects real member names', () => {
+    expect(isOcrBufferMemberName('Hồ sơ đệm OCR')).toBe(true);
+    expect(isOcrBufferMemberName('Hồ sơ đệm')).toBe(true);
+    expect(isOcrBufferMemberName('Thành viên mới')).toBe(true);
+    expect(isOcrBufferMemberName('thanh vien dem ocr')).toBe(true);
+
+    expect(isOcrBufferMemberName('Trương Anh Tuấn')).toBe(false);
+    expect(isOcrBufferMemberName('Vũ Thị Tú Anh')).toBe(false);
+    expect(isOcrBufferMemberName('Trương Quang Minh')).toBe(false);
+    expect(isOcrBufferMemberName('Nguyễn Thị Mai')).toBe(false);
   });
 });
 

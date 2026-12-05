@@ -264,6 +264,7 @@ import {
   findProbableDuplicateMembersForInput,
   hasSameNameMemberConflict,
   isOcrBufferMember,
+  isOcrBufferMemberName,
   isOcrSubjectMatchedToMember,
   isRecognizablePatientName,
   sanitizeOcrPatientName,
@@ -1881,11 +1882,13 @@ export function HealthDashboard({
   ) {
     const status = queueStatusRef.current;
     if (!status) return;
+    const cleanMemberName =
+      memberName && !isOcrBufferMemberName(memberName) ? memberName : undefined;
     void updateBatchNotificationProgress({
       current: status.current,
       total: status.total,
       fileName,
-      memberName,
+      memberName: cleanMemberName,
       phase,
       progressPercent,
     });
@@ -2287,8 +2290,9 @@ export function HealthDashboard({
         notificationMemberName = `${updatedMembers.length} thành viên`;
       } else {
         const fallbackTargetId = pickedMemberIdForBatchRef.current || selectedMemberIdRef.current;
-        notificationMemberName = fallbackTargetId
-          ? allMembers.find((m) => m.id === fallbackTargetId)?.name
+        const candidate = fallbackTargetId ? allMembers.find((m) => m.id === fallbackTargetId) : undefined;
+        notificationMemberName = candidate && !isOcrBufferMember(candidate)
+          ? candidate.name
           : undefined;
       }
 
@@ -2540,8 +2544,8 @@ export function HealthDashboard({
       } catch (error) {
         resetStagedQueuePreview();
         const msg = error instanceof Error
-          ? `Không thể chuẩn bị hồ sơ đệm nhận diện tài liệu: ${error.message}`
-          : 'Không thể chuẩn bị hồ sơ đệm nhận diện tài liệu.';
+          ? `Không thể chuẩn bị nhận diện tài liệu: ${error.message}`
+          : 'Không thể chuẩn bị nhận diện tài liệu.';
         showToast(msg, 'error');
         setUploadNotice({ type: 'error', message: msg });
         return;
@@ -2549,7 +2553,7 @@ export function HealthDashboard({
     }
     if (!targetMember) {
       resetStagedQueuePreview();
-      const msg = 'Không thể chuẩn bị hồ sơ đệm nhận diện tài liệu. Hãy kết nối Drive hoặc kiểm tra mạng rồi thử lại.';
+      const msg = 'Không thể chuẩn bị nhận diện tài liệu. Hãy kết nối Drive hoặc kiểm tra mạng rồi thử lại.';
       showToast(msg, 'error');
       setUploadNotice({ type: 'error', message: msg, needsDriveConnect: !driveAuthorized });
       return;
@@ -3680,16 +3684,7 @@ export function HealthDashboard({
   });
   const members = prioritizeMemberForEmail(workspace?.family.members || [], userEmail);
   const realMembers = useMemo(() => excludeOcrBufferMembers(members), [members]);
-  const visibleMembers = useMemo(
-    () =>
-      members.filter(
-        (member) =>
-          !isOcrBufferMember(member) ||
-          (profiles[member.id]?.timeline?.length || 0) > 0 ||
-          (profiles[member.id]?.sources?.length || 0) > 0,
-      ),
-    [members, profiles],
-  );
+  const visibleMembers = realMembers;
   const duplicateMemberPairs = useMemo<DuplicateMemberPair[]>(
     () =>
       findDuplicateFamilyMemberPairs(members, profiles).filter(
@@ -3786,7 +3781,7 @@ export function HealthDashboard({
     };
   }, [driveAuthorized, showToast, workspace?.rootFolderId]);
   const selectedMember =
-    members.find((m) => m.id === selectedMemberId) || realMembers[0] || members[0] || null;
+    realMembers.find((m) => m.id === selectedMemberId) || realMembers[0] || null;
   const selectedProfile = selectedMember ? profiles[selectedMember.id] : null;
   const trackerMember =
     members.find((member) => member.id === trackerState.memberId) || selectedMember;
@@ -3977,8 +3972,8 @@ export function HealthDashboard({
     });
   }, [signedInMedicationMember, signedInMedicationProfile, dailyMedicationSchedule]);
   const totalTimelineEvents = useMemo(() => {
-    return Object.values(profiles).reduce((sum, p) => sum + (p?.timeline?.length || 0), 0);
-  }, [profiles]);
+    return realMembers.reduce((sum, m) => sum + (profiles[m.id]?.timeline?.length || 0), 0);
+  }, [realMembers, profiles]);
   useEffect(() => {
     try {
       clearLegacyHealthDemoData(localStorage);
@@ -3998,6 +3993,15 @@ export function HealthDashboard({
       setErrorMessage(error instanceof Error ? error.message : 'Không thể khôi phục trạng thái OCR trên thiết bị.');
     }
   }, [workspace?.rootFolderId]);
+  const visibleRecoveryJobs = useMemo(() => {
+    return ocrRecoveryJobs.filter((job) => {
+      if (job.status === 'processing') return false;
+      const candidateMember = members.find((candidate) =>
+        profiles[candidate.id]?.sources.some((source) => source.driveFileId === job.driveFileId),
+      );
+      return !candidateMember || !isOcrBufferMember(candidateMember);
+    });
+  }, [ocrRecoveryJobs, members, profiles]);
   const reloadProfiles = useCallback(async (
     nextWorkspace: HealthDriveWorkspace,
     options: { skipCalendarSync?: boolean } = {},
@@ -4209,12 +4213,13 @@ export function HealthDashboard({
           console.warn('[Auto-heal consolidation] Không thể lưu hồ sơ đã hợp nhất:', member.id, err);
         });
     }
+    const activeRealMembers = excludeOcrBufferMembers(activeWorkspace.family.members);
     const preferredMemberId =
-      findMemberForEmail(activeWorkspace.family.members, authIdentityRef.current.userEmail)?.id ||
-      activeWorkspace.family.members[0]?.id ||
+      findMemberForEmail(activeRealMembers, authIdentityRef.current.userEmail)?.id ||
+      activeRealMembers[0]?.id ||
       '';
     setSelectedMemberId((current) =>
-      activeWorkspace.family.members.some((m) => m.id === current)
+      activeRealMembers.some((m) => m.id === current)
         ? current
         : preferredMemberId
     );
@@ -4342,9 +4347,10 @@ export function HealthDashboard({
         localStorage.setItem(PROFILE_ROOT_KEY, opened.rootFolderId);
         workspaceRef.current = opened;
         setWorkspace(opened);
+        const openedRealMembers = excludeOcrBufferMembers(opened.family.members);
         setSelectedMemberId(
-          findMemberForEmail(opened.family.members, authIdentity.userEmail)?.id ||
-            opened.family.members[0]?.id ||
+          findMemberForEmail(openedRealMembers, authIdentity.userEmail)?.id ||
+            openedRealMembers[0]?.id ||
             '',
         );
         setRootIdInput(opened.rootFolderId);
@@ -4481,9 +4487,10 @@ export function HealthDashboard({
           localStorage.setItem(PROFILE_ROOT_KEY, opened.rootFolderId);
           workspaceRef.current = opened;
           setWorkspace(opened);
+          const assignedRealMembers = excludeOcrBufferMembers(opened.family.members);
           setSelectedMemberId(
-            findMemberForEmail(opened.family.members, userEmail)?.id ||
-              opened.family.members[0]?.id ||
+            findMemberForEmail(assignedRealMembers, userEmail)?.id ||
+              assignedRealMembers[0]?.id ||
               '',
           );
           setRootIdInput(opened.rootFolderId);
@@ -4647,9 +4654,10 @@ export function HealthDashboard({
             const opened = await applyPendingMemberDeletions(loaded);
             if (!cancelled) {
               setWorkspace(opened);
+              const savedRealMembers = excludeOcrBufferMembers(opened.family.members);
               setSelectedMemberId(
-                findMemberForEmail(opened.family.members, userEmail)?.id ||
-                  opened.family.members[0]?.id ||
+                findMemberForEmail(savedRealMembers, userEmail)?.id ||
+                  savedRealMembers[0]?.id ||
                   '',
               );
               setRootIdInput(opened.rootFolderId);
@@ -4718,9 +4726,10 @@ export function HealthDashboard({
               localStorage.setItem(`${PROFILE_ROOT_KEY}_${cleanUser}`, opened.rootFolderId);
               localStorage.setItem(PROFILE_ROOT_KEY, opened.rootFolderId);
               setWorkspace(opened);
+              const autoRealMembers = excludeOcrBufferMembers(opened.family.members);
               setSelectedMemberId(
-                findMemberForEmail(opened.family.members, userEmail)?.id ||
-                  opened.family.members[0]?.id ||
+                findMemberForEmail(autoRealMembers, userEmail)?.id ||
+                  autoRealMembers[0]?.id ||
                   '',
               );
               setRootIdInput(opened.rootFolderId);
@@ -4786,21 +4795,22 @@ export function HealthDashboard({
         if (!cancelled && discovered) {
           localStorage.setItem(`${PROFILE_ROOT_KEY}_${userEmail.trim().toLowerCase()}`, discovered.rootFolderId);
           setWorkspace(discovered);
+          const discoveredRealMembers = excludeOcrBufferMembers(discovered.family.members);
           setSelectedMemberId(
-            findMemberForEmail(discovered.family.members, userEmail)?.id ||
-              discovered.family.members[0]?.id ||
+            findMemberForEmail(discoveredRealMembers, userEmail)?.id ||
+              discoveredRealMembers[0]?.id ||
               '',
           );
           setRootIdInput(discovered.rootFolderId);
           setIsSyncing(false);
           void reloadProfiles(discovered)
             .then((loadedProfiles) => {
-              const totalEvents = Object.values(loadedProfiles).reduce(
-                (sum, profile) => sum + (profile.timeline?.length || 0),
+              const totalEvents = discoveredRealMembers.reduce(
+                (sum, member) => sum + (loadedProfiles[member.id]?.timeline?.length || 0),
                 0,
               );
               showToast(
-                `Đã tự động kết nối thư mục "Suc khoe gia dinh" trên Drive (${discovered.family.members.length} thành viên, ${totalEvents} hồ sơ).`,
+                `Đã tự động kết nối thư mục "Suc khoe gia dinh" trên Drive (${discoveredRealMembers.length} thành viên, ${totalEvents} hồ sơ).`,
                 'success',
               );
             })
@@ -4888,8 +4898,9 @@ export function HealthDashboard({
     const updatedWorkspace = error.workspace;
     workspaceRef.current = updatedWorkspace;
     setWorkspace(updatedWorkspace);
-    if (!updatedWorkspace.family.members.some((member) => member.id === selectedMemberId)) {
-      setSelectedMemberId(updatedWorkspace.family.members[0]?.id || '');
+    const updatedRealMembers = excludeOcrBufferMembers(updatedWorkspace.family.members);
+    if (!updatedRealMembers.some((member) => member.id === selectedMemberId)) {
+      setSelectedMemberId(updatedRealMembers[0]?.id || '');
     }
     if (editingMember && !updatedWorkspace.family.members.some((member) => member.id === editingMember.id)) {
       setEditingMember(null);
@@ -5533,9 +5544,10 @@ export function HealthDashboard({
         return;
       }
 
-      setSelectedMemberId(next.family.members[0]?.id || '');
+      const remainingRealMembers = excludeOcrBufferMembers(next.family.members);
+      setSelectedMemberId(remainingRealMembers[0]?.id || '');
       setChatMessages([]);
-      setActiveTab(next.family.members.length ? 'family' : 'overview');
+      setActiveTab(remainingRealMembers.length ? 'family' : 'overview');
       showToast(
         isLocalWorkspace || isUnsyncedMember
           ? `Đã xóa hồ sơ ${member.name} trên thiết bị này.`
@@ -6161,7 +6173,7 @@ export function HealthDashboard({
 
     if (!effectiveMember) {
       if (isAutoDetectFallback) {
-        showToast('Đang khởi tạo hồ sơ đệm để nhận diện tài liệu...', 'info');
+        showToast('Đang chuẩn bị nhận diện tài liệu tự động...', 'info');
       } else {
         showToast('Đang khởi tạo hồ sơ gia đình đầu tiên cho bạn...', 'info');
       }
@@ -9813,7 +9825,7 @@ export function HealthDashboard({
           </div>
           {/* Zone 2: Member & Menu Actions */}
           <div className="flex items-center gap-1.5 shrink-0">
-            {members.length > 0 && (
+            {realMembers.length > 0 && (
               <div className="relative" ref={memberMenuRef}>
                 <button
                   type="button"
@@ -10524,7 +10536,7 @@ export function HealthDashboard({
                       <ArrowRight className="w-3.5 h-3.5" />
                     </button>
                   </div>
-                  {!members.length ? (
+                  {!realMembers.length ? (
                     <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-4 text-center">
                       <p className="text-xs text-slate-500">Chưa có hồ sơ thành viên nào</p>
                       <button
@@ -11716,7 +11728,7 @@ export function HealthDashboard({
                   <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
                     <h3 className="text-base font-extrabold text-slate-900 flex items-center gap-2">
                       <Users className="w-5 h-5 text-emerald-600" />
-                      <span>Hồ sơ thành viên ({members.length})</span>
+                      <span>Hồ sơ thành viên ({realMembers.length})</span>
                     </h3>
                     {isWorkspaceAdmin && driveAuthorized && hasRemoteWorkspace && (
                       <button
@@ -11852,7 +11864,7 @@ export function HealthDashboard({
                     </div>
                   )}
                   <div className="divide-y divide-slate-100">
-                    {members.map((m) => {
+                    {realMembers.map((m) => {
                       const prof = profiles[m.id];
                       const genderLabel = m.gender === 'male' ? 'Nam' : m.gender === 'female' ? 'Nữ' : m.gender === 'other' ? 'Khác' : '';
                       const birthDateStr = m.birthDate ? formatDateVN(m.birthDate) : '';
@@ -12244,17 +12256,17 @@ export function HealthDashboard({
           </div>
         </div>
       )}
-      {!trackerState.isOpen && ocrRecoveryJobs.some((job) => job.status !== 'processing') && (
+      {!trackerState.isOpen && visibleRecoveryJobs.length > 0 && (
         <div
           className={`fixed ${queueStatus || uploadNotice ? 'bottom-56' : 'bottom-20'} left-4 right-4 z-[54] max-w-md mx-auto rounded-2xl border border-amber-200 bg-amber-50/95 p-3 shadow-xl`}
         >
           <div className="mb-2 flex items-center gap-2 text-xs font-bold text-amber-900">
             <AlertCircle className="h-4 w-4" />
-            Cần xử lý lại ({ocrRecoveryJobs.filter((job) => job.status !== 'processing').length})
+            Cần xử lý lại ({visibleRecoveryJobs.length})
           </div>
           <div className="max-h-36 space-y-2 overflow-y-auto">
-            {ocrRecoveryJobs.filter((job) => job.status !== 'processing').map((job) => {
-              const member = members.find((candidate) =>
+            {visibleRecoveryJobs.map((job) => {
+              const member = realMembers.find((candidate) =>
                 profiles[candidate.id]?.sources.some((source) => source.driveFileId === job.driveFileId),
               );
               const source = member
@@ -12298,7 +12310,7 @@ export function HealthDashboard({
       )}
       {/* Quick Action Sheet Modal */}
       {showQuickActionModal && (() => {
-        const quickTarget = resolveQuickActionTargetLabel(pickedMemberIdForBatch, members);
+        const quickTarget = resolveQuickActionTargetLabel(pickedMemberIdForBatch, realMembers);
         return (
           <div
             className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-950/50 backdrop-blur-xs p-3 animate-in fade-in duration-150"
@@ -12421,7 +12433,7 @@ export function HealthDashboard({
         );
       })()}
       {(() => {
-        const multiShotTarget = resolveQuickActionTargetLabel(pickedMemberIdForBatch, members);
+        const multiShotTarget = resolveQuickActionTargetLabel(pickedMemberIdForBatch, realMembers);
         return (
           <MultiPageCaptureModal
             isOpen={showMultiShotModal}
@@ -12549,7 +12561,7 @@ export function HealthDashboard({
       <RawFilesManagerModal
         isOpen={showRawFilesModal}
         workspace={workspace}
-        members={visibleMembers}
+        members={realMembers}
         profiles={profiles}
         selectedMemberId={selectedMember?.id}
         recoveryJobs={ocrRecoveryJobs}

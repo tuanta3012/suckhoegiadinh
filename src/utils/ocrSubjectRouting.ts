@@ -102,6 +102,8 @@ export const OCR_BUFFER_MEMBER_NAME = 'Hồ sơ đệm OCR';
 const OCR_BUFFER_MEMBER_NAMES = new Set([
   'ho so dem ocr',
   'ho so cho phan loai',
+  'thanh vien dem ocr',
+  'thanh vien dem',
   'thanh vien moi',
   'gia dinh',
   'cho phan loai',
@@ -113,6 +115,7 @@ export function isOcrBufferMemberName(name?: string): boolean {
   return (
     OCR_BUFFER_MEMBER_NAMES.has(normalized) ||
     normalized.startsWith('ho so dem') ||
+    normalized.startsWith('thanh vien dem') ||
     normalized.startsWith('cho phan loai') ||
     normalized.includes('thanh vien moi')
   );
