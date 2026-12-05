@@ -49,6 +49,49 @@ describe('createOcrDocumentFileName', () => {
     )).toBe('phieu-tiem-chung-221224-3.jpg');
   });
 
+  it('uses a stable upload operation suffix to avoid races between parallel and cross-device uploads', () => {
+    const operationId = 'aabbccdd-1122-3344-5566-77889900aabb';
+    const first = createOcrDocumentFileName(
+      'scan.pdf',
+      'Kết quả siêu âm',
+      '2026-09-21',
+      undefined,
+      [],
+      operationId,
+    );
+    const retry = createOcrDocumentFileName(
+      'scan.pdf',
+      'Kết quả siêu âm',
+      '2026-09-21',
+      undefined,
+      [],
+      operationId,
+    );
+    const concurrentUpload = createOcrDocumentFileName(
+      'scan.pdf',
+      'Kết quả siêu âm',
+      '2026-09-21',
+      undefined,
+      [],
+      'ffeeddcc-1122-3344-5566-77889900aabb',
+    );
+
+    expect(first).toBe('ket-qua-sieu-am-210926-aabbccdd11223344.pdf');
+    expect(retry).toBe(first);
+    expect(concurrentUpload).not.toBe(first);
+  });
+
+  it('keeps the operation suffix when OCR cannot identify a title and issue date', () => {
+    expect(createOcrDocumentFileName(
+      'scan.pdf',
+      undefined,
+      undefined,
+      undefined,
+      [],
+      'aabbccdd-1122-3344-5566-77889900aabb',
+    )).toBe('scan-aabbccdd11223344.pdf');
+  });
+
   it('compares existing names case-insensitively and only counts active names supplied', () => {
     expect(makeUniqueFileName('report-041226.PDF', ['REPORT-041226.pdf'])).toBe('report-041226-2.PDF');
     expect(makeUniqueFileName('report-041226.PDF', [])).toBe('report-041226.PDF');

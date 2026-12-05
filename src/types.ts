@@ -118,6 +118,7 @@ export interface HealthEvent {
   sourceFileName: string;
   additionalSources?: Array<{ driveFileId: string; fileName: string }>;
   type: 'medical_report' | 'prescription' | 'test_result' | 'vaccination' | 'discharge' | 'comprehensive_exam' | 'imaging' | 'other';
+  typeManuallySet?: boolean;
   title: string;
   documentIssuedDate?: string;
   date: string;

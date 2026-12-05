@@ -56,22 +56,34 @@ export function createOcrDocumentFileName(
   documentIssuedDate?: string,
   reportTime?: string,
   latestRecordDates: string[] = [],
+  uploadOperationId?: string,
 ): string {
+  const operationSuffix = uploadOperationId
+    ? uploadOperationId.replace(/[^a-z0-9]/gi, '').slice(0, 16).toLowerCase()
+    : '';
   const normalizedTitle = normalizeVietnamese(title)
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
-    .slice(0, 40)
+    .slice(0, operationSuffix ? 32 : 40)
     .replace(/-+$/g, '');
   const issueDate = normalizeIssueDate(documentIssuedDate) ||
     normalizeIssueDate(reportTime) ||
     latestDate(latestRecordDates);
-  if (!normalizedTitle || !issueDate) return originalFileName;
 
   const extensionIndex = originalFileName.lastIndexOf('.');
   const hasExtension = extensionIndex > 0;
+  const originalBaseName = hasExtension
+    ? originalFileName.slice(0, extensionIndex)
+    : originalFileName;
   const extension = hasExtension ? originalFileName.slice(extensionIndex) : '';
+  const documentBaseName = normalizedTitle && issueDate
+    ? `${normalizedTitle}-${formatCompactDate(issueDate)}`
+    : normalizedTitle && operationSuffix
+      ? normalizedTitle
+      : originalBaseName;
 
-  return `${normalizedTitle}-${formatCompactDate(issueDate)}${extension}`;
+  if (!operationSuffix && (!normalizedTitle || !issueDate)) return originalFileName;
+  return `${documentBaseName}${operationSuffix ? `-${operationSuffix}` : ''}${extension}`;
 }
 
 export function makeUniqueFileName(fileName: string, existingFileNames: string[]): string {

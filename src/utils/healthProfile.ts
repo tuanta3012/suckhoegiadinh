@@ -2312,7 +2312,11 @@ function sanitizeTimelineEvent(raw: any): HealthEvent | null {
     typeof raw.__preserveExplicitType === 'string' && EVENT_TYPES.has(raw.__preserveExplicitType)
       ? (raw.__preserveExplicitType as HealthEvent['type'])
       : undefined;
-  const type = preservedType || classifyHealthEventType(raw, raw.sourceFileName) ||
+  const manuallySetType =
+    raw.typeManuallySet === true && EVENT_TYPES.has(raw.type)
+      ? (raw.type as HealthEvent['type'])
+      : undefined;
+  const type = preservedType || manuallySetType || classifyHealthEventType(raw, raw.sourceFileName) ||
     (EVENT_TYPES.has(raw.type) ? raw.type : 'medical_report');
   const rawPhysicalExam = isJsonRecord(raw.physicalExam)
     ? {
@@ -2430,6 +2434,7 @@ function sanitizeTimelineEvent(raw: any): HealthEvent | null {
     sourceFileName: String(raw.sourceFileName || 'Tài liệu y tế'),
     ...(additionalSources.length > 0 ? { additionalSources } : {}),
     type,
+    ...(manuallySetType ? { typeManuallySet: true } : {}),
     title: String(raw.title || 'Kết quả khám y tế'),
     documentIssuedDate: raw.documentIssuedDate ? String(raw.documentIssuedDate) : undefined,
     date: typeof raw.date === 'string' ? raw.date : '',

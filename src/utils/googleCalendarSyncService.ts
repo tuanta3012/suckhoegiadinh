@@ -623,27 +623,41 @@ export function buildCalendarSyncPreviewPlan(params: {
     };
   }
 
-  const existingByKey = new Map<string, GoogleCalendarEventResource>();
+  const existingByKey = new Map<string, GoogleCalendarEventResource[]>();
   for (const ev of existingEvents) {
     const priv = ev.extendedProperties?.private;
+    if (priv?.familyHealthApp !== FAMILY_HEALTH_CALENDAR_APP_TAG) continue;
     const key = priv?.appointmentKey;
-    if (key) {
-      existingByKey.set(key, ev);
-    }
+    if (!key) continue;
+    const matches = existingByKey.get(key) || [];
+    matches.push(ev);
+    existingByKey.set(key, matches);
   }
 
   const toCreate: FutureFollowUpItem[] = [];
   const toUpdate: CalendarSyncUpdateItem[] = [];
   const unchanged: CalendarSyncUnchangedItem[] = [];
-  const activeKeys = new Set<string>();
+  const matchedEventIds = new Set<string>();
 
   for (const item of items) {
-    activeKeys.add(item.appointmentKey);
-    const matched = existingByKey.get(item.appointmentKey);
+    const candidates = (existingByKey.get(item.appointmentKey) || [])
+      .filter((ev) => {
+        const existingMemberId = ev.extendedProperties?.private?.memberId;
+        return !existingMemberId || existingMemberId === item.member.id;
+      });
+    const isCurrentItem = (ev: GoogleCalendarEventResource) => {
+      const existingHash = ev.extendedProperties?.private?.contentHash;
+      const existingStartDate = ev.start?.date || ev.start?.dateTime?.slice(0, 10);
+      return existingHash === item.contentHash &&
+        existingStartDate === item.followUpDate &&
+        (ev.summary || '') === item.summary;
+    };
+    const matched = candidates.find(isCurrentItem) || candidates[0];
     if (!matched) {
       toCreate.push(item);
       continue;
     }
+    matchedEventIds.add(matched.id);
 
     const existingHash = matched.extendedProperties?.private?.contentHash;
     const existingStartDate = matched.start?.date || matched.start?.dateTime?.slice(0, 10);
@@ -670,21 +684,20 @@ export function buildCalendarSyncPreviewPlan(params: {
 
   const staleEvents: StaleCalendarEventItem[] = [];
   for (const ev of existingEvents) {
+    if (matchedEventIds.has(ev.id)) continue;
     const priv = ev.extendedProperties?.private;
+    if (priv?.familyHealthApp !== FAMILY_HEALTH_CALENDAR_APP_TAG) continue;
     const key = priv?.appointmentKey;
     const evMemberId = priv?.memberId;
-    if (!key || activeKeys.has(key)) continue;
-    if (evMemberId && evMemberId !== member.id && !key.startsWith('menstrual:')) continue;
+    if (evMemberId && evMemberId !== member.id && !key?.startsWith('menstrual:')) continue;
 
     const startDate = ev.start?.date || ev.start?.dateTime?.slice(0, 10) || '';
-    if (startDate && (startDate >= todayIso || key.startsWith('menstrual:'))) {
-      staleEvents.push({
-        calendarEventId: ev.id,
-        appointmentKey: key,
-        summary: ev.summary || 'Lịch hẹn cũ',
-        startDate,
-      });
-    }
+    staleEvents.push({
+      calendarEventId: ev.id,
+      appointmentKey: key || `unkeyed:${ev.id}`,
+      summary: ev.summary || 'Lịch hẹn cũ',
+      startDate,
+    });
   }
 
   return {
@@ -793,7 +806,7 @@ export async function executePrimaryCalendarSync(
     }
   }
 
-  if (options.removeStaleEvents) {
+  if (options.removeStaleEvents !== false && result.failed === 0) {
     for (const stale of plan.staleEvents) {
       try {
         await authenticatedCalendarFetch(
@@ -809,6 +822,8 @@ export async function executePrimaryCalendarSync(
         result.errors.push(`${stale.summary}: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
+  } else if (options.removeStaleEvents !== false && plan.staleEvents.length > 0) {
+    result.errors.push('Giữ lại lịch cũ vì có lịch mới chưa đồng bộ thành công; hãy thử đồng bộ lại.');
   }
 
   return result;

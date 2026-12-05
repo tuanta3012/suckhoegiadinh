@@ -1078,6 +1078,39 @@ describe('health profile', () => {
     expect(edited.aiAnalysisInvalidatedAt).toBe('2026-05-10T10:00:00.000Z');
   });
 
+  it('preserves a manually selected event type after saving and reloading even when the title suggests another type', () => {
+    const profile = {
+      ...createHealthProfile(member, '2026-03-10T09:00:00.000Z'),
+      timeline: [event],
+    };
+    const editedProfile = updateTimelineEventInProfile(profile, {
+      ...event,
+      title: 'Xét nghiệm máu',
+      type: 'prescription',
+      typeManuallySet: true,
+    }, '2026-03-11T09:00:00.000Z');
+    const mergedWithStaleHigherPriorityType = mergeHealthEvents(
+      { ...event, type: 'comprehensive_exam' },
+      editedProfile.timeline[0],
+    );
+
+    const driveMergedProfile = mergeHealthProfiles(profile, editedProfile, '2026-03-11T09:00:00.000Z');
+    const reloadedProfile = parseHealthProfile(
+      JSON.parse(JSON.stringify(driveMergedProfile)),
+      member,
+    );
+
+    expect(editedProfile.timeline[0].type).toBe('prescription');
+    expect(mergedWithStaleHigherPriorityType).toMatchObject({
+      type: 'prescription',
+      typeManuallySet: true,
+    });
+    expect(reloadedProfile.timeline[0]).toMatchObject({
+      type: 'prescription',
+      typeManuallySet: true,
+    });
+  });
+
   it('aggregates qualitative metrics, extractedData fields, and bloodType across older and newer timeline events', () => {
     const parsed = parseHealthProfile({
       timeline: [

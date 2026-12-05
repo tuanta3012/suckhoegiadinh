@@ -46,6 +46,7 @@ const LOCAL_WORKSPACE_ID = 'local_offline_workspace';
 const AI_RESOURCES_FILE_NAME = 'ai-resources.json';
 const HEALTH_APP_ID = 'com.suckhoegiadinh.app';
 const workspaceAssignmentSyncQueues = new Map<string, Promise<void>>();
+const rawUploadFlights = new Map<string, Promise<DriveFile>>();
 
 export interface SharedAiResources {
   keys: string[];
@@ -470,13 +471,17 @@ async function uploadContent(
   mimeType: string,
   content: Blob,
   parentId: string,
+  extraAppProperties?: Record<string, string>,
 ): Promise<DriveFile> {
   const boundary = `family-health-${crypto.randomUUID()}`;
   const metadata = JSON.stringify({
     name,
     mimeType,
     parents: [parentId],
-    appProperties: { app: 'com.suckhoegiadinh.app' },
+    appProperties: {
+      app: 'com.suckhoegiadinh.app',
+      ...extraAppProperties,
+    },
   });
   const body = new Blob(
     [
@@ -1713,8 +1718,51 @@ export async function flushPendingHealthProfileSaves(
 export async function uploadRawHealthFile(
   member: FamilyMember,
   file: File,
+  uploadOperationId?: string,
 ): Promise<DriveFile> {
-  return uploadContent(file.name, file.type || 'application/octet-stream', file, member.driveFolderId);
+  if (!uploadOperationId) {
+    return uploadContent(file.name, file.type || 'application/octet-stream', file, member.driveFolderId);
+  }
+
+  const normalizedOperationId = uploadOperationId.replace(/-/g, '').toLowerCase();
+  if (!/^[a-f0-9]{32}$/.test(normalizedOperationId)) {
+    throw new Error('Mã lần tải tài liệu không hợp lệ; không thể đảm bảo tên tệp duy nhất.');
+  }
+  const flightKey = `${member.driveFolderId}:${normalizedOperationId}`;
+  const existingFlight = rawUploadFlights.get(flightKey);
+  if (existingFlight) return existingFlight;
+
+  const uploadPromise = (async () => {
+    const params = new URLSearchParams({
+      q: `${driveQuery(member.driveFolderId)} and appProperties has { key='upload_operation_id' and value='${normalizedOperationId}' }`,
+      fields: `nextPageToken,files(${FILE_FIELDS},appProperties)`,
+      pageSize: '100',
+      supportsAllDrives: 'true',
+      includeItemsFromAllDrives: 'true',
+      orderBy: 'createdTime',
+    });
+    const result = await driveRequest<{ files?: DriveFile[] }>(
+      `${DRIVE_API}/files?${params.toString()}`,
+    );
+    const existing = result.files?.[0];
+    if (existing) return existing;
+
+    return uploadContent(
+      file.name,
+      file.type || 'application/octet-stream',
+      file,
+      member.driveFolderId,
+      { upload_operation_id: normalizedOperationId },
+    );
+  })();
+  rawUploadFlights.set(flightKey, uploadPromise);
+  try {
+    return await uploadPromise;
+  } finally {
+    if (rawUploadFlights.get(flightKey) === uploadPromise) {
+      rawUploadFlights.delete(flightKey);
+    }
+  }
 }
 
 export async function moveDriveFileToMember(

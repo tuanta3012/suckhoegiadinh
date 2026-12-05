@@ -189,6 +189,7 @@ import {
   type HealthAssistantCitation,
 } from '../utils/healthAssistantContext';
 import { parseAssistantMessageLinks } from '../utils/assistantMessageLinks';
+import { parseAssistantMessageBlocks } from '../utils/assistantMessageFormatting';
 import { DigitizationProgressTrackerModal, type TrackerStep } from './DigitizationProgressTrackerModal';
 import { getPdfPageCount } from '../utils/pdfPageBatches';
 import { RawFilesManagerModal } from './RawFilesManagerModal';
@@ -241,7 +242,7 @@ import { compressImageIfNeeded } from '../utils/imageCompressor';
 import { compressPdfIfNeeded } from '../utils/pdfCompressor';
 import { auth } from '../utils/googleDriveService';
 import { formatDateVN, normalizeVietnameseProperName } from '../utils/formatters';
-import { createOcrDocumentFileName, makeUniqueFileName } from '../utils/documentFileName';
+import { createOcrDocumentFileName } from '../utils/documentFileName';
 import {
   doesMetricMatchTimelineKeyword,
   filterTimelineEvents,
@@ -690,34 +691,99 @@ function isOfflineNoticeMessage(message: string): boolean {
 function renderAssistantMessage(
   text: string,
   openExternalUrl: (url: string) => void,
+  formatMarkdown = true,
 ): React.ReactNode {
-  return parseAssistantMessageLinks(text).map((part, index) => {
-    if (part.type === 'text') return <React.Fragment key={index}>{part.text}</React.Fragment>;
-    if (part.type === 'phone') {
+  const renderPlainText = (plainText: string, keyPrefix: string) =>
+    parseAssistantMessageLinks(plainText).map((part, index) => {
+      const key = `${keyPrefix}-${index}`;
+      if (part.type === 'text') return <React.Fragment key={key}>{part.text}</React.Fragment>;
+      if (part.type === 'phone') {
+        return (
+          <a key={key} href={part.href} className="font-semibold text-emerald-800 underline underline-offset-2">
+            {part.text}
+          </a>
+        );
+      }
       return (
-        <a key={index} href={part.href} className="font-semibold underline underline-offset-2">
+        <a
+          key={key}
+          href={part.href}
+          target={Capacitor.isNativePlatform() ? undefined : '_blank'}
+          rel="noopener noreferrer"
+          onClick={Capacitor.isNativePlatform()
+            ? (event) => {
+                event.preventDefault();
+                openExternalUrl(part.href);
+              }
+            : undefined}
+          className="font-semibold text-emerald-800 underline underline-offset-2 break-all"
+        >
           {part.text}
         </a>
       );
-    }
-    return (
-      <a
-        key={index}
-        href={part.href}
-        target={Capacitor.isNativePlatform() ? undefined : '_blank'}
-        rel="noopener noreferrer"
-        onClick={Capacitor.isNativePlatform()
-          ? (event) => {
-              event.preventDefault();
-              openExternalUrl(part.href);
-            }
-          : undefined}
-        className="font-semibold underline underline-offset-2 break-all"
-      >
-        {part.text}
-      </a>
-    );
-  });
+    });
+
+  if (!formatMarkdown) {
+    return <span className="whitespace-pre-wrap">{renderPlainText(text, 'plain')}</span>;
+  }
+
+  const renderInline = (line: string, keyPrefix: string): React.ReactNode[] => {
+    const tokens = line.split(/(\*\*[^*\n]+\*\*|`[^`\n]+`|\*[^*\n]+\*)/g);
+    return tokens.map((token, index) => {
+      const key = `${keyPrefix}-inline-${index}`;
+      if (token.startsWith('**') && token.endsWith('**')) {
+        return <strong key={key} className="font-bold text-slate-900">{renderPlainText(token.slice(2, -2), key)}</strong>;
+      }
+      if (token.startsWith('`') && token.endsWith('`')) {
+        return (
+          <code key={key} className="rounded bg-slate-200/70 px-1 py-0.5 font-mono text-[0.9em] text-slate-800">
+            {token.slice(1, -1)}
+          </code>
+        );
+      }
+      if (token.startsWith('*') && token.endsWith('*')) {
+        return <em key={key}>{renderPlainText(token.slice(1, -1), key)}</em>;
+      }
+      return <React.Fragment key={key}>{renderPlainText(token, key)}</React.Fragment>;
+    });
+  };
+
+  return (
+    <div className="space-y-2.5">
+      {parseAssistantMessageBlocks(text).map((block, index) => {
+        const key = `block-${index}`;
+        if (block.type === 'heading') {
+          return (
+            <h4 key={key} className="pt-0.5 font-bold leading-snug text-slate-900">
+              {renderInline(block.text, key)}
+            </h4>
+          );
+        }
+        if (block.type === 'paragraph') {
+          return (
+            <p key={key} className="leading-7 text-slate-800">
+              {renderInline(block.text, key)}
+            </p>
+          );
+        }
+        const ListTag = block.type === 'ordered-list' ? 'ol' : 'ul';
+        return (
+          <ListTag
+            key={key}
+            className={`space-y-1.5 pl-5 leading-7 text-slate-800 ${
+              block.type === 'ordered-list' ? 'list-decimal' : 'list-disc marker:text-emerald-600'
+            }`}
+          >
+            {block.items.map((item, itemIndex) => (
+              <li key={`${key}-item-${itemIndex}`} className="pl-0.5">
+                {renderInline(item, `${key}-item-${itemIndex}`)}
+              </li>
+            ))}
+          </ListTag>
+        );
+      })}
+    </div>
+  );
 }
 const EVENT_TYPE_OPTIONS: Array<{
   value: HealthEvent['type'];
@@ -930,6 +996,8 @@ export function HealthDashboard({
   const [timelineFilter, setTimelineFilter] = useState<string>('all');
   const [timelineKeyword, setTimelineKeyword] = useState<string>('');
   const [isTimelineSearchOpen, setIsTimelineSearchOpen] = useState(false);
+  const [pendingTimelineEventId, setPendingTimelineEventId] = useState<string | null>(null);
+  const [highlightedTimelineEventId, setHighlightedTimelineEventId] = useState<string | null>(null);
   const timelineSearchInputRef = useRef<HTMLInputElement>(null);
   const timelineSearchMeasureRef = useRef<HTMLSpanElement>(null);
   const [timelineSearchWidth, setTimelineSearchWidth] = useState<number>(105);
@@ -1300,6 +1368,8 @@ export function HealthDashboard({
   const sourceQueueRef = useRef<QueuedSourceItem[]>([]);
   const pendingUploadIdsRef = useRef<Array<string | undefined>>([]);
   const processingPendingUploadIdsRef = useRef(new Set<string>());
+  const uploadOperationIdsRef = useRef(new Map<string, string>());
+  const uploadOperationIdsByFileRef = useRef(new WeakMap<File, string>());
   const queueOcrPrefetchEntriesRef = useRef(new Map<string, OcrPrefetchEntry>());
   const queueOcrPrefetchJobsRef = useRef<OcrPrefetchJob[]>([]);
   const activeQueueOcrPrefetchesRef = useRef(0);
@@ -1939,6 +2009,7 @@ export function HealthDashboard({
     ) {
       return;
     }
+    uploadOperationIdsRef.current.delete(expectedContext.itemToken);
     queueOcrPrefetchEntriesRef.current.delete(expectedContext.itemToken);
     completedQueueTokensRef.current.add(expectedContext.itemToken);
     if (queueErrorAdvanceTimerRef.current !== null) {
@@ -2649,7 +2720,9 @@ export function HealthDashboard({
             result,
           );
         }
-        lastAutoCalendarSyncKeyRef.current = syncKey;
+        if (outcome.failed === 0) {
+          lastAutoCalendarSyncKeyRef.current = syncKey;
+        }
         return outcome;
       } catch (error) {
         if (error instanceof CalendarApiDisabledError) {
@@ -3441,10 +3514,34 @@ export function HealthDashboard({
     });
     return { keywordMatchedTimeline: keywordMatched, filteredTimeline: filtered };
   }, [selectedProfile, timelineFilter, timelineKeyword, selectedMember?.gender]);
+  useEffect(() => {
+    if (activeTab !== 'timeline' || !pendingTimelineEventId) return;
+    const target = document.getElementById(`health-event-${pendingTimelineEventId}`);
+    if (!target) return;
+    const frameId = window.requestAnimationFrame(() => {
+      target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      setHighlightedTimelineEventId(pendingTimelineEventId);
+      setPendingTimelineEventId(null);
+    });
+    return () => window.cancelAnimationFrame(frameId);
+  }, [activeTab, filteredTimeline, pendingTimelineEventId, selectedMemberId]);
+  useEffect(() => {
+    if (!highlightedTimelineEventId) return;
+    const timeoutId = window.setTimeout(() => setHighlightedTimelineEventId(null), 2600);
+    return () => window.clearTimeout(timeoutId);
+  }, [highlightedTimelineEventId]);
   // Follow-up reminders belong to the member profile linked to the signed-in account.
   const [dismissedFollowUpKeys, setDismissedFollowUpKeys] = useState<string[]>(() =>
     readDismissedFollowUpKeys(),
   );
+  const handleOpenFollowUpEvent = (memberId: string, eventId: string) => {
+    setSelectedMemberId(memberId);
+    setTimelineFilter('all');
+    setTimelineKeyword('');
+    setIsTimelineSearchOpen(false);
+    setPendingTimelineEventId(eventId);
+    setActiveTab('timeline');
+  };
   const handleDismissFollowUp = useCallback((eventId: string, followUpDate: string) => {
     const key = buildFollowUpDismissKey(eventId, followUpDate);
     setDismissedFollowUpKeys((prev) => saveDismissedFollowUpKeys([...prev, key]));
@@ -4555,7 +4652,25 @@ export function HealthDashboard({
             : undefined;
           if (!uploaded) {
             const file = await fileFromPendingUpload(operation);
-            uploaded = await uploadRawHealthFile(targetMember, file);
+            const sourceEvent = localProfile.timeline.find((event) =>
+              event.sourceFileId === source.driveFileId ||
+              event.additionalSources?.some((item) => item.driveFileId === source.driveFileId),
+            );
+            const uploadFileName = createOcrDocumentFileName(
+              file.name,
+              sourceEvent?.title,
+              sourceEvent?.documentIssuedDate,
+              sourceEvent?.labMetadata?.reportTime,
+              [
+                ...(sourceEvent?.vaccinations || []).map((item) => item.administeredDate),
+                sourceEvent?.date || '',
+              ],
+              operation.id,
+            );
+            const uploadFile = uploadFileName === file.name
+              ? file
+              : new File([file], uploadFileName, { type: file.type, lastModified: file.lastModified });
+            uploaded = await uploadRawHealthFile(targetMember, uploadFile, operation.id);
             await localSyncOutbox.setUploadedFile(operation, uploaded, nextWorkspace.rootFolderId);
           }
           sourceIdMap.set(source.driveFileId, uploaded.id);
@@ -5588,6 +5703,15 @@ export function HealthDashboard({
     const pendingUploadId = options?.pendingUploadId;
     const queueContext = options?.queueContext;
     const opToken = queueContext?.itemToken || `single_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const uploadOperationId =
+      pendingUploadId ||
+      (queueContext ? uploadOperationIdsRef.current.get(queueContext.itemToken) : undefined) ||
+      uploadOperationIdsByFileRef.current.get(file) ||
+      crypto.randomUUID();
+    if (queueContext) {
+      uploadOperationIdsRef.current.set(queueContext.itemToken, uploadOperationId);
+    }
+    uploadOperationIdsByFileRef.current.set(file, uploadOperationId);
     if (!workspaceRef.current) {
       if (pendingUploadId) processingPendingUploadIdsRef.current.delete(pendingUploadId);
       showToast('Hãy kết nối Google Drive trước khi tải tài liệu.', 'error');
@@ -6218,15 +6342,11 @@ export function HealthDashboard({
               .map((vaccination) => vaccination.administeredDate),
             preExtractedResult?.extracted.date || '',
           ],
+          uploadOperationId,
         );
-        const existingDriveFiles = await listRawFiles(effectiveMember);
-        const uploadFileName = makeUniqueFileName(
-          proposedFileName,
-          existingDriveFiles.filter((driveFile) => !driveFile.trashed).map((driveFile) => driveFile.name),
-        );
-        const uploadFile = uploadFileName === processedFile.name
+        const uploadFile = proposedFileName === processedFile.name
           ? processedFile
-          : new File([processedFile], uploadFileName, {
+          : new File([processedFile], proposedFileName, {
               type: processedFile.type,
               lastModified: processedFile.lastModified,
             });
@@ -6237,6 +6357,7 @@ export function HealthDashboard({
           `Bắt đầu tải tệp "${uploadFile.name}" (${(uploadFile.size / 1024).toFixed(1)} KB) lên Google Drive của ${effectiveMember.name}...`,
           {
             fileName: uploadFile.name,
+            uploadOperationId,
             originalFileName: processedFile.name,
             size: uploadFile.size,
             memberName: effectiveMember.name,
@@ -6251,7 +6372,7 @@ export function HealthDashboard({
         ) {
           throw new Error('Workspace đã bị gỡ hoặc thay đổi trong khi OCR chạy; tài liệu chưa được tải lên kho cũ.');
         }
-        const uploaded = await uploadRawHealthFile(effectiveMember, uploadFile);
+        const uploaded = await uploadRawHealthFile(effectiveMember, uploadFile, uploadOperationId);
         const uploadMs = uploadTimer();
         digitizationLogger.log(
           'info',
@@ -9713,12 +9834,17 @@ export function HealthDashboard({
                         return (
                           <div
                             key={`${item.event.id}::${item.followUpDate}`}
-                            className="min-w-0 w-full overflow-hidden bg-slate-50/80 px-2.5 py-2 rounded-xl border border-slate-200/60 space-y-0.5 text-xs"
+                            className="min-w-0 w-full overflow-hidden bg-slate-50/80 px-2.5 py-2 rounded-xl border border-slate-200/60 space-y-0.5 text-xs transition-colors hover:border-emerald-300"
                           >
                             <div className="flex items-center justify-between gap-1.5 min-w-0">
-                              <div className="min-w-0 flex-1 truncate font-extrabold text-emerald-700 text-xs leading-tight">
+                              <button
+                                type="button"
+                                onClick={() => handleOpenFollowUpEvent(item.member.id, item.event.id)}
+                                aria-label={`Mở sự kiện tái khám: ${item.event.title}`}
+                                className="min-w-0 flex-1 truncate text-left font-extrabold text-emerald-700 text-xs leading-tight hover:text-emerald-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 rounded"
+                              >
                                 {formatFollowUpConditions(item.event.diagnoses, item.event.title, 2)}
-                              </div>
+                              </button>
                               <button
                                 type="button"
                                 onClick={() => handleDismissFollowUp(item.event.id, item.followUpDate)}
@@ -9729,9 +9855,13 @@ export function HealthDashboard({
                                 <X className="w-3.5 h-3.5" />
                               </button>
                             </div>
-                            <div className="min-w-0 truncate text-[11px] text-slate-600 tabular-nums leading-tight">
+                            <button
+                              type="button"
+                              onClick={() => handleOpenFollowUpEvent(item.member.id, item.event.id)}
+                              className="block w-full min-w-0 truncate text-left text-[11px] text-slate-600 tabular-nums leading-tight hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 rounded"
+                            >
                               {metaParts.join(' · ')}
-                            </div>
+                            </button>
                           </div>
                         );
                       })}
@@ -10149,7 +10279,12 @@ export function HealthDashboard({
                       return (
                         <div
                           key={event.id}
-                          className="bg-white border border-slate-200/80 rounded-2xl p-4 sm:p-5 shadow-xs hover:border-emerald-300 transition-all space-y-3"
+                          id={`health-event-${event.id}`}
+                          className={`scroll-mt-24 bg-white border rounded-2xl p-4 sm:p-5 shadow-xs transition-all space-y-3 ${
+                            highlightedTimelineEventId === event.id
+                              ? 'border-emerald-400 ring-2 ring-emerald-300 shadow-md'
+                              : 'border-slate-200/80 hover:border-emerald-300'
+                          }`}
                         >
                           {/* Event Header Top Bar */}
                           <div className="flex items-center justify-between gap-2.5 w-full border-b border-slate-100 pb-2.5">
@@ -10988,13 +11123,17 @@ export function HealthDashboard({
                           }`}
                         >
                           <div
-                            className={`break-words rounded-2xl px-3.5 py-2.5 text-[13px] leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere] ${
+                            className={`break-words rounded-2xl px-3.5 py-2.5 text-[13px] leading-relaxed whitespace-normal [overflow-wrap:anywhere] ${
                               msg.role === 'user'
                                 ? 'rounded-br-md bg-emerald-600 text-white'
                                 : 'rounded-bl-md border border-slate-200/70 bg-slate-50 text-slate-800'
                             }`}
                           >
-                            {renderAssistantMessage(msg.text, (url) => void openAssistantExternalUrl(url))}
+                            {renderAssistantMessage(
+                              msg.text,
+                              (url) => void openAssistantExternalUrl(url),
+                              msg.role === 'assistant',
+                            )}
                           </div>
                           {msg.role === 'assistant' && Boolean(msg.citations?.length) && (
                             <div className="mt-1.5 flex flex-wrap gap-1.5 px-1">

@@ -13,6 +13,7 @@ import {
   stampHealthWorkspaceFolder,
   syncHealthWorkspaceMemberAssignments,
   trashOrUnlinkDriveFile,
+  uploadRawHealthFile,
   updateDriveFamilyMember,
 } from './healthDriveService';
 import { createHealthProfile } from './healthProfile';
@@ -61,6 +62,87 @@ describe('resolveSingleFamilyManifestFile', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  describe('uploadRawHealthFile', () => {
+    const originalFetch = globalThis.fetch;
+    const member = {
+      id: 'member-upload',
+      name: 'Family member',
+      driveFolderId: 'raw-member-upload',
+      profileFileId: 'profile-upload',
+    };
+    const operationId = 'aabbccdd-1122-3344-5566-77889900aabb';
+
+    afterEach(() => {
+      globalThis.fetch = originalFetch;
+    });
+
+    it('reuses the existing Drive file for a retried upload operation', async () => {
+      const existing = {
+        id: 'drive-file-existing',
+        name: 'ket-qua-210926-aabbccdd11223344.pdf',
+        mimeType: 'application/pdf',
+        createdTime: '2026-09-21T10:00:00.000Z',
+        appProperties: { upload_operation_id: operationId.replace(/-/g, '') },
+      };
+      globalThis.fetch = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ files: [existing] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+
+      await expect(uploadRawHealthFile(
+        member,
+        new File(['pdf data'], existing.name, { type: 'application/pdf' }),
+        operationId,
+      )).resolves.toEqual(existing);
+
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+      expect(String(vi.mocked(globalThis.fetch).mock.calls[0][0])).toContain('appProperties');
+      expect(String(vi.mocked(globalThis.fetch).mock.calls[0][0])).toContain('upload_operation_id');
+    });
+
+    it('stores the upload operation ID on newly created Drive files', async () => {
+      let uploadMetadata: Record<string, unknown> | undefined;
+      globalThis.fetch = vi.fn(async (input, init) => {
+        const url = String(input);
+        if (url.startsWith('https://www.googleapis.com/drive/v3/files?')) {
+          return new Response(JSON.stringify({ files: [] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.startsWith('https://www.googleapis.com/upload/drive/v3/files?')) {
+          const body = await (init?.body as Blob).text();
+          const metadata = body.match(/Content-Type: application\/json; charset=UTF-8\r\n\r\n([\s\S]*?)\r\n--/);
+          uploadMetadata = metadata ? JSON.parse(metadata[1]) as Record<string, unknown> : undefined;
+          return new Response(JSON.stringify({
+            id: 'drive-file-created',
+            name: 'ket-qua-210926-aabbccdd11223344.pdf',
+            mimeType: 'application/pdf',
+            createdTime: '2026-09-21T10:00:00.000Z',
+          }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        throw new Error(`Unexpected Drive request: ${url}`);
+      });
+
+      const uploaded = await uploadRawHealthFile(
+        member,
+        new File(['pdf data'], 'ket-qua-210926-aabbccdd11223344.pdf', { type: 'application/pdf' }),
+        operationId,
+      );
+
+      expect(uploaded.id).toBe('drive-file-created');
+      expect(uploadMetadata?.appProperties).toEqual({
+        app: 'com.suckhoegiadinh.app',
+        upload_operation_id: operationId.replace(/-/g, ''),
+      });
+    });
   });
 
   describe('deleteDriveFile', () => {

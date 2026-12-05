@@ -53,7 +53,6 @@ export function GoogleCalendarSyncModal({
   const [isApiDisabled, setIsApiDisabled] = useState(false);
   const [apiActivationUrl, setApiActivationUrl] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [removeStaleEvents, setRemoveStaleEvents] = useState(false);
 
   const handleClose = useCallback(() => {
     if (isSyncing || isAuthorizing) return;
@@ -69,7 +68,6 @@ export function GoogleCalendarSyncModal({
     setNeedsCalendarPermission(false);
     setIsApiDisabled(false);
     setApiActivationUrl(null);
-    setRemoveStaleEvents(false);
     try {
       const nextPlan = await previewPrimaryCalendarSync(members, profiles, activeEmail);
       onApiAvailabilityChange?.(true);
@@ -99,7 +97,6 @@ export function GoogleCalendarSyncModal({
       setNeedsCalendarPermission(false);
       setIsApiDisabled(false);
       setApiActivationUrl(null);
-      setRemoveStaleEvents(false);
       return;
     }
     void loadPreview();
@@ -144,7 +141,7 @@ export function GoogleCalendarSyncModal({
     setIsSyncing(true);
     setErrorMessage(null);
     try {
-      const result = await executePrimaryCalendarSync(plan, { removeStaleEvents });
+      const result = await executePrimaryCalendarSync(plan, { removeStaleEvents: true });
       if (result.failed > 0 && result.created === 0 && result.updated === 0 && result.deleted === 0) {
         setErrorMessage(result.errors[0] || 'Không thể đồng bộ lịch tái khám.');
         return;
@@ -186,7 +183,7 @@ export function GoogleCalendarSyncModal({
   };
 
   const pendingChangeCount = plan
-    ? plan.toCreate.length + plan.toUpdate.length + (removeStaleEvents ? plan.staleEvents.length : 0)
+    ? plan.toCreate.length + plan.toUpdate.length + plan.staleEvents.length
     : 0;
   const totalFutureItems = plan
     ? plan.toCreate.length + plan.toUpdate.length + plan.unchanged.length
@@ -460,23 +457,22 @@ export function GoogleCalendarSyncModal({
                   )}
 
                   {plan.staleEvents.length > 0 && (
-                    <label className="flex items-start gap-2.5 rounded-xl border border-rose-200/80 bg-rose-50/50 p-3 cursor-pointer text-xs">
-                      <input
-                        type="checkbox"
-                        checked={removeStaleEvents}
-                        onChange={(e) => setRemoveStaleEvents(e.target.checked)}
-                        className="mt-0.5 rounded border-rose-300 text-rose-600 focus:ring-rose-500"
-                      />
+                    <div className="flex items-start gap-2.5 rounded-xl border border-rose-200/80 bg-rose-50/50 p-3 text-xs">
+                      <Trash2 className="w-3.5 h-3.5 shrink-0 mt-0.5 text-rose-700" />
                       <div className="min-w-0 space-y-0.5">
                         <span className="font-bold text-rose-900 flex items-center gap-1">
-                          <Trash2 className="w-3.5 h-3.5 shrink-0" />
-                          <span>Gỡ {plan.staleEvents.length} lịch hẹn cũ không còn trên hồ sơ</span>
+                          <span>Sẽ gỡ {plan.staleEvents.length} lịch do ứng dụng tạo nhưng không còn trên hồ sơ</span>
                         </span>
-                        <p className="text-[11px] text-rose-800 truncate">
-                          {plan.staleEvents.map((s) => `${s.summary} (${formatDateVN(s.startDate)})`).join(' · ')}
+                        <p className="text-[11px] text-rose-800">
+                          Chỉ xóa lịch có nhãn đồng bộ của ứng dụng; lịch cá nhân khác trong Google Calendar không bị ảnh hưởng.
+                        </p>
+                        <p className="text-[11px] text-rose-800">
+                          {plan.staleEvents.map((s) =>
+                            `${s.summary} (${s.startDate ? formatDateVN(s.startDate) : 'chưa rõ ngày'})`,
+                          ).join(' · ')}
                         </p>
                       </div>
-                    </label>
+                    </div>
                   )}
                 </div>
               )}

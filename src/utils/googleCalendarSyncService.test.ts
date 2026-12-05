@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { FamilyMember, HealthEvent, HealthProfile } from '../types';
+import type { GoogleCalendarEventResource } from './googleCalendarSyncService';
 
 vi.mock('./googleDriveService', () => ({
   getValidGoogleAccessToken: vi.fn(async () => 'mock-google-token'),
@@ -22,6 +23,7 @@ import {
   CalendarApiDisabledError,
   CalendarPermissionError,
   collectFutureFollowUpsForMember,
+  executePrimaryCalendarSync,
   FAMILY_HEALTH_CALENDAR_APP_TAG,
   formatMemberInitials,
   normalizeFollowUpDateISO,
@@ -66,6 +68,10 @@ function makeProfile(member: FamilyMember, timeline: HealthEvent[]): HealthProfi
 }
 
 describe('googleCalendarSyncService', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
   it('normalizes valid ISO and DD/MM/YYYY dates and rejects invalid calendar dates', () => {
     expect(normalizeFollowUpDateISO('2026-12-25')).toBe('2026-12-25');
     expect(normalizeFollowUpDateISO('25/12/2026')).toBe('2026-12-25');
@@ -220,6 +226,119 @@ describe('googleCalendarSyncService', () => {
     expect(plan.toUpdate.map((u) => u.item.event?.id)).toEqual(['ev-changed']);
     expect(plan.toCreate.map((c) => c.event?.id)).toEqual(['ev-new']);
     expect(plan.staleEvents.map((s) => s.calendarEventId)).toEqual(['gcal-stale']);
+  });
+
+  it("removes duplicate active records and obsolete past records but preserves other members' appointments", () => {
+    const member = makeMember('m-1', 'Tuấn', 'tuan@example.com');
+    const otherMember = makeMember('m-2', 'Lan', 'lan@example.com');
+    const collected = collectFutureFollowUpsForMember(
+      [member],
+      {
+        [member.id]: makeProfile(member, [
+          makeEvent({ id: 'ev-current', nextFollowUp: '2026-12-20' }),
+        ]),
+      },
+      'tuan@example.com',
+      new Date('2026-11-16T08:00:00.000Z'),
+    );
+    const activeItem = collected.items[0];
+    const activePayload = buildGoogleCalendarEventPayload(activeItem);
+    const activeCalendarEvent: GoogleCalendarEventResource = {
+      id: 'gcal-active',
+      ...activePayload,
+    };
+
+    const plan = buildCalendarSyncPreviewPlan({
+      signedInEmail: 'tuan@example.com',
+      member,
+      todayIso: collected.todayIso,
+      items: collected.items,
+      existingEvents: [
+        activeCalendarEvent,
+        { ...activeCalendarEvent, id: 'gcal-active-duplicate' },
+        {
+          id: 'gcal-obsolete-past',
+          summary: 'Lịch đã xóa từ lâu',
+          start: { date: '2024-01-02' },
+          extendedProperties: {
+            private: {
+              familyHealthApp: FAMILY_HEALTH_CALENDAR_APP_TAG,
+              appointmentKey: 'followup:deleted-event',
+              memberId: member.id,
+            },
+          },
+        },
+        {
+          id: 'gcal-other-member',
+          summary: 'Lịch của thành viên khác',
+          start: { date: '2024-01-02' },
+          extendedProperties: {
+            private: {
+              familyHealthApp: FAMILY_HEALTH_CALENDAR_APP_TAG,
+              appointmentKey: 'followup:other-member-event',
+              memberId: otherMember.id,
+            },
+          },
+        },
+        {
+          id: 'gcal-personal',
+          summary: 'Lịch cá nhân không do ứng dụng tạo',
+          start: { date: '2024-01-02' },
+          extendedProperties: {
+            private: { appointmentKey: 'followup:personal-event' },
+          },
+        },
+      ],
+    });
+
+    expect(plan.unchanged.map((item) => item.calendarEventId)).toEqual(['gcal-active']);
+    expect(plan.staleEvents.map((item) => item.calendarEventId).sort()).toEqual([
+      'gcal-active-duplicate',
+      'gcal-obsolete-past',
+    ]);
+  });
+
+  it('does not delete stale Calendar records when a replacement event failed to save', async () => {
+    const member = makeMember('m-1', 'Tuấn', 'tuan@example.com');
+    const collected = collectFutureFollowUpsForMember(
+      [member],
+      {
+        [member.id]: makeProfile(member, [
+          makeEvent({ id: 'ev-current', nextFollowUp: '2026-12-20' }),
+        ]),
+      },
+      'tuan@example.com',
+      new Date('2026-11-16T08:00:00.000Z'),
+    );
+    const plan = buildCalendarSyncPreviewPlan({
+      signedInEmail: 'tuan@example.com',
+      member,
+      todayIso: collected.todayIso,
+      items: collected.items,
+      existingEvents: [{
+        id: 'gcal-obsolete',
+        summary: 'Lịch cũ',
+        start: { date: '2024-01-02' },
+        extendedProperties: {
+          private: {
+            familyHealthApp: FAMILY_HEALTH_CALENDAR_APP_TAG,
+            appointmentKey: 'followup:deleted-event',
+            memberId: member.id,
+          },
+        },
+      }],
+    });
+    const requests: Request[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      requests.push(new Request(input, init));
+      return new Response(JSON.stringify({ error: { message: 'temporary failure' } }), { status: 500 });
+    }));
+
+    const result = await executePrimaryCalendarSync(plan);
+
+    expect(result.failed).toBe(1);
+    expect(requests.some((request) => request.method === 'DELETE')).toBe(false);
+    expect(result.errors.some((message) => message.includes('Giữ lại lịch cũ'))).toBe(true);
   });
 
   describe('API error classification', () => {

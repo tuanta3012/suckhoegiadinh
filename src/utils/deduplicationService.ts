@@ -1982,9 +1982,16 @@ export function mergeHealthEvents(
     primary.type !== 'comprehensive_exam' &&
     primary.type !== 'discharge',
   );
-  const resolvedType: HealthEvent['type'] = mergedSameDaySameFacilityMultiSpecialist
-    ? 'comprehensive_exam'
-    : primary.type || secondary.type;
+  const manuallyTypedEvent = primary.typeManuallySet
+    ? primary
+    : secondary.typeManuallySet
+      ? secondary
+      : undefined;
+  const resolvedType: HealthEvent['type'] = manuallyTypedEvent
+    ? manuallyTypedEvent.type
+    : mergedSameDaySameFacilityMultiSpecialist
+      ? 'comprehensive_exam'
+      : primary.type || secondary.type;
   const resolvedTitle = mergedSameDaySameFacilityMultiSpecialist
     ? 'Hồ sơ khám tổng quát'
     : primary.title || secondary.title;
@@ -2040,6 +2047,7 @@ export function mergeHealthEvents(
     documentIssuedDate: primary.documentIssuedDate || secondary.documentIssuedDate,
     date: primary.date || secondary.date,
     type: resolvedType,
+    ...(manuallyTypedEvent ? { typeManuallySet: true } : {}),
     facility: pickBetterFacility(primary.facility, secondary.facility),
     doctorName: pickBetterDoctorName(primary.doctorName, secondary.doctorName),
     ...(mergedPatientInfo ? { patientInfo: mergedPatientInfo } : {}),

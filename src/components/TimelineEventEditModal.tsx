@@ -273,6 +273,7 @@ export function TimelineEventEditModal({
   const [title, setTitle] = useState(event.title || '');
   const [date, setDate] = useState(toIsoDateValue(event.date));
   const [type, setType] = useState<HealthEvent['type']>(event.type);
+  const [typeManuallySet, setTypeManuallySet] = useState(Boolean(event.typeManuallySet));
   const [facility, setFacility] = useState(event.facility || '');
   const [doctorName, setDoctorName] = useState(event.doctorName || '');
 
@@ -551,6 +552,7 @@ export function TimelineEventEditModal({
       title: trimmedTitle,
       date: date.trim(),
       type,
+      ...(typeManuallySet ? { typeManuallySet: true } : {}),
       facility: facility.trim() || undefined,
       doctorName: doctorName.trim() || undefined,
       patientName: trimmedPatientName,
@@ -763,7 +765,10 @@ export function TimelineEventEditModal({
               Loại
               <select
                 value={type}
-                onChange={(e) => setType(e.target.value as HealthEvent['type'])}
+                onChange={(e) => {
+                  setType(e.target.value as HealthEvent['type']);
+                  setTypeManuallySet(true);
+                }}
                 className="mt-1 w-full rounded-xl border border-slate-200 px-2.5 py-2 font-normal text-slate-900 bg-white text-xs focus:border-emerald-500 focus:outline-none"
               >
                 {eventTypeOptions.map((item) => (
