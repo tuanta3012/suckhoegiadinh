@@ -54,19 +54,42 @@ export function hasCompleteDocumentPageCoverage(
 }
 
 function normalizeText(text: string): string {
-  return text
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/đ/g, 'd')
-    .replace(/Đ/g, 'D')
-    .toLowerCase()
+  return normalizeEvidenceText(text)
     .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .trim()
     .replace(/\s+/g, ' ');
 }
 
+function normalizeEvidenceText(text: string): string {
+  return text
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
+    .toLowerCase();
+}
+
 function getWords(pages: string[]): string[] {
   return pages.flatMap((page) => normalizeText(page).split(' ').filter(Boolean));
+}
+
+function getEvidenceTokens(pages: string[]): Set<string> {
+  const tokens = new Set<string>();
+  for (const page of pages) {
+    const matches = normalizeEvidenceText(page).match(/[\p{L}\p{N}]+(?:[.,][\p{N}]+)*/gu) || [];
+    for (const token of matches) {
+      tokens.add(token.replace(',', '.'));
+    }
+  }
+  return tokens;
+}
+
+function hasCompleteEvidenceTokenCoverage(candidatePages: string[], containerPages: string[]): boolean {
+  const containerTokens = getEvidenceTokens(containerPages);
+  for (const token of getEvidenceTokens(candidatePages)) {
+    if (!containerTokens.has(token)) return false;
+  }
+  return true;
 }
 
 function getShingles(words: string[]): Set<string> {
@@ -116,7 +139,8 @@ export function isDocumentSafelyContained(
 
   return (
     documentCoverage(candidate.pages, container.pages) >= SAFE_DELETION_COVERAGE_THRESHOLD &&
-    candidate.pages.every((page) => isPageCovered(page, container.pages))
+    candidate.pages.every((page) => isPageCovered(page, container.pages)) &&
+    hasCompleteEvidenceTokenCoverage(candidate.pages, container.pages)
   );
 }
 

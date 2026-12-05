@@ -199,9 +199,11 @@ import { GoogleCalendarSyncModal } from './GoogleCalendarSyncModal';
 import {
   computeFileFingerprint,
   consolidateTimelineEvents,
+  areSourceEventsSafelyContained,
   detectDuplicateFile,
   detectCrossMemberDuplicateFile,
   detectDuplicateEvent,
+  isStructuredEventSafelyContained,
   cleanAndDeduplicateEventData,
   mergeHealthEvents,
   preserveOrganizedEventClinicalData,
@@ -7215,6 +7217,19 @@ export function HealthDashboard({
         redundant = existing;
       }
 
+      const existingContainsIncoming =
+        containmentRelation === 'left_contains_right' ||
+        containmentRelation === 'equivalent';
+      const incomingContainsExisting =
+        containmentRelation === 'right_contains_left' ||
+        containmentRelation === 'equivalent';
+      if (
+        (existingContainsIncoming &&
+          !areSourceEventsSafelyContained(profile.timeline, incoming.driveFileId, existing.driveFileId)) ||
+        (incomingContainsExisting &&
+          !areSourceEventsSafelyContained(profile.timeline, existing.driveFileId, incoming.driveFileId))
+      ) continue;
+
       const linkedEvents = profile.timeline.filter((event) =>
         event.sourceFileId === redundant.driveFileId ||
         event.additionalSources?.some((source) => source.driveFileId === redundant.driveFileId),
@@ -7520,17 +7535,30 @@ export function HealthDashboard({
             existingIndex,
             incomingIndex,
           );
+          const existingEvents = profile.timeline.filter((event) =>
+            event.sourceFileId === source.driveFileId ||
+            event.additionalSources?.some((item) => item.driveFileId === source.driveFileId),
+          );
+          const eventEvidenceMatches = (candidateEvent: Partial<HealthEvent>) =>
+            existingEvents.some((existingEvent) =>
+              isStructuredEventSafelyContained(candidateEvent, existingEvent),
+            );
           if (
             comparison.relation === 'equivalent' &&
             isDocumentSafelyContained(incomingIndex, existingIndex) &&
-            isDocumentSafelyContained(existingIndex, incomingIndex)
+            isDocumentSafelyContained(existingIndex, incomingIndex) &&
+            eventEvidenceMatches(result.extracted) &&
+            existingEvents.some((existingEvent) =>
+              isStructuredEventSafelyContained(existingEvent, result.extracted),
+            )
           ) {
             matched = true;
             score = Math.min(comparison.leftCoverage, comparison.rightCoverage);
             relation = 'equivalent';
           } else if (
             comparison.relation === 'left_contains_right' &&
-            isDocumentSafelyContained(incomingIndex, existingIndex)
+            isDocumentSafelyContained(incomingIndex, existingIndex) &&
+            eventEvidenceMatches(result.extracted)
           ) {
             matched = true;
             score = comparison.rightCoverage;

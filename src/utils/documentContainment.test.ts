@@ -50,6 +50,28 @@ describe('document containment', () => {
     expect(isDocumentSafelyContained({ pages: [], complete: false }, contained)).toBe(false);
   });
 
+  it('rejects cleanup when shared report boilerplate hides different test results', () => {
+    const sharedBoilerplate = Array.from({ length: 1500 }, (_, index) => `recordfield${index}`).join(' ');
+    const reportA = `${sharedBoilerplate}Ngày lấy mẫu 14/06/2026. Uric acid 350 umol/L Creatinin 78 umol/L eGFR 95.`;
+    const reportB = `${sharedBoilerplate}Ngày lấy mẫu 10/08/2026. Uric acid 317 umol/L TSH 2.4 FT4 1.2 FT3 3.8.`;
+    const comparison = compareDocumentContainment(
+      createDocumentContentIndex([reportA]),
+      createDocumentContentIndex([reportB]),
+    );
+
+    expect(comparison.leftCoverage).toBeGreaterThanOrEqual(0.98);
+    expect(comparison.rightCoverage).toBeGreaterThanOrEqual(0.98);
+    expect(comparison.relation).toBe('equivalent');
+    expect(isDocumentSafelyContained(
+      createDocumentContentIndex([reportA]),
+      createDocumentContentIndex([reportB]),
+    )).toBe(false);
+    expect(isDocumentSafelyContained(
+      createDocumentContentIndex([reportB]),
+      createDocumentContentIndex([reportA]),
+    )).toBe(false);
+  });
+
   it('rejects indexes whose OCR page counts do not cover the whole source', () => {
     const onePageIndex = createDocumentContentIndex([pageA]);
 

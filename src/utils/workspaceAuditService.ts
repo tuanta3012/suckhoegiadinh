@@ -7,7 +7,7 @@ import {
   summarizeTimeline,
   upsertDeletionTombstones,
 } from './healthProfile';
-import { consolidateTimelineEvents } from './deduplicationService';
+import { areSourceEventsSafelyContained, consolidateTimelineEvents } from './deduplicationService';
 import {
   compareDocumentContainment,
   createDocumentContentIndex,
@@ -64,6 +64,60 @@ function applyTimelineConsolidationWithTombstones(
       updatedAt: now,
     },
   };
+}
+
+function areSourceDocumentsSafelyContained(
+  timeline: HealthProfile['timeline'],
+  candidateSource: HealthProfile['sources'][number],
+  containerSource: HealthProfile['sources'][number],
+): boolean {
+  const candidateHashes = [candidateSource.fileHash, candidateSource.originalFileHash]
+    .map((hash) => hash?.trim().toLowerCase())
+    .filter((hash): hash is string => Boolean(hash && /^[a-f0-9]{64}$/.test(hash)));
+  const containerHashes = [containerSource.fileHash, containerSource.originalFileHash]
+    .map((hash) => hash?.trim().toLowerCase())
+    .filter((hash): hash is string => Boolean(hash && /^[a-f0-9]{64}$/.test(hash)));
+  if (candidateHashes.some((hash) => containerHashes.includes(hash))) return true;
+
+  const candidateIndex = createDocumentContentIndex(candidateSource.contentIndexPages);
+  candidateIndex.complete = Boolean(
+    candidateSource.contentIndexComplete &&
+    hasCompleteDocumentPageCoverage(candidateIndex, candidateSource.totalPages, candidateSource.processedPages),
+  );
+  const containerIndex = createDocumentContentIndex(containerSource.contentIndexPages);
+  containerIndex.complete = Boolean(
+    containerSource.contentIndexComplete &&
+    hasCompleteDocumentPageCoverage(containerIndex, containerSource.totalPages, containerSource.processedPages),
+  );
+  if (!candidateIndex.complete || !containerIndex.complete) return false;
+
+  const comparison = compareDocumentContainment(candidateIndex, containerIndex);
+  if (
+    comparison.relation === 'right_contains_left' &&
+    isDocumentSafelyContained(candidateIndex, containerIndex)
+  ) {
+    return areSourceEventsSafelyContained(
+      timeline,
+      candidateSource.driveFileId,
+      containerSource.driveFileId,
+    );
+  }
+  if (
+    comparison.relation === 'equivalent' &&
+    isDocumentSafelyContained(candidateIndex, containerIndex) &&
+    isDocumentSafelyContained(containerIndex, candidateIndex)
+  ) {
+    return areSourceEventsSafelyContained(
+      timeline,
+      candidateSource.driveFileId,
+      containerSource.driveFileId,
+    ) && areSourceEventsSafelyContained(
+      timeline,
+      containerSource.driveFileId,
+      candidateSource.driveFileId,
+    );
+  }
+  return false;
 }
 
 export async function cleanupWorkspaceDuplicates(
@@ -410,6 +464,14 @@ export async function cleanupWorkspaceDuplicates(
           );
           continue;
         }
+        if (!areSourceDocumentsSafelyContained(profile.timeline, redundant, canonical)) {
+          cleanupBlockedIds.add(redundant.driveFileId);
+          errors++;
+          console.warn(
+            `[Cleanup Raw] Tài liệu ${redundant.driveFileId} không còn đủ bằng chứng nhiều lớp để dọn; giữ nguyên bản gốc.`,
+          );
+          continue;
+        }
 
         let cleanupOutcome: TrashDriveFileOutcome = 'trashed';
         let rawDeletionCompleted = false;
@@ -503,7 +565,8 @@ export async function cleanupWorkspaceDuplicates(
           const rightHashes = [rightSource.fileHash, rightSource.originalFileHash]
             .map((hash) => hash?.trim().toLowerCase())
             .filter((hash): hash is string => Boolean(hash && /^[a-f0-9]{64}$/.test(hash)));
-          if (leftHashes.some((hash) => rightHashes.includes(hash))) {
+          const exactHashMatch = leftHashes.some((hash) => rightHashes.includes(hash));
+          if (exactHashMatch) {
             containmentRelation = 'equivalent';
           } else {
             const leftIndex = createDocumentContentIndex(leftSource.contentIndexPages);
@@ -551,6 +614,11 @@ export async function cleanupWorkspaceDuplicates(
             canonical = rightSource;
             redundant = leftSource;
           }
+
+          if (
+            !exactHashMatch &&
+            !areSourceDocumentsSafelyContained(profile.timeline, redundant, canonical)
+          ) continue;
 
           const now = new Date().toISOString();
           const disposition = (containmentRelation === 'equivalent' ? 'duplicate' : 'included') as 'duplicate' | 'included';

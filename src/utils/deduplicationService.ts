@@ -2214,6 +2214,119 @@ export function compareStructuredEventContainment(
   return 'none';
 }
 
+function collectStrictEventClinicalItems(event: Partial<HealthEvent>): Set<string> {
+  const items = new Set<string>();
+  for (const diagnosis of event.diagnoses || []) {
+    const signature = buildDiagnosisSignature(diagnosis);
+    const key = signature.icd || signature.canonical || signature.norm;
+    if (key) items.add(`diagnosis:${removeVietnameseAccents(key).toLowerCase()}`);
+  }
+  for (const metric of event.metrics || []) {
+    const key = resolveCanonicalMetricKey(metric);
+    if (!key || metric.value === undefined || metric.value === null) continue;
+    const value = typeof metric.value === 'number'
+      ? String(metric.value)
+      : removeVietnameseAccents(normalizeMedicalText(metric.value)).replace(/,/g, '.');
+    const unit = removeVietnameseAccents(normalizeMedicalText(metric.unit || ''));
+    items.add(`metric:${key}:${value}:${unit}`);
+  }
+  for (const medication of event.medications || []) {
+    const name = canonicalizeMedicationKey(medication.name) ||
+      normalizeMedicationName(medication.name) ||
+      normalizeMedicalText(medication.name);
+    if (!name) continue;
+    items.add(`medication:${name}`);
+    for (const [field, value] of [
+      ['dosage', medication.dosage],
+      ['quantity', medication.quantity],
+      ['frequency', medication.frequency],
+      ['timing', medication.timing],
+      ['duration', medication.duration],
+      ['instructions', medication.instructions],
+    ] as const) {
+      const detail = removeVietnameseAccents(normalizeMedicalText(value || ''));
+      if (detail) items.add(`medication-detail:${name}:${field}:${detail}`);
+    }
+  }
+  for (const imaging of event.imagingResults || []) {
+    const modality = normalizeModalityKey(imaging.modality);
+    const findings = removeVietnameseAccents(normalizeMedicalText(imaging.findings || ''));
+    const conclusion = removeVietnameseAccents(normalizeMedicalText(imaging.conclusion || ''));
+    if (modality || findings || conclusion) items.add(`imaging:${modality}:${findings}:${conclusion}`);
+  }
+  return items;
+}
+
+function getNormalizedTitleTokens(title?: string): Set<string> {
+  const normalizedTitle = removeVietnameseAccents(normalizeMedicalText(title || ''));
+  return new Set(normalizedTitle.split(/\s+/).filter(Boolean));
+}
+
+export function isStructuredEventSafelyContained(
+  candidate: Partial<HealthEvent>,
+  container: Partial<HealthEvent>,
+): boolean {
+  if (!candidate.date || !container.date || getIsoDateDayDiff(candidate.date, container.date) !== 0) {
+    return false;
+  }
+  if (
+    candidate.documentIssuedDate !== container.documentIssuedDate &&
+    (candidate.documentIssuedDate || container.documentIssuedDate)
+  ) {
+    return false;
+  }
+  if (
+    candidate.patientBirthDate !== container.patientBirthDate &&
+    (candidate.patientBirthDate || container.patientBirthDate)
+  ) {
+    return false;
+  }
+  if (
+    candidate.patientName &&
+    container.patientName &&
+    removeVietnameseAccents(normalizeMedicalText(candidate.patientName)) !==
+      removeVietnameseAccents(normalizeMedicalText(container.patientName))
+  ) {
+    return false;
+  }
+
+  const candidateTitle = getNormalizedTitleTokens(candidate.title);
+  const containerTitle = getNormalizedTitleTokens(container.title);
+  if (candidateTitle.size === 0 || containerTitle.size === 0) return false;
+  for (const token of candidateTitle) {
+    if (!containerTitle.has(token)) return false;
+  }
+
+  if (candidate.type && container.type && candidate.type !== container.type) {
+    if (collectStrictEventClinicalItems(candidate).size === 0) return false;
+  }
+
+  const candidateItems = collectStrictEventClinicalItems(candidate);
+  const containerItems = collectStrictEventClinicalItems(container);
+  for (const item of candidateItems) {
+    if (!containerItems.has(item)) return false;
+  }
+  return true;
+}
+
+export function areSourceEventsSafelyContained(
+  timeline: HealthEvent[],
+  candidateSourceId: string,
+  containerSourceId: string,
+): boolean {
+  const eventsForSource = (sourceId: string) => timeline.filter((event) =>
+    event.sourceFileId === sourceId ||
+    event.additionalSources?.some((source) => source.driveFileId === sourceId),
+  );
+  const candidateEvents = eventsForSource(candidateSourceId);
+  const containerEvents = eventsForSource(containerSourceId);
+  return candidateEvents.length > 0 &&
+    containerEvents.length > 0 &&
+    candidateEvents.every((candidate) =>
+      containerEvents.some((container) => isStructuredEventSafelyContained(candidate, container)),
+    );
+}
+
 export function consolidateTimelineEvents(timeline: HealthEvent[]): {
   timeline: HealthEvent[];
   mergedCount: number;

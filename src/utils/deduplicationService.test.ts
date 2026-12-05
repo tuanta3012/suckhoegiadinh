@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   areDoctorsCompatible,
   cleanAndDeduplicateEventData,
+  isStructuredEventSafelyContained,
   compareStructuredEventContainment,
   consolidateTimelineEvents,
   detectDuplicateEvent,
@@ -564,6 +565,55 @@ describe('Deduplication Service', () => {
       expect(compareStructuredEventContainment(fullCheckup, labSubset)).toBe('left_contains_right');
       expect(compareStructuredEventContainment(labSubset, { ...labSubset })).toBe('equivalent');
       expect(compareStructuredEventContainment(labSubset, { ...fullCheckup, date: '2026-08-11' })).toBe('none');
+    });
+
+    it('requires matching title, event date, diagnoses, and metric results for safe containment', () => {
+      const candidate: Partial<HealthEvent> = {
+        type: 'test_result',
+        title: 'Kết quả xét nghiệm máu',
+        date: '2026-06-14',
+        patientName: 'Nguyễn Văn An',
+        patientBirthDate: '1980-01-01',
+        diagnoses: ['Thiếu máu'],
+        metrics: [{ name: 'Creatinin', standardKey: 'CREATININ', value: 78, unit: 'µmol/L' }],
+        medications: [{ name: 'Vitamin D', dosage: '1000 IU', frequency: '1 lần mỗi ngày' }],
+      };
+      const container: Partial<HealthEvent> = {
+        type: 'comprehensive_exam',
+        title: 'Hồ sơ kết quả xét nghiệm máu tổng quát',
+        date: '2026-06-14',
+        patientName: 'Nguyễn Văn An',
+        patientBirthDate: '1980-01-01',
+        diagnoses: ['Thiếu máu', 'Rối loạn lipid máu'],
+        metrics: [
+          { name: 'Creatinin', standardKey: 'CREATININ', value: 78, unit: 'µmol/L' },
+          { name: 'Glucose', standardKey: 'GLUCOSE', value: 5.2, unit: 'mmol/L' },
+        ],
+        medications: [{ name: 'Vitamin D', dosage: '1000 IU', frequency: '1 lần mỗi ngày', quantity: '30 viên' }],
+      };
+
+      expect(isStructuredEventSafelyContained(candidate, container)).toBe(true);
+      expect(isStructuredEventSafelyContained(candidate, { ...container, date: '2026-06-15' })).toBe(false);
+      expect(isStructuredEventSafelyContained(candidate, {
+        ...container,
+        metrics: [{ name: 'Creatinin', standardKey: 'CREATININ', value: 79, unit: 'µmol/L' }],
+      })).toBe(false);
+      expect(isStructuredEventSafelyContained(candidate, {
+        ...container,
+        diagnoses: ['Rối loạn lipid máu'],
+      })).toBe(false);
+      expect(isStructuredEventSafelyContained(candidate, {
+        ...container,
+        medications: [{ name: 'Vitamin D', dosage: '500 IU', frequency: '1 lần mỗi ngày' }],
+      })).toBe(false);
+      expect(isStructuredEventSafelyContained(candidate, {
+        ...container,
+        patientBirthDate: '1981-01-01',
+      })).toBe(false);
+      expect(isStructuredEventSafelyContained(candidate, {
+        ...container,
+        title: 'Hồ sơ tổng quát',
+      })).toBe(false);
     });
 
     it('deduplicates canonical metric variants like urine PRO across different naming styles', () => {
