@@ -97,6 +97,49 @@ export function isRecognizablePatientName(value?: string): value is string {
   return /[a-z]{2,}/.test(normalized);
 }
 
+export const OCR_BUFFER_MEMBER_NAME = 'Hồ sơ đệm OCR';
+
+const OCR_BUFFER_MEMBER_NAMES = new Set([
+  'ho so dem ocr',
+  'ho so cho phan loai',
+  'thanh vien moi',
+  'gia dinh',
+  'cho phan loai',
+]);
+
+export function isOcrBufferMemberName(name?: string): boolean {
+  const normalized = normalizeVietnamese(name || '');
+  if (!normalized) return false;
+  return (
+    OCR_BUFFER_MEMBER_NAMES.has(normalized) ||
+    normalized.startsWith('ho so dem') ||
+    normalized.startsWith('cho phan loai') ||
+    normalized.includes('thanh vien moi')
+  );
+}
+
+export function isOcrBufferMember(
+  member?: Pick<FamilyMember, 'name' | 'email'> | null,
+): boolean {
+  if (!member) return false;
+  if (member.email && member.email.trim()) return false;
+  return isOcrBufferMemberName(member.name);
+}
+
+export function excludeOcrBufferMembers(members: FamilyMember[]): FamilyMember[] {
+  return members.filter((member) => !isOcrBufferMember(member));
+}
+
+export function findOcrBufferMember(members: FamilyMember[]): FamilyMember | undefined {
+  return (
+    members.find(
+      (member) =>
+        isOcrBufferMember(member) &&
+        normalizeVietnamese(member.name) === normalizeVietnamese(OCR_BUFFER_MEMBER_NAME),
+    ) || members.find((member) => isOcrBufferMember(member))
+  );
+}
+
 export function shouldReuseEmptyOcrPlaceholder(
   isWorkspaceAdmin: boolean,
   placeholderAvailable: boolean,
@@ -329,11 +372,12 @@ export function findProbableDuplicateMembersForInput(
   members: FamilyMember[],
 ): FamilyMember[] {
   if (!isRecognizablePatientName(input.name)) return [];
+  const realMembers = excludeOcrBufferMembers(members);
   const normalizedInputName = normalizePatientName(input.name);
   const inputBirth = normalizeBirthDate(input.birthDate);
   const inputGender = normalizeGender(input.gender);
 
-  return members.filter((member) => {
+  return realMembers.filter((member) => {
     if (input.excludeMemberId && member.id === input.excludeMemberId) return false;
     const memberBirth = normalizeBirthDate(member.birthDate);
     if (!areGendersCompatible(inputGender, member.gender)) return false;
@@ -365,18 +409,19 @@ export function findMemberByOcrPatientName(
     return { candidates: [], probableMatches: [] };
   }
 
+  const realMembers = excludeOcrBufferMembers(members);
   const birthDate = normalizeBirthDate(patientBirthDate);
   const gender = normalizeGender(patientGender);
 
   const probableMatches = findProbableDuplicateMembersForInput(
     { name: patientName, birthDate: patientBirthDate, gender: patientGender },
-    members,
+    realMembers,
   );
 
   // Exact normalized names plus matching day and month are strong evidence
   // when OCR misreads the birth year, but only if the match is unique.
   if (birthDate) {
-    const exactNameMatches = members.filter((member) =>
+    const exactNameMatches = realMembers.filter((member) =>
       normalizeExactPatientName(member.name) === normalizeExactPatientName(patientName) &&
       areGendersCompatible(gender, member.gender),
     );
@@ -434,16 +479,26 @@ export function findMemberByOcrPatientName(
     }
   }
 
-  const fuzzyMatches = members
+  const ocrTokens = normalizeNameTokens(normalizedName);
+  const fuzzyMatches = realMembers
     .map((member) => ({
       member,
       similarity: nameSimilarity(patientName, member.name),
       memberBirth: normalizeBirthDate(member.birthDate),
+      memberTokens: normalizeNameTokens(member.name),
     }))
-    .filter(({ member, similarity, memberBirth }) => {
+    .filter(({ member, similarity, memberBirth, memberTokens }) => {
       if (similarity < 0.72) return false;
       if (!areGendersCompatible(gender, member.gender)) return false;
-      if (!birthDate || !memberBirth) return similarity >= 0.88;
+      if (!birthDate || !memberBirth) {
+        // Without DOB confirmation on both sides, never auto-merge distinct given names (e.g. Bình vs Minh)
+        const ocrLast = ocrTokens[ocrTokens.length - 1];
+        const memberLast = memberTokens[memberTokens.length - 1];
+        if (ocrLast && memberLast && ocrLast !== memberLast) {
+          return false;
+        }
+        return similarity >= 0.88;
+      }
       if (birthDate === memberBirth) return similarity >= 0.72;
       if (birthDate.slice(0, 4) === memberBirth.slice(0, 4)) {
         return similarity >= 0.82;
@@ -462,7 +517,7 @@ export function findMemberByOcrPatientName(
     }
   }
 
-  const nameMatches = members.filter(
+  const nameMatches = realMembers.filter(
     (member) => normalizePatientName(member.name) === normalizedName,
   );
   if (nameMatches.length === 0) {
@@ -536,9 +591,10 @@ export function hasSameNameMemberConflict(
   members: FamilyMember[],
 ): boolean {
   if (!isRecognizablePatientName(patientName)) return false;
+  const realMembers = excludeOcrBufferMembers(members);
   const normalizedName = normalizePatientName(patientName);
   if (!normalizedName) return false;
-  return members.some((member) => normalizePatientName(member.name) === normalizedName);
+  return realMembers.some((member) => normalizePatientName(member.name) === normalizedName);
 }
 
 export function isOcrSubjectMatchedToMember(
@@ -595,11 +651,12 @@ export function findDuplicateFamilyMemberPairs(
   members: FamilyMember[],
   profiles: Record<string, HealthProfile>,
 ): DuplicateMemberPair[] {
+  const realMembers = excludeOcrBufferMembers(members);
   const pairs: DuplicateMemberPair[] = [];
-  for (let i = 0; i < members.length; i++) {
-    for (let j = i + 1; j < members.length; j++) {
-      const a = members[i];
-      const b = members[j];
+  for (let i = 0; i < realMembers.length; i++) {
+    for (let j = i + 1; j < realMembers.length; j++) {
+      const a = realMembers[i];
+      const b = realMembers[j];
       if (!areGendersCompatible(a.gender, b.gender)) continue;
       const birthA = normalizeBirthDate(a.birthDate);
       const birthB = normalizeBirthDate(b.birthDate);

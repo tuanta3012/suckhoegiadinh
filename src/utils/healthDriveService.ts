@@ -49,6 +49,10 @@ const HEALTH_APP_ID = 'com.suckhoegiadinh.app';
 const workspaceAssignmentSyncQueues = new Map<string, Promise<void>>();
 const rawUploadFlights = new Map<string, Promise<DriveFile>>();
 const rawFileNameQueues = new Map<string, Promise<void>>();
+const memberMaterializationFlights = new Map<
+  string,
+  Promise<{ workspace: HealthDriveWorkspace; member: FamilyMember; profile: HealthProfile }>
+>();
 
 export interface SharedAiResources {
   keys: string[];
@@ -242,8 +246,25 @@ function accessToken(): string {
   return getGoogleAccessToken() || '';
 }
 
+export function isLocalFolderId(folderId?: string | null): boolean {
+  return Boolean(folderId && folderId.startsWith('local_folder_'));
+}
+
 function isLocalProfileFileId(fileId: string): boolean {
   return /^(?:local_profile_|profile_local_)/.test(fileId);
+}
+
+function isTransientDriveNetworkError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return /unable to resolve host|failed to fetch|networkerror|load failed|network request failed|timed?\s*out|econnreset|etimedout|socket hang up|connection reset/i.test(
+    error.message,
+  );
+}
+
+function isRetryableDriveHttpStatus(status: number, method?: string): boolean {
+  if (![429, 502, 503, 504].includes(status)) return false;
+  const upperMethod = (method || 'GET').toUpperCase();
+  return upperMethod === 'GET' || upperMethod === 'HEAD' || upperMethod === 'PATCH';
 }
 
 function reportDriveHttpError(response: Response, ignoredErrorStatuses: number[] = []): void {
@@ -314,7 +335,44 @@ async function authenticatedDriveFetch(
   }
   const headers = new Headers(init.headers);
   headers.set('Authorization', `Bearer ${token}`);
-  const response = await performDriveFetch(url, init, headers, nativeJsonResponse, ignoredErrorStatuses);
+  const retryDelaysMs = [600, 1400];
+  let response: Response | undefined;
+  let lastNetworkError: unknown;
+  for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
+    try {
+      const candidate = await performDriveFetch(
+        url,
+        init,
+        headers,
+        nativeJsonResponse,
+        ignoredErrorStatuses,
+      );
+      if (
+        attempt < retryDelaysMs.length &&
+        isRetryableDriveHttpStatus(candidate.status, init.method)
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, retryDelaysMs[attempt]));
+        continue;
+      }
+      response = candidate;
+      break;
+    } catch (error) {
+      lastNetworkError = error;
+      if (
+        attempt >= retryDelaysMs.length ||
+        init.signal?.aborted ||
+        !isTransientDriveNetworkError(error)
+      ) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, retryDelaysMs[attempt]));
+    }
+  }
+  if (!response) {
+    throw lastNetworkError instanceof Error
+      ? lastNetworkError
+      : new Error('Không thể kết nối Google Drive.');
+  }
   if (response.status !== 401) return response;
 
   const refreshedToken = await trySilentRefresh(true);
@@ -1277,6 +1335,179 @@ export async function addDriveFamilyMember(
   return updatedWorkspace;
 }
 
+export async function materializeLocalDriveMember(
+  workspace: HealthDriveWorkspace,
+  localMember: FamilyMember,
+  localProfile?: HealthProfile,
+): Promise<{ workspace: HealthDriveWorkspace; member: FamilyMember; profile: HealthProfile }> {
+  const needsDriveFolder = isLocalFolderId(localMember.driveFolderId);
+  const needsDriveProfile = isLocalProfileFileId(localMember.profileFileId);
+  if (
+    workspace.rootFolderId === LOCAL_WORKSPACE_ID ||
+    (!needsDriveFolder && !needsDriveProfile)
+  ) {
+    return {
+      workspace,
+      member: localMember,
+      profile: localProfile || {
+        schemaVersion: 2,
+        member: localMember,
+        timeline: [],
+        sources: [],
+        summary: { latestDiagnoses: [], latestMetrics: {} },
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+    };
+  }
+
+  const flightKey = `${workspace.rootFolderId}:${localMember.id}`;
+  const existingFlight = memberMaterializationFlights.get(flightKey);
+  if (existingFlight) return existingFlight;
+
+  const runMaterialization = (async () => {
+    // 1. Check latest family.json on Drive first in case this member already exists remotely.
+    const latestRes = await authenticatedDriveFetch(
+      `${DRIVE_API}/files/${encodeURIComponent(workspace.familyFileId)}?alt=media&supportsAllDrives=true`,
+    );
+    if (!latestRes.ok) {
+      throw new Error(`Không thể tải danh sách gia đình trên Drive (HTTP ${latestRes.status}).`);
+    }
+    const latestFamily = await latestRes.json() as HealthFamily;
+    const normalizedLocalName = localMember.name.trim().toLocaleLowerCase('vi-VN');
+    const existingRemoteMember = latestFamily.members.find(
+      (candidate) =>
+        !isLocalFolderId(candidate.driveFolderId) &&
+        !isLocalProfileFileId(candidate.profileFileId) &&
+        (candidate.id === localMember.id ||
+          candidate.name.trim().toLocaleLowerCase('vi-VN') === normalizedLocalName),
+    );
+    if (existingRemoteMember) {
+      const workspaceWithRemote: HealthDriveWorkspace = {
+        ...workspace,
+        family: {
+          ...latestFamily,
+          members: latestFamily.members.map((m) =>
+            m.id === existingRemoteMember.id ? existingRemoteMember : m,
+          ),
+        },
+      };
+      const baseRemoteProfile = parseHealthProfile(
+        await loadHealthProfile(existingRemoteMember.profileFileId),
+        existingRemoteMember,
+      );
+      const mergedProfile = localProfile
+        ? await saveHealthProfile(existingRemoteMember.profileFileId, {
+            ...mergeHealthProfiles(baseRemoteProfile, {
+              ...localProfile,
+              member: existingRemoteMember,
+            }),
+            member: existingRemoteMember,
+            syncPending: false,
+          })
+        : baseRemoteProfile;
+      return {
+        workspace: workspaceWithRemote,
+        member: existingRemoteMember,
+        profile: mergedProfile,
+      };
+    }
+
+    if (!workspace.family.profilesFolderId || !workspace.family.rawFilesFolderId) {
+      throw new Error('Chưa khởi tạo thư mục hồ sơ hoặc tài liệu gốc trên Drive.');
+    }
+
+    const cleanAdminEmail = normalizedEmail(workspace.family.adminEmail);
+    const currentEmail = normalizedEmail(getSignedInGoogleEmail());
+    const memberEmail = normalizedEmail(localMember.email);
+    const isWorkspaceAdmin = Boolean(cleanAdminEmail && currentEmail === cleanAdminEmail);
+    if (memberEmail && isWorkspaceAdmin && memberEmail !== cleanAdminEmail) {
+      await ensureDriveFolderAccess(workspace.rootFolderId, memberEmail, 'EDITOR');
+    }
+
+    const driveFolderId = needsDriveFolder
+      ? (await createFolder(localMember.id, workspace.family.rawFilesFolderId)).id
+      : localMember.driveFolderId;
+
+    let profileFileId = localMember.profileFileId;
+    const now = new Date().toISOString();
+    const baseProfile: HealthProfile = localProfile
+      ? {
+          ...localProfile,
+          schemaVersion: localProfile.schemaVersion || 2,
+          member: { ...localMember, driveFolderId, profileFileId: '' },
+          syncPending: false,
+          updatedAt: now,
+        }
+      : {
+          schemaVersion: 2,
+          member: { ...localMember, driveFolderId, profileFileId: '' },
+          timeline: [],
+          sources: [],
+          summary: { latestDiagnoses: [], latestMetrics: {} },
+          createdAt: now,
+          updatedAt: now,
+        };
+
+    if (needsDriveProfile) {
+      const profileFile = await uploadContent(
+        `${localMember.id}.json`,
+        JSON_MIME,
+        new Blob([JSON.stringify(baseProfile, null, 2)]),
+        workspace.family.profilesFolderId,
+      );
+      profileFileId = profileFile.id;
+    }
+
+    const realMember: FamilyMember = {
+      ...localMember,
+      driveFolderId,
+      profileFileId,
+    };
+    const finalProfile: HealthProfile = {
+      ...baseProfile,
+      member: realMember,
+      syncPending: false,
+    };
+    await replaceContent(
+      profileFileId,
+      `${localMember.id}.json`,
+      JSON_MIME,
+      new Blob([JSON.stringify(finalProfile, null, 2)]),
+    );
+
+    // Strip any local_folder_ stub with the same ID so saveHealthFamily inserts realMember cleanly.
+    const workspaceWithoutStub: HealthDriveWorkspace = {
+      ...workspace,
+      family: {
+        ...workspace.family,
+        members: workspace.family.members.filter((m) => m.id !== localMember.id),
+      },
+    };
+    const updatedWorkspace = await saveHealthFamily(workspaceWithoutStub, {
+      ...workspaceWithoutStub.family,
+      members: [...workspaceWithoutStub.family.members, realMember],
+    });
+    if (isWorkspaceAdmin && memberEmail) {
+      await syncHealthWorkspaceMemberAssignments(updatedWorkspace);
+    }
+    return {
+      workspace: updatedWorkspace,
+      member: realMember,
+      profile: finalProfile,
+    };
+  })();
+
+  memberMaterializationFlights.set(flightKey, runMaterialization);
+  try {
+    return await runMaterialization;
+  } finally {
+    if (memberMaterializationFlights.get(flightKey) === runMaterialization) {
+      memberMaterializationFlights.delete(flightKey);
+    }
+  }
+}
+
 export async function updateDriveFamilyMember(
   workspace: HealthDriveWorkspace,
   memberId: string,
@@ -1828,6 +2059,11 @@ export async function moveDriveFileToMember(
   destinationMember: FamilyMember,
 ): Promise<void> {
   if (fileId.startsWith('local_file_')) return;
+  if (isLocalFolderId(destinationMember.driveFolderId)) {
+    throw new Error(
+      `Thư mục Google Drive của ${destinationMember.name} chưa được khởi tạo (${destinationMember.driveFolderId}).`,
+    );
+  }
   const metadata = await driveRequest<{ parents?: string[] }>(
     `${DRIVE_API}/files/${encodeURIComponent(fileId)}?fields=parents&supportsAllDrives=true`,
   );

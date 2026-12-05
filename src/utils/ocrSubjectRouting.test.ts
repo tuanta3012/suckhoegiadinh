@@ -1,10 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import type { FamilyMember, HealthEvent } from '../types';
 import {
+  OCR_BUFFER_MEMBER_NAME,
+  excludeOcrBufferMembers,
   extractPatientNameFallbackFromText,
   findDuplicateFamilyMemberPairs,
   findMemberByOcrPatientName,
+  findOcrBufferMember,
   hasSameNameMemberConflict,
+  isOcrBufferMember,
   isOcrSubjectMatchedToMember,
   isRecognizablePatientName,
   sanitizeOcrPatientName,
@@ -382,6 +386,46 @@ describe('OCR subject routing', () => {
     expect(sanitizeOcrPatientName(rawHeader2)).toBe('VŨ THỊ TÚ ANH');
     const result2 = findMemberByOcrPatientName(rawHeader2, familyMembers);
     expect(result2.matched?.id).toBe('member-vu-thi-tu-anh');
+  });
+
+  it('never matches new OCR subjects to unrelated existing members or OCR buffer members', () => {
+    const bufferMember: FamilyMember = {
+      id: 'buffer-1',
+      name: OCR_BUFFER_MEMBER_NAME,
+      driveFolderId: 'buf-folder',
+      profileFileId: 'buf-profile',
+    };
+    const existingFamily: FamilyMember[] = [
+      { ...member, id: 'tuan', name: 'Trương Anh Tuấn', birthDate: '1980-12-30', gender: 'male' },
+      { ...member, id: 'minh', name: 'Trương Quang Minh', birthDate: '2007-11-04', gender: 'male' },
+      { ...member, id: 'chi', name: 'Trương Khánh Chi', birthDate: '2012-04-30', gender: 'female' },
+      bufferMember,
+    ];
+
+    expect(isOcrBufferMember(bufferMember)).toBe(true);
+    expect(findOcrBufferMember(existingFamily)?.id).toBe('buffer-1');
+    expect(excludeOcrBufferMembers(existingFamily)).toHaveLength(3);
+
+    const routing = findMemberByOcrPatientName('VŨ THỊ TÚ ANH', existingFamily, '1981-03-15', 'Nữ');
+    expect(routing.matched).toBeUndefined();
+    expect(routing.candidates).toEqual([]);
+    expect(routing.probableMatches).toEqual([]);
+
+    // Buffer member itself must never match even if OCR says "Hồ sơ đệm OCR" or "Thành viên mới"
+    expect(findMemberByOcrPatientName(OCR_BUFFER_MEMBER_NAME, existingFamily).matched).toBeUndefined();
+    expect(hasSameNameMemberConflict(OCR_BUFFER_MEMBER_NAME, existingFamily)).toBe(false);
+    expect(findDuplicateFamilyMemberPairs(existingFamily, {})).toHaveLength(0);
+  });
+
+  it('does not auto-merge distinct given names sharing surname and middle name when birthDate is missing', () => {
+    const binh: FamilyMember = {
+      ...member,
+      id: 'binh',
+      name: 'Nguyễn Văn Bình',
+      gender: 'male',
+    };
+    const routing = findMemberByOcrPatientName('Nguyễn Văn Minh', [binh]);
+    expect(routing.matched).toBeUndefined();
   });
 });
 

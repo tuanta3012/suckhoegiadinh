@@ -91,8 +91,10 @@ import {
   fetchWorkspaceSyncVersionSnapshot,
   flushPendingHealthProfileSaves,
   findExistingHealthWorkspace,
+  isLocalFolderId,
   isMissingWorkspaceError,
   loadSharedAiResources,
+  materializeLocalDriveMember,
   reconcileOrphanRawFilesForWorkspace,
   syncHealthWorkspaceMemberAssignments,
   WorkspaceSharingSyncError,
@@ -254,10 +256,14 @@ import { distillHealthEventForDisplay } from '../utils/timelineDisplayFilter';
 import { DatePickerVN } from './DatePickerVN';
 import { HighlightedKeywordText } from './HighlightedKeywordText';
 import {
+  OCR_BUFFER_MEMBER_NAME,
+  excludeOcrBufferMembers,
   findDuplicateFamilyMemberPairs,
   findMemberByOcrPatientName,
+  findOcrBufferMember,
   findProbableDuplicateMembersForInput,
   hasSameNameMemberConflict,
+  isOcrBufferMember,
   isOcrSubjectMatchedToMember,
   isRecognizablePatientName,
   sanitizeOcrPatientName,
@@ -2013,6 +2019,129 @@ export function HealthDashboard({
     queueOcrPrefetchJobsRef.current = [];
     activeQueuePrimaryFileSizeRef.current = 0;
   }
+  async function ensureDriveMemberMaterialized(
+    member: FamilyMember,
+    baseWorkspace?: HealthDriveWorkspace,
+  ): Promise<{ member: FamilyMember; workspace: HealthDriveWorkspace }> {
+    const activeWorkspace = baseWorkspace || workspaceRef.current;
+    if (
+      !activeWorkspace ||
+      activeWorkspace.rootFolderId === 'local_offline_workspace' ||
+      !driveAuthorized ||
+      (!isLocalFolderId(member.driveFolderId) && !isLocalProfileFileId(member.profileFileId))
+    ) {
+      return {
+        member,
+        workspace: activeWorkspace || workspaceRef.current!,
+      };
+    }
+
+    const localProfile = profilesRef.current[member.id] || profiles[member.id];
+    const materialized = await materializeLocalDriveMember(
+      activeWorkspace,
+      member,
+      localProfile,
+    );
+    workspaceRef.current = materialized.workspace;
+    setWorkspace(materialized.workspace);
+    profilesRef.current = {
+      ...profilesRef.current,
+      [materialized.member.id]: materialized.profile,
+    };
+    setProfiles((prev) => ({
+      ...prev,
+      [materialized.member.id]: materialized.profile,
+    }));
+    if (supportsDurableOfflineQueue() && offlineOwnerKey) {
+      await localSyncOutbox
+        .discardMemberOperations(
+          offlineOwnerKey,
+          member.id,
+          activeWorkspace.rootFolderId,
+          member.profileFileId,
+        )
+        .catch(() => {});
+    }
+    digitizationLogger.log(
+      'info',
+      'member_drive_materialized',
+      `Đã đồng bộ thư mục Google Drive cho hồ sơ "${materialized.member.name}".`,
+      {
+        memberId: materialized.member.id,
+        driveFolderId: materialized.member.driveFolderId,
+      },
+    );
+    return {
+      member: materialized.member,
+      workspace: materialized.workspace,
+    };
+  }
+  async function cleanupEmptyOcrBufferMember(): Promise<void> {
+    const activeWorkspace = workspaceRef.current;
+    if (!activeWorkspace) return;
+    const bufferMembers = activeWorkspace.family.members.filter((candidate) =>
+      isOcrBufferMember(candidate),
+    );
+    if (bufferMembers.length === 0) return;
+
+    const isLocalWorkspace = activeWorkspace.rootFolderId === 'local_offline_workspace';
+    let nextWorkspace = activeWorkspace;
+    const removedIds: string[] = [];
+    for (const bufferMember of bufferMembers) {
+      const profile = profilesRef.current[bufferMember.id] || profiles[bufferMember.id];
+      const hasData = Boolean(
+        profile && (profile.timeline.length > 0 || profile.sources.length > 0),
+      );
+      if (hasData) continue;
+
+      const isUnsynced =
+        isLocalFolderId(bufferMember.driveFolderId) &&
+        isLocalProfileFileId(bufferMember.profileFileId);
+      if (!isLocalWorkspace && !isUnsynced && (!isWorkspaceAdmin || !driveAuthorized)) {
+        continue;
+      }
+
+      try {
+        if (isLocalWorkspace || isUnsynced) {
+          nextWorkspace = {
+            ...nextWorkspace,
+            family: {
+              ...nextWorkspace.family,
+              members: nextWorkspace.family.members.filter((item) => item.id !== bufferMember.id),
+              updatedAt: new Date().toISOString(),
+            },
+          };
+        } else {
+          const result = await deleteDriveFamilyMember(nextWorkspace, bufferMember.id);
+          nextWorkspace = result.workspace;
+        }
+        removedIds.push(bufferMember.id);
+      } catch (error) {
+        console.warn('[OCR Buffer Cleanup] Không thể dọn hồ sơ đệm rỗng:', error);
+      }
+    }
+
+    if (removedIds.length > 0) {
+      workspaceRef.current = nextWorkspace;
+      setWorkspace(nextWorkspace);
+      setProfiles((prev) => {
+        const next = { ...prev };
+        for (const id of removedIds) {
+          delete next[id];
+        }
+        profilesRef.current = next;
+        return next;
+      });
+      if (removedIds.includes(selectedMemberIdRef.current)) {
+        const nextFallback =
+          excludeOcrBufferMembers(nextWorkspace.family.members)[0] ||
+          nextWorkspace.family.members[0];
+        const nextId = nextFallback?.id || '';
+        selectedMemberIdRef.current = nextId;
+        setSelectedMemberId(nextId);
+      }
+    }
+  }
   async function processNextInQueue(expectedContext?: QueueItemContext) {
     if (!expectedContext) return;
     if (
@@ -2172,6 +2301,7 @@ export function HealthDashboard({
       updateQueueStatus(null);
       updatePickedMemberIdForBatch(undefined);
       batchStagingMemberIdRef.current = undefined;
+      await cleanupEmptyOcrBufferMember();
       if (updatedMemberIds.length > 0) {
         void runFamilyDoctorSummaryAfterQueue(updatedMemberIds);
       }
@@ -2292,10 +2422,26 @@ export function HealthDashboard({
     const isLocalOnlyWorkspace =
       activeWorkspace.rootFolderId === 'local_offline_workspace' &&
       supportsDurableOfflineQueue();
-    let targetMember =
-      activeWorkspace.family.members.find((member) => member.id === memberId) ||
-      findMemberForEmail(activeWorkspace.family.members, userEmail) ||
-      activeWorkspace.family.members[0];
+    const isAutoDetectMode = !memberId;
+    let targetMember = memberId
+      ? activeWorkspace.family.members.find((member) => member.id === memberId)
+      : findOcrBufferMember(activeWorkspace.family.members);
+    if (
+      targetMember &&
+      !isLocalOnlyWorkspace &&
+      driveAuthorized &&
+      (isLocalFolderId(targetMember.driveFolderId) || isLocalProfileFileId(targetMember.profileFileId))
+    ) {
+      try {
+        const healed = await ensureDriveMemberMaterialized(targetMember, activeWorkspace);
+        targetMember = healed.member;
+        activeWorkspace = healed.workspace;
+      } catch (materializeErr) {
+        if (!isNetworkUnavailableError(materializeErr) || !supportsDurableOfflineQueue() || !offlineOwnerKey) {
+          throw materializeErr;
+        }
+      }
+    }
     digitizationLogger.log(
       'info',
       'batch_start',
@@ -2303,31 +2449,67 @@ export function HealthDashboard({
       {
         totalFiles: files.length,
         fileNames: files.map((f) => f.name),
-        autoDetect: !memberId,
+        autoDetect: isAutoDetectMode,
         targetMemberId: memberId,
       }
     );
     if (!targetMember) {
       try {
         const newMemberId = `member_${crypto.randomUUID().slice(0, 12)}`;
-        // Ưu tiên tạo member trên Drive nếu đã kết nối
+        const bufferMemberName = isAutoDetectMode ? OCR_BUFFER_MEMBER_NAME : 'Thành viên mới';
+        // Ưu tiên tạo hồ sơ đệm trên Drive nếu đã kết nối
         if (activeWorkspace.rootFolderId !== 'local_offline_workspace' && driveAuthorized) {
-          const workspaceAfterMember = await addDriveFamilyMember(activeWorkspace, {
-            id: newMemberId,
-            name: 'Thành viên mới',
-            role: 'other',
-          });
-          workspaceRef.current = workspaceAfterMember;
-          setWorkspace(workspaceAfterMember);
-          const loadedProfiles = await reloadProfiles(workspaceAfterMember);
-          profilesRef.current = loadedProfiles;
-          activeWorkspace = workspaceAfterMember;
-          targetMember = workspaceAfterMember.family.members.find((member) => member.id === newMemberId);
+          try {
+            const workspaceAfterMember = await addDriveFamilyMember(activeWorkspace, {
+              id: newMemberId,
+              name: bufferMemberName,
+              role: 'other',
+            });
+            workspaceRef.current = workspaceAfterMember;
+            setWorkspace(workspaceAfterMember);
+            const loadedProfiles = await reloadProfiles(workspaceAfterMember);
+            profilesRef.current = loadedProfiles;
+            activeWorkspace = workspaceAfterMember;
+            targetMember = workspaceAfterMember.family.members.find((member) => member.id === newMemberId);
+          } catch (driveBufferErr) {
+            if (!isNetworkUnavailableError(driveBufferErr) || !supportsDurableOfflineQueue() || !offlineOwnerKey) {
+              throw driveBufferErr;
+            }
+            const localMember: FamilyMember = {
+              id: newMemberId,
+              name: bufferMemberName,
+              role: 'other',
+              driveFolderId: `local_folder_${newMemberId}`,
+              profileFileId: `local_profile_${newMemberId}`,
+            };
+            const localProfile = { ...createHealthProfile(localMember), syncPending: true };
+            await localSyncOutbox.enqueueMemberSave(
+              offlineOwnerKey,
+              activeWorkspace.rootFolderId,
+              localMember,
+              localProfile,
+              true,
+            );
+            const nextWs: HealthDriveWorkspace = {
+              ...activeWorkspace,
+              family: {
+                ...activeWorkspace.family,
+                members: [...activeWorkspace.family.members, localMember],
+                updatedAt: new Date().toISOString(),
+              },
+            };
+            workspaceRef.current = nextWs;
+            setWorkspace(nextWs);
+            profilesRef.current = { ...profilesRef.current, [newMemberId]: localProfile };
+            setProfiles((previous) => ({ ...previous, [newMemberId]: localProfile }));
+            activeWorkspace = nextWs;
+            targetMember = localMember;
+          }
         } else if (supportsDurableOfflineQueue() && offlineOwnerKey) {
-          // Fallback sang Offline Member nếu được hỗ trợ
+          // Fallback sang Offline Buffer Member nếu đang ngoại tuyến
           const localMember: FamilyMember = {
             id: newMemberId,
-            name: 'Thành viên mới',
+            name: bufferMemberName,
             role: 'other',
             driveFolderId: `local_folder_${newMemberId}`,
             profileFileId: `local_profile_${newMemberId}`,
@@ -2358,8 +2540,8 @@ export function HealthDashboard({
       } catch (error) {
         resetStagedQueuePreview();
         const msg = error instanceof Error
-          ? `Không thể chuẩn bị hồ sơ nhận diện tài liệu: ${error.message}`
-          : 'Không thể chuẩn bị hồ sơ nhận diện tài liệu.';
+          ? `Không thể chuẩn bị hồ sơ đệm nhận diện tài liệu: ${error.message}`
+          : 'Không thể chuẩn bị hồ sơ đệm nhận diện tài liệu.';
         showToast(msg, 'error');
         setUploadNotice({ type: 'error', message: msg });
         return;
@@ -2367,7 +2549,7 @@ export function HealthDashboard({
     }
     if (!targetMember) {
       resetStagedQueuePreview();
-      const msg = 'Không thể chuẩn bị hồ sơ nhận diện tài liệu. Hãy kết nối Drive hoặc thêm hồ sơ thành viên rồi thử lại.';
+      const msg = 'Không thể chuẩn bị hồ sơ đệm nhận diện tài liệu. Hãy kết nối Drive hoặc kiểm tra mạng rồi thử lại.';
       showToast(msg, 'error');
       setUploadNotice({ type: 'error', message: msg, needsDriveConnect: !driveAuthorized });
       return;
@@ -2695,8 +2877,10 @@ export function HealthDashboard({
     setUploadQueue([]);
     sourceQueueRef.current = remainingItems;
     setSourceQueue(remainingItems);
-    updatePickedMemberIdForBatch(scopedMember?.id);
-    batchStagingMemberIdRef.current = scopedMember?.id || firstItem.member.id;
+    const effectiveScopedMember =
+      scopedMember && !isOcrBufferMember(scopedMember) ? scopedMember : undefined;
+    updatePickedMemberIdForBatch(effectiveScopedMember?.id);
+    batchStagingMemberIdRef.current = effectiveScopedMember?.id || firstItem.member.id;
     activeQueuePrimaryFileSizeRef.current = firstItem.source.fileSize || 0;
     batchFailureCountRef.current = 0;
     queueStartedAtRef.current = Date.now();
@@ -2716,11 +2900,11 @@ export function HealthDashboard({
     }));
     updateQueueStatus({ current: 1, total: items.length });
 
-    const isAutoDetect = !scopedMember;
+    const isAutoDetect = !effectiveScopedMember;
     showToast(
-      scopedMember
-        ? `Đã xếp ${items.length} tài liệu của ${scopedMember.name}; bắt đầu OCR theo hàng đợi.`
-        : `Đã xếp ${items.length} tài liệu; bắt đầu OCR theo hàng đợi.`,
+      effectiveScopedMember
+        ? `Đã xếp ${items.length} tài liệu của ${effectiveScopedMember.name}; bắt đầu OCR theo hàng đợi.`
+        : `Đã xếp ${items.length} tài liệu; bắt đầu tự động nhận diện theo hàng đợi.`,
       'info',
     );
     void requestNotificationPermission();
@@ -2728,7 +2912,7 @@ export function HealthDashboard({
       current: 1,
       total: items.length,
       fileName: firstItem.source.fileName,
-      memberName: scopedMember?.name || firstItem.member.name,
+      memberName: effectiveScopedMember?.name,
       phase: 'Chuẩn bị OCR',
     });
     startSourceQueueOcrPrefetch(items, runId, isAutoDetect);
@@ -3495,6 +3679,17 @@ export function HealthDashboard({
     onNotification: showToast,
   });
   const members = prioritizeMemberForEmail(workspace?.family.members || [], userEmail);
+  const realMembers = useMemo(() => excludeOcrBufferMembers(members), [members]);
+  const visibleMembers = useMemo(
+    () =>
+      members.filter(
+        (member) =>
+          !isOcrBufferMember(member) ||
+          (profiles[member.id]?.timeline?.length || 0) > 0 ||
+          (profiles[member.id]?.sources?.length || 0) > 0,
+      ),
+    [members, profiles],
+  );
   const duplicateMemberPairs = useMemo<DuplicateMemberPair[]>(
     () =>
       findDuplicateFamilyMemberPairs(members, profiles).filter(
@@ -3590,7 +3785,8 @@ export function HealthDashboard({
       active = false;
     };
   }, [driveAuthorized, showToast, workspace?.rootFolderId]);
-  const selectedMember = members.find((m) => m.id === selectedMemberId) || members[0] || null;
+  const selectedMember =
+    members.find((m) => m.id === selectedMemberId) || realMembers[0] || members[0] || null;
   const selectedProfile = selectedMember ? profiles[selectedMember.id] : null;
   const trackerMember =
     members.find((member) => member.id === trackerState.memberId) || selectedMember;
@@ -5956,16 +6152,26 @@ export function HealthDashboard({
       return;
     }
     const currentMembers = currentWorkspace.family.members;
-    const targetMemberId = options?.memberId || selectedMemberIdRef.current || selectedMemberId;
-    let effectiveMember = currentMembers.find(m => m.id === targetMemberId) || currentMembers[0];
-    
+    const isAutoDetectFallback =
+      !options?.memberId && pickedMemberIdForBatchRef.current === undefined;
+    const targetMemberId = options?.memberId || (isAutoDetectFallback ? undefined : selectedMemberIdRef.current || selectedMemberId);
+    let effectiveMember = targetMemberId
+      ? currentMembers.find((m) => m.id === targetMemberId)
+      : findOcrBufferMember(currentMembers);
+
     if (!effectiveMember) {
-      showToast('Đang khởi tạo hồ sơ gia đình đầu tiên cho bạn...', 'info');
+      if (isAutoDetectFallback) {
+        showToast('Đang khởi tạo hồ sơ đệm để nhận diện tài liệu...', 'info');
+      } else {
+        showToast('Đang khởi tạo hồ sơ gia đình đầu tiên cho bạn...', 'info');
+      }
       setIsUploading(true);
       try {
         const user = auth.currentUser;
-        const defaultName = user?.displayName || user?.email?.split('@')[0] || 'Thành viên mới';
-        
+        const defaultName = isAutoDetectFallback
+          ? OCR_BUFFER_MEMBER_NAME
+          : user?.displayName || user?.email?.split('@')[0] || 'Thành viên mới';
+
         const memberId = `member_${crypto.randomUUID().slice(0, 12)}`;
         const next = await addDriveFamilyMember(currentWorkspace, {
           id: memberId,
@@ -5976,12 +6182,34 @@ export function HealthDashboard({
         setWorkspace(next);
         const freshProfiles = await reloadProfiles(next);
         profilesRef.current = freshProfiles;
-        effectiveMember = next.family.members.find(m => m.id === memberId) || null;
+        effectiveMember = next.family.members.find((m) => m.id === memberId) || null;
         if (!effectiveMember) throw new Error('Không thể khởi tạo hồ sơ thành viên mặc định.');
-        selectedMemberIdRef.current = memberId;
-        setSelectedMemberId(memberId);
+        if (!isAutoDetectFallback) {
+          selectedMemberIdRef.current = memberId;
+          setSelectedMemberId(memberId);
+        }
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Lỗi khi tạo hồ sơ đầu tiên.', 'error');
+        clearActiveOcrController(ocrController);
+        endUploadOp(opToken);
+        processNextInQueue(queueContext);
+        return;
+      }
+    }
+    if (
+      !isLocalOnlyWorkspace &&
+      driveAuthorized &&
+      (isLocalFolderId(effectiveMember.driveFolderId) || isLocalProfileFileId(effectiveMember.profileFileId))
+    ) {
+      try {
+        const healed = await ensureDriveMemberMaterialized(effectiveMember, workspaceRef.current || currentWorkspace);
+        effectiveMember = healed.member;
+      } catch (materializeErr) {
+        const msg = materializeErr instanceof Error
+          ? materializeErr.message
+          : 'Không thể khởi tạo thư mục Google Drive cho hồ sơ thành viên.';
+        showToast(msg, 'error');
+        clearActiveOcrController(ocrController);
         endUploadOp(opToken);
         processNextInQueue(queueContext);
         return;
@@ -6310,7 +6538,7 @@ export function HealthDashboard({
           throw new Error('Người dùng đã dừng tác vụ OCR.');
         }
         const { hash } = await computeFileFingerprint(processedFile);
-        const containmentMember = (
+        const matchedContainmentMember =
           isAutoDetectMode && isRecognizablePatientName(preExtractedResult.extracted.patientName)
             ? findMemberByOcrPatientName(
                 preExtractedResult.extracted.patientName,
@@ -6318,16 +6546,19 @@ export function HealthDashboard({
                 preExtractedResult.extracted.patientBirthDate,
                 preExtractedResult.extracted.patientGender,
               ).matched
-            : undefined
-        ) || effectiveMember;
-        const integrated = await tryIntegrateContainedDocument(
-          containmentMember,
-          processedFile,
-          hash,
-          originalFileHash,
-          preExtractedResult,
-          queueContext,
-        );
+            : !isAutoDetectMode && !isOcrBufferMember(effectiveMember)
+              ? effectiveMember
+              : undefined;
+        const integrated = matchedContainmentMember
+          ? await tryIntegrateContainedDocument(
+              matchedContainmentMember,
+              processedFile,
+              hash,
+              originalFileHash,
+              preExtractedResult,
+              queueContext,
+            )
+          : false;
         if (integrated) {
           await completePendingUpload(pendingUploadId);
           clearActiveOcrController(ocrController);
@@ -6971,18 +7202,16 @@ export function HealthDashboard({
     const currentMembers = currentWorkspace.family.members;
     const findEmptyPlaceholder = (requireZeroSources = false) => {
       return currentMembers.find((candidate) => {
+        if (!isOcrBufferMember(candidate)) return false;
         const profile = profilesRef.current[candidate.id] || profiles[candidate.id];
-        const isPlaceholder = candidate.name === 'Thành viên mới' ||
-          candidate.name === 'Gia đình' ||
-          candidate.name.toLowerCase().includes('thanh vien');
         const isEmpty = !profile || (
           profile.timeline.length === 0 &&
           (requireZeroSources ? profile.sources.length === 0 : profile.sources.length <= 1)
         );
-        return isPlaceholder && isEmpty;
+        return isEmpty;
       });
     };
-    
+
     if (!isRecognizablePatientName(patientName)) {
       return undefined;
     }
@@ -6994,24 +7223,22 @@ export function HealthDashboard({
       extracted.patientGender,
     );
     if (matched) {
+      let resolvedMatched = matched;
+      if (
+        currentWorkspace.rootFolderId !== 'local_offline_workspace' &&
+        driveAuthorized &&
+        (isLocalFolderId(resolvedMatched.driveFolderId) || isLocalProfileFileId(resolvedMatched.profileFileId))
+      ) {
+        const healed = await ensureDriveMemberMaterialized(resolvedMatched, currentWorkspace);
+        resolvedMatched = healed.member;
+      }
       digitizationLogger.log(
         'info',
         'subject_match',
-        `Khớp chủ thể bệnh nhân "${patientName}" với thành viên gia đình: "${matched.name}" (${matched.id})`,
-        { patientName, matchedMemberId: matched.id, matchedMemberName: matched.name }
+        `Khớp chủ thể bệnh nhân "${patientName}" với thành viên gia đình: "${resolvedMatched.name}" (${resolvedMatched.id})`,
+        { patientName, matchedMemberId: resolvedMatched.id, matchedMemberName: resolvedMatched.name }
       );
-      // Chỉ dọn placeholder rỗng hoàn toàn (0 timeline, 0 sources) để không xóa nhầm tệp chờ xử lý
-      const emptyPlaceholder = findEmptyPlaceholder(true);
-      if (emptyPlaceholder && emptyPlaceholder.id !== matched.id && isWorkspaceAdmin) {
-        try {
-          const { workspace: cleanedWs } = await deleteDriveFamilyMember(currentWorkspace, emptyPlaceholder.id);
-          workspaceRef.current = cleanedWs;
-          setWorkspace(cleanedWs);
-        } catch (e) {
-          console.warn('[OCR Subject Match] Could not cleanup leftover placeholder member:', e);
-        }
-      }
-      if (!profilesRef.current[matched.id]) {
+      if (!profilesRef.current[resolvedMatched.id]) {
         try {
           const reloaded = await reloadProfiles(workspaceRef.current || currentWorkspace);
           profilesRef.current = reloaded;
@@ -7020,18 +7247,27 @@ export function HealthDashboard({
           console.warn('[OCR Subject Match] Could not reload profiles for matched member:', e);
         }
       }
-      return matched;
+      return resolvedMatched;
     }
 
     // Nếu có 1 ứng viên gần đúng (ví dụ trùng tên nhưng lệch nhẹ năm sinh/giới tính), tự động chọn ứng viên đó để tránh tạo trùng
     if (candidates.length === 1) {
+      let resolvedCandidate = candidates[0];
+      if (
+        currentWorkspace.rootFolderId !== 'local_offline_workspace' &&
+        driveAuthorized &&
+        (isLocalFolderId(resolvedCandidate.driveFolderId) || isLocalProfileFileId(resolvedCandidate.profileFileId))
+      ) {
+        const healed = await ensureDriveMemberMaterialized(resolvedCandidate, currentWorkspace);
+        resolvedCandidate = healed.member;
+      }
       digitizationLogger.log(
         'info',
         'subject_candidate_match',
-        `Tự động chọn ứng viên duy nhất "${candidates[0].name}" cho chủ thể OCR "${patientName}"`,
-        { patientName, candidateId: candidates[0].id }
+        `Tự động chọn ứng viên duy nhất "${resolvedCandidate.name}" cho chủ thể OCR "${patientName}"`,
+        { patientName, candidateId: resolvedCandidate.id }
       );
-      if (!profilesRef.current[candidates[0].id]) {
+      if (!profilesRef.current[resolvedCandidate.id]) {
         try {
           const reloaded = await reloadProfiles(workspaceRef.current || currentWorkspace);
           profilesRef.current = reloaded;
@@ -7040,7 +7276,7 @@ export function HealthDashboard({
           // ignore
         }
       }
-      return candidates[0];
+      return resolvedCandidate;
     }
 
     // Nếu trùng tên hoặc gần trùng (cùng ngày sinh + đảo thứ tự/tên tương đồng) -> hỏi người dùng xác nhận thay vì tự động tạo hồ sơ trùng
@@ -7059,119 +7295,81 @@ export function HealthDashboard({
       return undefined;
     }
 
-    // Tự động tạo hồ sơ mới hoặc cập nhật thành viên rỗng cho tên nhận diện được
+    // Tự động tạo hồ sơ mới cho tên nhận diện được (giữ nguyên Hồ sơ đệm OCR nếu đang dùng đệm cho hàng đợi)
     const cleanedPatientName = sanitizeOcrPatientName(patientName) || patientName;
     const normalizedName = normalizeVietnameseProperName(cleanedPatientName);
 
     digitizationLogger.log(
       'info',
       'subject_auto_create',
-      `Không tìm thấy thành viên khớp chính xác; tự động tạo/cập nhật hồ sơ cho "${normalizedName}"`,
+      `Không tìm thấy thành viên khớp chính xác; tự động tạo hồ sơ cho "${normalizedName}"`,
       { patientName, normalizedName }
     );
 
-    try {
-      const emptyPlaceholder = findEmptyPlaceholder();
-      const reusePlaceholder = shouldReuseEmptyOcrPlaceholder(
-        isWorkspaceAdmin,
-        Boolean(emptyPlaceholder),
-        hasSameNameConflict,
-      );
-      let targetMember: FamilyMember;
-      let updatedWorkspace: HealthDriveWorkspace;
-      if (emptyPlaceholder && reusePlaceholder) {
-        // Chỉ Admin được đổi tên placeholder dùng chung; thành viên khác tạo hồ sơ riêng.
-        if (currentWorkspace.rootFolderId !== 'local_offline_workspace' && driveAuthorized) {
-          try {
-            updatedWorkspace = await updateDriveFamilyMember(currentWorkspace, emptyPlaceholder.id, {
-              name: normalizedName,
-              gender: genderFromOcr(extracted.patientGender, emptyPlaceholder.gender),
-              birthDate: extracted.patientBirthDate || emptyPlaceholder.birthDate,
-            });
-            targetMember = updatedWorkspace.family.members.find(m => m.id === emptyPlaceholder.id)!;
-          } catch (driveErr) {
-            console.warn('[OCR Auto-create] Drive update failed, updating locally:', driveErr);
-            targetMember = {
-              ...emptyPlaceholder,
-              name: normalizedName,
-              gender: genderFromOcr(extracted.patientGender, emptyPlaceholder.gender),
-              birthDate: extracted.patientBirthDate || emptyPlaceholder.birthDate,
-            };
-            updatedWorkspace = {
-              ...currentWorkspace,
-              family: {
-                ...currentWorkspace.family,
-                members: currentWorkspace.family.members.map(m => m.id === emptyPlaceholder.id ? targetMember : m),
-                updatedAt: new Date().toISOString(),
-              },
-            };
-          }
-        } else {
-          targetMember = {
-            ...emptyPlaceholder,
-            name: normalizedName,
-            gender: genderFromOcr(extracted.patientGender, emptyPlaceholder.gender),
-            birthDate: extracted.patientBirthDate || emptyPlaceholder.birthDate,
-          };
-          updatedWorkspace = {
-            ...currentWorkspace,
-            family: {
-              ...currentWorkspace.family,
-              members: currentWorkspace.family.members.map(m => m.id === emptyPlaceholder.id ? targetMember : m),
-              updatedAt: new Date().toISOString(),
-            },
-          };
-        }
+    const hasRemainingQueueItems =
+      uploadQueueRef.current.length > 0 || sourceQueueRef.current.length > 0;
+    const emptyPlaceholder = findEmptyPlaceholder();
+    const canConvertPlaceholder =
+      Boolean(emptyPlaceholder) &&
+      emptyPlaceholder!.name !== OCR_BUFFER_MEMBER_NAME &&
+      !(emptyPlaceholder!.id === batchStagingMemberIdRef.current && hasRemainingQueueItems);
+    const reusePlaceholder = shouldReuseEmptyOcrPlaceholder(
+      isWorkspaceAdmin,
+      canConvertPlaceholder,
+      hasSameNameConflict,
+    );
+    let targetMember: FamilyMember;
+    let updatedWorkspace: HealthDriveWorkspace;
+    if (emptyPlaceholder && reusePlaceholder) {
+      if (currentWorkspace.rootFolderId !== 'local_offline_workspace' && driveAuthorized) {
+        const ensured = await ensureDriveMemberMaterialized(emptyPlaceholder, currentWorkspace);
+        updatedWorkspace = await updateDriveFamilyMember(ensured.workspace, ensured.member.id, {
+          name: normalizedName,
+          gender: genderFromOcr(extracted.patientGender, ensured.member.gender),
+          birthDate: extracted.patientBirthDate || ensured.member.birthDate,
+        });
+        targetMember = updatedWorkspace.family.members.find((m) => m.id === ensured.member.id)!;
       } else {
-        // Tạo mới hoàn toàn
-        const newMemberId = `member_${crypto.randomUUID().slice(0, 12)}`;
-        if (currentWorkspace.rootFolderId !== 'local_offline_workspace' && driveAuthorized) {
-          try {
-            updatedWorkspace = await addDriveFamilyMember(currentWorkspace, {
-              id: newMemberId,
-              name: normalizedName,
-              gender: genderFromOcr(extracted.patientGender),
-              birthDate: extracted.patientBirthDate,
-              role: 'other',
-            });
-            targetMember = updatedWorkspace.family.members.find(m => m.id === newMemberId)!;
-          } catch (driveErr) {
-            console.warn('[OCR Auto-create] Drive addMember failed, adding locally:', driveErr);
-            targetMember = {
-              id: newMemberId,
-              name: normalizedName,
-              gender: genderFromOcr(extracted.patientGender),
-              birthDate: extracted.patientBirthDate,
-              role: 'other',
-              driveFolderId: `local_folder_${newMemberId}`,
-              profileFileId: `local_profile_${newMemberId}`,
-            };
-            const localProfile = { ...createHealthProfile(targetMember), syncPending: true };
-            if (offlineOwnerKey) {
-              try {
-                await localSyncOutbox.enqueueMemberSave(
-                  offlineOwnerKey,
-                  currentWorkspace.rootFolderId,
-                  targetMember,
-                  localProfile,
-                  true,
-                );
-              } catch (e) {
-                // ignore
-              }
-            }
-            updatedWorkspace = {
-              ...currentWorkspace,
-              family: {
-                ...currentWorkspace.family,
-                members: [...currentWorkspace.family.members, targetMember],
-                updatedAt: new Date().toISOString(),
-              },
-            };
-            profilesRef.current = { ...profilesRef.current, [targetMember.id]: localProfile };
-            setProfiles((prev) => ({ ...prev, [targetMember.id]: localProfile }));
+        targetMember = {
+          ...emptyPlaceholder,
+          name: normalizedName,
+          gender: genderFromOcr(extracted.patientGender, emptyPlaceholder.gender),
+          birthDate: extracted.patientBirthDate || emptyPlaceholder.birthDate,
+        };
+        updatedWorkspace = {
+          ...currentWorkspace,
+          family: {
+            ...currentWorkspace.family,
+            members: currentWorkspace.family.members.map((m) =>
+              m.id === emptyPlaceholder.id ? targetMember : m,
+            ),
+            updatedAt: new Date().toISOString(),
+          },
+        };
+      }
+    } else {
+      const newMemberId = `member_${crypto.randomUUID().slice(0, 12)}`;
+      if (currentWorkspace.rootFolderId !== 'local_offline_workspace' && driveAuthorized) {
+        try {
+          updatedWorkspace = await addDriveFamilyMember(currentWorkspace, {
+            id: newMemberId,
+            name: normalizedName,
+            gender: genderFromOcr(extracted.patientGender),
+            birthDate: extracted.patientBirthDate,
+            role: 'other',
+          });
+          targetMember = updatedWorkspace.family.members.find((m) => m.id === newMemberId)!;
+        } catch (driveErr) {
+          const driveErrMsg = driveErr instanceof Error ? driveErr.message : String(driveErr);
+          digitizationLogger.log(
+            'warn',
+            'subject_drive_create_error',
+            `Không thể tạo hồ sơ Drive cho "${normalizedName}": ${driveErrMsg}`,
+            { patientName: normalizedName, error: driveErrMsg },
+          );
+          if (!isNetworkUnavailableError(driveErr) || !supportsDurableOfflineQueue() || !offlineOwnerKey) {
+            throw driveErr;
           }
-        } else {
           targetMember = {
             id: newMemberId,
             name: normalizedName,
@@ -7182,19 +7380,15 @@ export function HealthDashboard({
             profileFileId: `local_profile_${newMemberId}`,
           };
           const localProfile = { ...createHealthProfile(targetMember), syncPending: true };
-          if (offlineOwnerKey) {
-            try {
-              await localSyncOutbox.enqueueMemberSave(
-                offlineOwnerKey,
-                currentWorkspace.rootFolderId,
-                targetMember,
-                localProfile,
-                true,
-              );
-            } catch (e) {
-              // ignore
-            }
-          }
+          await localSyncOutbox
+            .enqueueMemberSave(
+              offlineOwnerKey,
+              currentWorkspace.rootFolderId,
+              targetMember,
+              localProfile,
+              true,
+            )
+            .catch(() => {});
           updatedWorkspace = {
             ...currentWorkspace,
             family: {
@@ -7206,53 +7400,58 @@ export function HealthDashboard({
           profilesRef.current = { ...profilesRef.current, [targetMember.id]: localProfile };
           setProfiles((prev) => ({ ...prev, [targetMember.id]: localProfile }));
         }
-      }
-
-      workspaceRef.current = updatedWorkspace;
-      setWorkspace(updatedWorkspace);
-
-      if (!profilesRef.current[targetMember.id]) {
-        try {
-          const reloaded = await reloadProfiles(updatedWorkspace);
-          profilesRef.current = reloaded;
-          setProfiles(reloaded);
-        } catch (e) {
-          const fallbackProfile = createHealthProfile(targetMember);
-          profilesRef.current = { ...profilesRef.current, [targetMember.id]: fallbackProfile };
-          setProfiles((prev) => ({ ...prev, [targetMember.id]: fallbackProfile }));
+      } else {
+        targetMember = {
+          id: newMemberId,
+          name: normalizedName,
+          gender: genderFromOcr(extracted.patientGender),
+          birthDate: extracted.patientBirthDate,
+          role: 'other',
+          driveFolderId: `local_folder_${newMemberId}`,
+          profileFileId: `local_profile_${newMemberId}`,
+        };
+        const localProfile = { ...createHealthProfile(targetMember), syncPending: true };
+        if (offlineOwnerKey) {
+          await localSyncOutbox
+            .enqueueMemberSave(
+              offlineOwnerKey,
+              currentWorkspace.rootFolderId,
+              targetMember,
+              localProfile,
+              true,
+            )
+            .catch(() => {});
         }
+        updatedWorkspace = {
+          ...currentWorkspace,
+          family: {
+            ...currentWorkspace.family,
+            members: [...currentWorkspace.family.members, targetMember],
+            updatedAt: new Date().toISOString(),
+          },
+        };
+        profilesRef.current = { ...profilesRef.current, [targetMember.id]: localProfile };
+        setProfiles((prev) => ({ ...prev, [targetMember.id]: localProfile }));
       }
-
-      showToast(`Đã tự động gán hồ sơ cho "${normalizedName}".`, 'success');
-      return targetMember;
-    } catch (error) {
-      console.error('[OCR Auto-create] Ultimate fallback member creation:', error);
-      // Ultimate fail-safe: never return undefined for recognizable patient name
-      const fallbackId = `member_${crypto.randomUUID().slice(0, 12)}`;
-      const fallbackMember: FamilyMember = {
-        id: fallbackId,
-        name: normalizedName,
-        gender: genderFromOcr(extracted.patientGender),
-        birthDate: extracted.patientBirthDate,
-        role: 'other',
-        driveFolderId: `local_folder_${fallbackId}`,
-        profileFileId: `local_profile_${fallbackId}`,
-      };
-      const fallbackProfile = createHealthProfile(fallbackMember);
-      const updatedWorkspace = {
-        ...currentWorkspace,
-        family: {
-          ...currentWorkspace.family,
-          members: [...currentWorkspace.family.members, fallbackMember],
-          updatedAt: new Date().toISOString(),
-        },
-      };
-      workspaceRef.current = updatedWorkspace;
-      setWorkspace(updatedWorkspace);
-      profilesRef.current = { ...profilesRef.current, [fallbackMember.id]: fallbackProfile };
-      setProfiles((prev) => ({ ...prev, [fallbackMember.id]: fallbackProfile }));
-      return fallbackMember;
     }
+
+    workspaceRef.current = updatedWorkspace;
+    setWorkspace(updatedWorkspace);
+
+    if (!profilesRef.current[targetMember.id]) {
+      try {
+        const reloaded = await reloadProfiles(updatedWorkspace);
+        profilesRef.current = reloaded;
+        setProfiles(reloaded);
+      } catch (e) {
+        const fallbackProfile = createHealthProfile(targetMember);
+        profilesRef.current = { ...profilesRef.current, [targetMember.id]: fallbackProfile };
+        setProfiles((prev) => ({ ...prev, [targetMember.id]: fallbackProfile }));
+      }
+    }
+
+    showToast(`Đã tự động tạo/gán hồ sơ cho "${normalizedName}".`, 'success');
+    return targetMember;
   }
   function genderFromOcr(
     value?: string,
@@ -8022,6 +8221,7 @@ export function HealthDashboard({
       progressMessage: 'Đã dừng hàng đợi xử lý.',
     }));
     showToast('Đã dừng toàn bộ hàng đợi xử lý.', 'info');
+    void cleanupEmptyOcrBufferMember();
     if (updatedMemberIds.length > 0) {
       void runFamilyDoctorSummaryAfterQueue(updatedMemberIds);
     }
@@ -8607,7 +8807,7 @@ export function HealthDashboard({
       showToast('Kho dữ liệu không còn liên kết. Không thể lưu kết quả mới cho đến khi bạn được kết nối với kho mới.', 'error');
       return false;
     }
-    const effectiveMember =
+    let effectiveMember =
       options.member ||
       (options.targetMemberId && members.find((m) => m.id === options.targetMemberId)) ||
       selectedMember;
@@ -8616,6 +8816,24 @@ export function HealthDashboard({
       : selectedProfile;
     const draft = options.draft || digitizationDraft;
     if (!draft || !effectiveMember || !effectiveProfile) return false;
+    if (
+      workspaceRef.current?.rootFolderId !== 'local_offline_workspace' &&
+      driveAuthorized &&
+      (isLocalFolderId(effectiveMember.driveFolderId) || isLocalProfileFileId(effectiveMember.profileFileId))
+    ) {
+      try {
+        const healed = await ensureDriveMemberMaterialized(effectiveMember);
+        effectiveMember = healed.member;
+        effectiveProfile = profilesRef.current[effectiveMember.id] || effectiveProfile;
+      } catch (materializeError) {
+        const message = materializeError instanceof Error
+          ? materializeError.message
+          : `Không thể khởi tạo thư mục Google Drive cho ${effectiveMember.name}.`;
+        setDigitizationError(message);
+        showToast(message, 'error');
+        return false;
+      }
+    }
     if (!options.subjectManuallyConfirmed && !isOcrSubjectMatchedToMember(
       draft.extracted.patientName,
       effectiveMember,
@@ -9617,7 +9835,7 @@ export function HealthDashboard({
                       Hồ sơ thành viên
                     </div>
                     <div className="max-h-72 overflow-y-auto space-y-0.5">
-                      {members.map((m) => {
+                      {visibleMembers.map((m) => {
                         const isCurrent = m.id === selectedMember?.id;
                         return (
                           <button
@@ -10319,7 +10537,7 @@ export function HealthDashboard({
                     </div>
                   ) : (
                     <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                      {members.map((m) => {
+                      {visibleMembers.map((m) => {
                         const prof = profiles[m.id];
                         const eventCount = prof?.timeline?.length || 0;
                         const isChosen = m.id === selectedMember?.id;
@@ -12280,12 +12498,12 @@ export function HealthDashboard({
           isSaving={isCreatingSubjectMember}
           error={digitizationError}
           onDismissError={() => setDigitizationError('')}
-          members={members}
+          members={realMembers}
           probableMatches={
             identityResolutionDraft.extracted.patientName
               ? findMemberByOcrPatientName(
                   identityResolutionDraft.extracted.patientName,
-                  members,
+                  realMembers,
                   identityResolutionDraft.extracted.patientBirthDate,
                   identityResolutionDraft.extracted.patientGender,
                 ).probableMatches
@@ -12307,7 +12525,7 @@ export function HealthDashboard({
         <DigitizationReviewModal
           draft={digitizationDraft}
           error={digitizationError}
-          members={members}
+          members={realMembers}
           profiles={profiles}
           selectedMemberId={selectedMemberId}
           onClose={() => {
@@ -12331,7 +12549,7 @@ export function HealthDashboard({
       <RawFilesManagerModal
         isOpen={showRawFilesModal}
         workspace={workspace}
-        members={members}
+        members={visibleMembers}
         profiles={profiles}
         selectedMemberId={selectedMember?.id}
         recoveryJobs={ocrRecoveryJobs}
@@ -13098,7 +13316,7 @@ function UploadMemberPickerModal({
         <div className="p-2.5 space-y-1.5 max-h-[72vh] overflow-y-auto">
           {/* Members List */}
           <div className="grid grid-cols-1 gap-1">
-            {members.map((member) => {
+            {members.filter((m) => !isOcrBufferMember(m)).map((member) => {
               const memberRole = getWorkspaceMemberRole(member, adminEmail);
               return (
               <button

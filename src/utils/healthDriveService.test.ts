@@ -5,7 +5,10 @@ import {
   deleteDriveFamilyMember,
   fetchWorkspaceSyncVersionSnapshot,
   findExistingHealthWorkspace,
+  isLocalFolderId,
   isMissingWorkspaceError,
+  materializeLocalDriveMember,
+  moveDriveFileToMember,
   openHealthWorkspace,
   openAssignedHealthWorkspace,
   reconcileOrphanRawFilesForWorkspace,
@@ -1361,6 +1364,145 @@ describe('resolveSingleFamilyManifestFile', () => {
 
       await expect(trashOrUnlinkDriveFile('doc-2', 'folder-1')).resolves.toBe('permission_denied');
       expect(eventTypes).not.toContain('google-drive-request-error');
+    });
+  });
+
+  describe('anti-domino local_folder_ protection and retry', () => {
+    const originalFetch = globalThis.fetch;
+
+    afterEach(() => {
+      globalThis.fetch = originalFetch;
+    });
+
+    it('rejects moving Drive files to an unmaterialized local_folder_ destination and retries transient DNS errors', async () => {
+      expect(isLocalFolderId('local_folder_member_123')).toBe(true);
+      expect(isLocalFolderId('drive_folder_abc')).toBe(false);
+
+      await expect(
+        moveDriveFileToMember('drive-file-1', {
+          id: 'member-local',
+          name: 'Vũ Thị Tú Anh',
+          driveFolderId: 'local_folder_member_local',
+          profileFileId: 'local_profile_member_local',
+        }),
+      ).rejects.toThrow(/chưa được khởi tạo/);
+
+      // Simulate transient DNS drop followed by normal responses
+      let metadataCalls = 0;
+      globalThis.fetch = vi.fn(async (input, init) => {
+        const url = String(input);
+        if (init?.method !== 'PATCH' && url.includes('fields=parents')) {
+          metadataCalls += 1;
+          if (metadataCalls === 1) {
+            throw new Error('Unable to resolve host "www.googleapis.com": No address associated with hostname');
+          }
+          return new Response(JSON.stringify({ parents: ['staging-folder'] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (init?.method === 'PATCH') {
+          return new Response(JSON.stringify({ id: 'drive-file-1', name: 'doc.pdf', mimeType: 'application/pdf', createdTime: '2026-12-05T00:00:00Z' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        throw new Error(`Unexpected request: ${url}`);
+      });
+
+      await expect(
+        moveDriveFileToMember('drive-file-1', {
+          id: 'member-real',
+          name: 'Vũ Thị Tú Anh',
+          driveFolderId: 'real-drive-folder',
+          profileFileId: 'real-profile-file',
+        }),
+      ).resolves.toBeUndefined();
+      expect(metadataCalls).toBe(2);
+    });
+
+    it('materializes a local_folder_ member onto Google Drive and updates family.json', async () => {
+      const localMember = {
+        id: 'member_tu_anh',
+        name: 'Vũ Thị Tú Anh',
+        driveFolderId: 'local_folder_member_tu_anh',
+        profileFileId: 'local_profile_member_tu_anh',
+      };
+      const workspace = {
+        rootFolderId: 'ws-root',
+        familyFileId: 'family-file-id',
+        family: {
+          schemaVersion: 1 as const,
+          adminEmail: 'user@example.com',
+          rawFilesFolderId: 'raw-root-id',
+          profilesFolderId: 'profiles-root-id',
+          members: [localMember],
+          createdAt: '2026-12-01T00:00:00Z',
+          updatedAt: '2026-12-01T00:00:00Z',
+        },
+      };
+
+      let familyReadCount = 0;
+      globalThis.fetch = vi.fn(async (input, init) => {
+        const url = String(input);
+        const method = init?.method || 'GET';
+        if (url.includes('/files/family-file-id?alt=media')) {
+          familyReadCount += 1;
+          return new Response(
+            JSON.stringify({
+              ...workspace.family,
+              members: [],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json', etag: '"etag-1"' } },
+          );
+        }
+        if (method === 'POST' && url.startsWith('https://www.googleapis.com/drive/v3/files?')) {
+          return new Response(
+            JSON.stringify({
+              id: 'created-raw-folder-id',
+              name: 'member_tu_anh',
+              mimeType: 'application/vnd.google-apps.folder',
+              createdTime: '2026-12-05T10:00:00Z',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (method === 'POST' && url.startsWith('https://www.googleapis.com/upload/drive/v3/files?')) {
+          return new Response(
+            JSON.stringify({
+              id: 'created-profile-file-id',
+              name: 'member_tu_anh.json',
+              mimeType: 'application/json',
+              createdTime: '2026-12-05T10:00:00Z',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (method === 'PATCH' && url.includes('/upload/drive/v3/files/created-profile-file-id')) {
+          return new Response(
+            JSON.stringify({ id: 'created-profile-file-id', name: 'member_tu_anh.json', mimeType: 'application/json', createdTime: '2026-12-05T10:00:00Z' }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (method === 'PATCH' && url.includes('/upload/drive/v3/files/family-file-id')) {
+          return new Response(
+            JSON.stringify({ id: 'family-file-id', name: 'family.json', mimeType: 'application/json', createdTime: '2026-12-01T00:00:00Z' }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        throw new Error(`Unexpected request: ${method} ${url}`);
+      });
+
+      const result = await materializeLocalDriveMember(
+        workspace,
+        localMember,
+        createHealthProfile(localMember),
+      );
+      expect(familyReadCount).toBe(2);
+      expect(result.member.driveFolderId).toBe('created-raw-folder-id');
+      expect(result.member.profileFileId).toBe('created-profile-file-id');
+      expect(result.workspace.family.members).toHaveLength(1);
+      expect(result.workspace.family.members[0].driveFolderId).toBe('created-raw-folder-id');
     });
   });
 });
