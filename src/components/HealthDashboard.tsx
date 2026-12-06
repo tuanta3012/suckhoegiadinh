@@ -1022,6 +1022,7 @@ export function HealthDashboard({
   const [timelineFilter, setTimelineFilter] = useState<string>('all');
   const [timelineKeyword, setTimelineKeyword] = useState<string>('');
   const [isTimelineSearchOpen, setIsTimelineSearchOpen] = useState(false);
+  const [expandedTimelineEventIds, setExpandedTimelineEventIds] = useState<Record<string, boolean>>({});
   const [pendingTimelineEventId, setPendingTimelineEventId] = useState<string | null>(null);
   const [highlightedTimelineEventId, setHighlightedTimelineEventId] = useState<string | null>(null);
   const timelineSearchInputRef = useRef<HTMLInputElement>(null);
@@ -3922,6 +3923,10 @@ export function HealthDashboard({
     if (activeTab !== 'timeline' || !pendingTimelineEventId) return;
     const target = document.getElementById(`health-event-${pendingTimelineEventId}`);
     if (!target) return;
+    const expansionKey = `${selectedMemberId || ''}:${pendingTimelineEventId}`;
+    setExpandedTimelineEventIds((previous) =>
+      previous[expansionKey] ? previous : { ...previous, [expansionKey]: true },
+    );
     const frameId = window.requestAnimationFrame(() => {
       target.scrollIntoView({ behavior: 'smooth', block: 'center' });
       setHighlightedTimelineEventId(pendingTimelineEventId);
@@ -10905,10 +10910,26 @@ export function HealthDashboard({
                         EVENT_TYPE_OPTIONS[EVENT_TYPE_OPTIONS.length - 1];
                       const IconComp = opt.icon;
                       const distilled = distillHealthEventForDisplay(event);
+                      const hasMultipleTimelineEvents = (selectedProfile?.timeline.length || 0) > 1;
+                      const expansionKey = `${selectedMemberId || ''}:${event.id}`;
+                      const isEventExpanded =
+                        !hasMultipleTimelineEvents || Boolean(expandedTimelineEventIds[expansionKey]);
+                      const toggleEventExpansion = () =>
+                        setExpandedTimelineEventIds((previous) => ({
+                          ...previous,
+                          [expansionKey]: !isEventExpanded,
+                        }));
+                      const handleExpansionKeyDown = (keyboardEvent: React.KeyboardEvent<HTMLDivElement>) => {
+                        if (keyboardEvent.key !== 'Enter' && keyboardEvent.key !== ' ') return;
+                        keyboardEvent.preventDefault();
+                        toggleEventExpansion();
+                      };
+                      const visibleDoctorName =
+                        hasMultipleTimelineEvents && !isEventExpanded ? undefined : distilled.doctorName;
                       const shouldStackFacilityAndDoctor =
-                        Boolean(distilled.facility && distilled.doctorName) &&
-                        ((distilled.facility?.length || 0) + (distilled.doctorName?.length || 0) > 65 ||
-                          Boolean(distilled.doctorName?.includes(';')));
+                        Boolean(distilled.facility && visibleDoctorName) &&
+                        ((distilled.facility?.length || 0) + (visibleDoctorName?.length || 0) > 65 ||
+                          Boolean(visibleDoctorName?.includes(';')));
                       return (
                         <div
                           key={event.id}
@@ -10921,7 +10942,23 @@ export function HealthDashboard({
                         >
                           {/* Event Header Top Bar */}
                           <div className="flex items-center justify-between gap-2.5 w-full border-b border-slate-100 pb-2.5">
-                            <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                            <div
+                              role={hasMultipleTimelineEvents ? 'button' : undefined}
+                              tabIndex={hasMultipleTimelineEvents ? 0 : undefined}
+                              aria-expanded={hasMultipleTimelineEvents ? isEventExpanded : undefined}
+                              aria-label={
+                                hasMultipleTimelineEvents
+                                  ? `${isEventExpanded ? 'Thu gọn' : 'Mở rộng'} sự kiện ${event.title}`
+                                  : undefined
+                              }
+                              onClick={hasMultipleTimelineEvents ? toggleEventExpansion : undefined}
+                              onKeyDown={hasMultipleTimelineEvents ? handleExpansionKeyDown : undefined}
+                              className={`flex items-center gap-2.5 min-w-0 flex-1 text-left ${
+                                hasMultipleTimelineEvents
+                                  ? 'cursor-pointer rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500'
+                                  : ''
+                              }`}
+                            >
                               <div className="w-9 h-9 rounded-xl bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0 shadow-2xs border border-emerald-100/60">
                                 <IconComp className="w-4 h-4" />
                               </div>
@@ -11093,17 +11130,33 @@ export function HealthDashboard({
                             </div>
                           </div>
                           {/* Event Title & Metadata Block (Full Width Edge-to-Edge) */}
-                          <div className="w-full space-y-2">
+                          <div
+                            role={hasMultipleTimelineEvents ? 'button' : undefined}
+                            tabIndex={hasMultipleTimelineEvents ? 0 : undefined}
+                            aria-expanded={hasMultipleTimelineEvents ? isEventExpanded : undefined}
+                            aria-label={
+                              hasMultipleTimelineEvents
+                                ? `${isEventExpanded ? 'Thu gọn' : 'Mở rộng'} sự kiện ${event.title}`
+                                : undefined
+                            }
+                            onClick={hasMultipleTimelineEvents ? toggleEventExpansion : undefined}
+                            onKeyDown={hasMultipleTimelineEvents ? handleExpansionKeyDown : undefined}
+                            className={`w-full space-y-2 ${
+                              hasMultipleTimelineEvents
+                                ? 'cursor-pointer rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500'
+                                : ''
+                            }`}
+                          >
                             <h4 className="text-base font-extrabold text-slate-900 leading-snug break-words w-full">
                               <HighlightedKeywordText text={event.title} keyword={timelineKeyword} />
                             </h4>
-                            {event.needsReview && event.reviewNote && (
+                            {isEventExpanded && event.needsReview && event.reviewNote && (
                               <div className="rounded-xl border border-amber-200 bg-amber-50/80 px-2.5 py-1.5 text-[11px] font-medium text-amber-950 flex items-start gap-1.5">
                                 <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0 mt-0.5" />
                                 <span className="break-words">{event.reviewNote}</span>
                               </div>
                             )}
-                            {(distilled.facility || distilled.doctorName) && (
+                            {(distilled.facility || visibleDoctorName) && (
                               <div
                                 className={`flex flex-col ${
                                   shouldStackFacilityAndDoctor
@@ -11119,7 +11172,7 @@ export function HealthDashboard({
                                     </span>
                                   </p>
                                 )}
-                                {distilled.doctorName && (
+                                {visibleDoctorName && (
                                   <p
                                     className={`flex items-start gap-1.5 font-medium text-slate-700 min-w-0 ${
                                       shouldStackFacilityAndDoctor ? '' : 'flex-1 sm:justify-end sm:text-right'
@@ -11127,13 +11180,13 @@ export function HealthDashboard({
                                   >
                                     <User className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
                                     <span className="break-words">
-                                      <HighlightedKeywordText text={distilled.doctorName} keyword={timelineKeyword} />
+                                      <HighlightedKeywordText text={visibleDoctorName} keyword={timelineKeyword} />
                                     </span>
                                   </p>
                                 )}
                               </div>
                             )}
-                            {(distilled.samplingTime || distilled.reportTime) && (
+                            {isEventExpanded && (distilled.samplingTime || distilled.reportTime) && (
                               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-0.5 text-[11px] text-slate-500">
                                 {distilled.samplingTime && (
                                   <span className="inline-flex items-center gap-1">
@@ -11147,6 +11200,8 @@ export function HealthDashboard({
                               </div>
                             )}
                           </div>
+                          {isEventExpanded && (
+                            <>
                           {/* Diagnoses List */}
                           {distilled.diagnoses.length > 0 && (
                             <div className="text-xs bg-slate-50 rounded-xl p-2.5 border border-slate-100">
@@ -11630,6 +11685,8 @@ export function HealthDashboard({
                                 </div>
                               )}
                             </div>
+                          )}
+                            </>
                           )}
                         </div>
                       );
