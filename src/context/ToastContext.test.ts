@@ -5,6 +5,7 @@ import {
   ToastProvider,
   isDuplicateInlineError,
   isOfflineToastMessage,
+  isUpstreamQuotaOrTransientNotice,
   recordToastToLog,
 } from './ToastContext';
 import { digitizationLogger } from '../utils/digitizationLogger';
@@ -64,6 +65,22 @@ describe('Toast notification suppression & log redirection', () => {
       'offline_notice',
       'Failed to get document because the client is offline.',
       { type: 'error' },
+    );
+  });
+
+  it('routes upstream 429/503/504 quota notices to info logs instead of error logs', () => {
+    const logSpy = vi.spyOn(digitizationLogger, 'log').mockImplementation(() => {});
+
+    const quotaMsg =
+      'Gemini API báo vượt hạn mức sử dụng hoặc gói hiện tại (429 RESOURCE_EXHAUSTED). Vui lòng kiểm tra plan/billing trên Google AI Studio hoặc thử lại sau.';
+    expect(isUpstreamQuotaOrTransientNotice(quotaMsg)).toBe(true);
+    recordToastToLog(quotaMsg, 'error');
+
+    expect(logSpy).toHaveBeenCalledWith(
+      'info',
+      'upstream_quota_notice',
+      quotaMsg,
+      { type: 'error', upstreamTransient: true },
     );
   });
 });

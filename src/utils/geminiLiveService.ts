@@ -5,7 +5,11 @@ import { readApiJson } from './apiResponse';
 import { cleanErrorMessage } from './geminiErrorMessages';
 import { getOrCreateSharedGeminiRequestContext } from './geminiRequestContext';
 import { getSharedGeminiKeysForRequest } from './geminiSharedResources';
-import { describeGeminiError, researchHealthQuestionWithPool } from './geminiUnifiedExecutor';
+import {
+  describeGeminiError,
+  recordLiveProjectFailure,
+  researchHealthQuestionWithPool,
+} from './geminiUnifiedExecutor';
 import { getFirebaseIdToken } from './googleDriveService';
 import type { HealthAssistantCitation } from './healthAssistantContext';
 import {
@@ -170,6 +174,8 @@ export async function startLiveVoiceSession(
 
   callbacks.onStateChange('connecting');
 
+  const keysPromise = getSharedGeminiKeysForRequest();
+
   let mediaStream: MediaStream;
   try {
     mediaStream = await navigator.mediaDevices.getUserMedia({
@@ -181,6 +187,7 @@ export async function startLiveVoiceSession(
       },
     });
   } catch (err) {
+    void keysPromise.catch(() => {});
     const msg = err instanceof Error ? err.message : String(err);
     if (/notallowed|permission|denied/i.test(msg)) {
       throw new Error('Ứng dụng chưa được cấp quyền Micro. Vui lòng bật quyền Micro cho ứng dụng trong cài đặt và thử lại.');
@@ -425,6 +432,7 @@ export async function startLiveVoiceSession(
 
     await new Promise<void>((resolve, reject) => {
       let ready = false;
+      let sawSessionError = false;
       const socket = new WebSocket(wsUrl);
       const timer = setTimeout(() => {
         if (!ready) {
@@ -433,7 +441,7 @@ export async function startLiveVoiceSession(
           } catch {}
           reject(new Error('Kết nối WebSocket thoại bị quá thời gian chờ.'));
         }
-      }, 15_000);
+      }, 25_000);
 
       socket.onmessage = (event) => {
         let msg: Record<string, unknown>;
@@ -481,6 +489,7 @@ export async function startLiveVoiceSession(
             );
           }
         } else if (msg.type === 'error') {
+          sawSessionError = true;
           const rawMsg = typeof msg.message === 'string' ? msg.message : 'Lỗi kết nối thoại Gemini Live.';
           const friendly = cleanErrorMessage(rawMsg);
           if (!ready) {
@@ -500,11 +509,16 @@ export async function startLiveVoiceSession(
         }
       };
 
-      socket.onclose = () => {
+      socket.onclose = (event) => {
         clearTimeout(timer);
         if (!ready) {
           reject(new Error('Máy chủ AI đã đóng kết nối thoại trước khi sẵn sàng.'));
         } else if (!closed) {
+          if (!sawSessionError && event.code !== 1000 && event.code !== 1005) {
+            callbacks.onError(
+              `Kết nối thoại tạm thời bị gián đoạn (mã ${event.code}). Bạn có thể chạm nút gọi để kết nối lại.`,
+            );
+          }
           cleanupResources();
           callbacks.onClosed();
         }
@@ -521,14 +535,18 @@ export async function startLiveVoiceSession(
 
     const systemInstruction = buildHealthVoiceSystemInstruction(callbacks.context);
     const requestContext = getOrCreateSharedGeminiRequestContext(clientGeminiKeys);
+    const { available, coolingDown, unavailableReason } = requestContext.scheduler.getPrioritizedProjects(
+      GEMINI_LIVE_VOICE_MODEL,
+    );
+    const candidateProjects = available.length > 0 ? available : coolingDown.slice(0, 1);
     const extraMemberNames = callbacks.context.familyContexts.map((ctx) => ctx.memberName);
-    let lastError: unknown;
+    let lastError: unknown = unavailableReason ? new Error(unavailableReason) : undefined;
 
-    for (const apiKey of clientGeminiKeys) {
+    for (const project of candidateProjects) {
       if (closed) return;
       try {
         const directAi = new GoogleGenAI({
-          apiKey,
+          apiKey: project.apiKey,
           apiVersion: 'v1beta',
         });
 
@@ -544,7 +562,7 @@ export async function startLiveVoiceSession(
               } catch {}
               reject(new Error('Kết nối trực tiếp Gemini Live vượt quá thời gian chờ.'));
             }
-          }, 12_000);
+          }, 7_000);
 
           directAi.live.connect({
             model: GEMINI_LIVE_VOICE_MODEL,
@@ -677,6 +695,12 @@ export async function startLiveVoiceSession(
                   return;
                 }
                 if (!closed) {
+                  if (event?.code && event.code !== 1000 && event.code !== 1005) {
+                    const reasonText = typeof event.reason === 'string' && event.reason.trim()
+                      ? cleanErrorMessage(event.reason.trim())
+                      : `Kết nối thoại bị gián đoạn (mã ${event.code}). Chạm nút gọi để kết nối lại.`;
+                    callbacks.onError(reasonText);
+                  }
                   cleanupResources();
                   callbacks.onClosed();
                 }
@@ -705,6 +729,7 @@ export async function startLiveVoiceSession(
         return;
       } catch (err) {
         lastError = err;
+        recordLiveProjectFailure(requestContext.scheduler, project.id, err);
       }
     }
 
@@ -716,7 +741,7 @@ export async function startLiveVoiceSession(
   };
 
   try {
-    const clientGeminiKeys = await getSharedGeminiKeysForRequest();
+    const clientGeminiKeys = await keysPromise;
     if (isApkLiveRuntime() && !hasConfiguredBackendUrl()) {
       await connectDirectlyFromDevice(clientGeminiKeys);
     } else {

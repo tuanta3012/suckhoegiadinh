@@ -22,6 +22,7 @@ import {
   GEMINI_TIMEOUTS,
   getModelQuota,
   getTaskQuota,
+  recordLiveProjectFailure,
   researchHealthQuestionWithPool,
   TASK_MODELS,
   testGeminiApiKeyDirect,
@@ -1100,11 +1101,16 @@ async function startServer() {
     let releaseAdmission: (() => void) | undefined;
     let liveSession: Awaited<ReturnType<GoogleGenAI['live']['connect']>> | null = null;
     let cleanedUp = false;
+    let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
     const pendingClientToolTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
     const cleanup = () => {
       if (cleanedUp) return;
       cleanedUp = true;
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
       for (const timer of pendingClientToolTimers.values()) {
         clearTimeout(timer);
       }
@@ -1146,15 +1152,19 @@ async function startServer() {
     }
 
     const requestContext = getOrCreateSharedGeminiRequestContext(sessionConfig.keys);
-    let lastConnectError: unknown;
+    const { available, coolingDown, unavailableReason } = requestContext.scheduler.getPrioritizedProjects(
+      GEMINI_LIVE_VOICE_MODEL,
+    );
+    const candidateProjects = available.length > 0 ? available : coolingDown.slice(0, 1);
+    let lastConnectError: unknown = unavailableReason ? new Error(unavailableReason) : undefined;
 
-    for (const apiKey of sessionConfig.keys) {
+    for (const project of candidateProjects) {
       if (clientWs.readyState !== WebSocket.OPEN) {
         cleanup();
         return;
       }
       try {
-        const liveAi = getLiveGeminiClient(apiKey);
+        const liveAi = getLiveGeminiClient(project.apiKey);
         liveSession = await new Promise<Awaited<ReturnType<GoogleGenAI['live']['connect']>>>((resolve, reject) => {
           let settled = false;
           let setupCompleted = false;
@@ -1167,7 +1177,7 @@ async function startServer() {
               } catch {}
               reject(new Error('Kết nối Gemini Live vượt quá thời gian chờ thiết lập.'));
             }
-          }, 12_000);
+          }, 7_000);
 
           liveAi.live.connect({
             model: GEMINI_LIVE_VOICE_MODEL,
@@ -1307,10 +1317,12 @@ async function startServer() {
                   reject(new Error(details.message || 'Lỗi kết nối Gemini Live.'));
                   return;
                 }
+                const isUpstreamCapacity =
+                  details.isRateLimit || details.isTransient || details.status === 429 || details.status === 503 || details.status === 504;
                 digitizationLogger.log(
-                  details.isRateLimit || details.isTransient ? 'warn' : 'error',
+                  isUpstreamCapacity ? 'info' : 'warn',
                   'gemini_live_ws_error',
-                  `Gemini Live session error: ${details.message}`,
+                  `Gemini Live session notice: ${details.message}`,
                   { status: details.status },
                   undefined,
                   'server',
@@ -1353,12 +1365,12 @@ async function startServer() {
         break;
       } catch (err) {
         lastConnectError = err;
-        const details = describeGeminiError(err);
+        const details = recordLiveProjectFailure(requestContext.scheduler, project.id, err);
         digitizationLogger.log(
-          details.isRateLimit || details.isTransient ? 'warn' : 'error',
-          'gemini_live_connect_failed',
-          `Kết nối Gemini Live với key thất bại (${details.status || 'live'}): ${details.message}`,
-          { status: details.status },
+          'info',
+          'gemini_live_connect_attempt',
+          `Thử kết nối Gemini Live với ${project.id} chưa thành công (${details.status || 'live'}): ${details.message}`,
+          { projectId: project.id, status: details.status },
           undefined,
           'server',
         );
@@ -1367,6 +1379,16 @@ async function startServer() {
 
     if (!liveSession) {
       const details = describeGeminiError(lastConnectError);
+      const isUpstreamCapacity =
+        details.isRateLimit || details.isTransient || details.status === 429 || details.status === 503 || details.status === 504;
+      digitizationLogger.log(
+        isUpstreamCapacity ? 'info' : 'warn',
+        'gemini_live_connect_failed',
+        `Không thể thiết lập Gemini Live (${details.status || 'live'}): ${details.message}`,
+        { status: details.status, attemptedKeys: candidateProjects.length },
+        undefined,
+        'server',
+      );
       sendWsJson(clientWs, {
         type: 'error',
         message:
@@ -1383,6 +1405,25 @@ async function startServer() {
       model: GEMINI_LIVE_VOICE_MODEL,
       transport: 'proxy',
     });
+
+    let awaitingPong = false;
+    clientWs.on('pong', () => {
+      awaitingPong = false;
+    });
+    heartbeatTimer = setInterval(() => {
+      if (clientWs.readyState !== WebSocket.OPEN) return;
+      if (awaitingPong) {
+        try {
+          clientWs.terminate();
+        } catch {}
+        cleanup();
+        return;
+      }
+      awaitingPong = true;
+      try {
+        clientWs.ping();
+      } catch {}
+    }, 20_000);
 
     clientWs.on('message', (rawData) => {
       if (!liveSession) return;

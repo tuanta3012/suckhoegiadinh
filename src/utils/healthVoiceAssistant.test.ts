@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import type { FamilyMember, HealthProfile } from '../types';
 import {
   buildHealthVoiceSystemInstruction,
+  DEFAULT_GEMINI_LIVE_VOICE_NAME,
   executeFamilyHealthLookup,
   GEMINI_LIVE_VOICE_MODEL,
   HEALTH_VOICE_TOOL_DECLARATIONS,
@@ -65,15 +66,16 @@ const sampleProfiles: Record<string, HealthProfile> = {
 };
 
 describe('healthVoiceAssistant', () => {
-  it('uses gemini-4-live and configures all tools as NON_BLOCKING', () => {
+  it('uses gemini-4-live, Fenrir male voice, and configures all tools as NON_BLOCKING', () => {
     expect(GEMINI_LIVE_VOICE_MODEL).toBe('gemini-4-live');
+    expect(DEFAULT_GEMINI_LIVE_VOICE_NAME).toBe('Fenrir');
     expect(HEALTH_VOICE_TOOL_DECLARATIONS.length).toBe(2);
     for (const declaration of HEALTH_VOICE_TOOL_DECLARATIONS) {
       expect(declaration.behavior).toBe(Behavior.NON_BLOCKING);
     }
   });
 
-  it('builds voice system instruction with member profile, cross-member context, detail level, and no technical IDs', () => {
+  it('builds voice system instruction with member profile, cross-member context, detail level, northern male voice, and no technical IDs', () => {
     const instruction = buildHealthVoiceSystemInstruction({
       memberName: 'Vũ Thị Tú Anh',
       profile: sampleProfiles.m1,
@@ -84,6 +86,7 @@ describe('healthVoiceAssistant', () => {
 
     expect(instruction).toContain('Vũ Thị Tú Anh');
     expect(instruction).toContain('Nguyễn Văn Tuấn');
+    expect(instruction).toContain('GIỌNG MIỀN BẮC');
     expect(instruction).toContain('Mức CÔ ĐỌNG');
     expect(instruction).toContain('Esomeprazol');
     expect(instruction).not.toContain('f25b3622-b83c-4290-85d6-6e07917afb53');
@@ -117,5 +120,45 @@ describe('healthVoiceAssistant', () => {
     merged = mergeVoiceTranscriptFragment(merged, 'bạn cần hỏi gì?');
     expect(merged).toBe('Xin chào bạn cần hỏi gì?');
     expect(mergeVoiceTranscriptFragment('Xin chào', 'Xin chào bác sĩ')).toBe('Xin chào bác sĩ');
+  });
+
+  it('caps large multi-member health profiles so systemInstruction stays well below 65K TPM', () => {
+    const denseMetrics = Array.from({ length: 80 }, (_, idx) => ({
+      name: `Chỉ số xét nghiệm ${idx}`,
+      value: `${100 + idx}`,
+      unit: 'mg/dL',
+      status: idx % 10 === 0 ? 'warning_high' : 'normal',
+      refRange: '50 - 150',
+    }));
+    const denseEvents = Array.from({ length: 12 }, (_, idx) => ({
+      id: `evt_${idx}`,
+      date: `2026-0${(idx % 9) + 1}-15`,
+      recordedAt: '2026-01-15T08:00:00.000Z',
+      type: 'comprehensive_exam' as const,
+      title: `Khám tổng quát định kỳ lần ${idx + 1}`,
+      sourceFileId: `s_${idx}`,
+      sourceFileName: `doc_${idx}.pdf`,
+      diagnoses: ['Theo dõi sức khỏe định kỳ'],
+      medications: [{ name: 'Vitamin D3', dosage: '1000 IU' }],
+      metrics: denseMetrics,
+      extractedData: Object.fromEntries(Array.from({ length: 40 }, (_, k) => [`field_${k}`, `value_${k}`])),
+    }));
+    const denseProfile: HealthProfile = {
+      ...sampleProfiles.m1,
+      timeline: denseEvents,
+    };
+
+    const instruction = buildHealthVoiceSystemInstruction({
+      memberName: 'Vũ Thị Tú Anh',
+      profile: denseProfile,
+      history: [],
+      familyContexts: Array.from({ length: 4 }, (_, idx) => ({
+        memberName: `Thành viên ${idx + 1}`,
+        profile: denseProfile,
+      })),
+      detailLevel: 'balanced',
+    });
+
+    expect(instruction.length).toBeLessThan(28_000);
   });
 });

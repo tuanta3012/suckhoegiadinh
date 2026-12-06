@@ -433,6 +433,35 @@ export function recordProjectFailure(
   return details.status !== 400;
 }
 
+export function recordLiveProjectFailure(
+  scheduler: GeminiQuotaScheduler,
+  projectId: string,
+  error: unknown,
+): ReturnType<typeof describeGeminiError> {
+  const details = describeGeminiError(error);
+  const liveModel = 'gemini-4-live';
+  if (details.isInvalidKey) {
+    scheduler.markProjectUnavailable(
+      projectId,
+      undefined,
+      'API key trong Tài nguyên AI không hợp lệ hoặc đã bị vô hiệu hóa (401/403). Vui lòng kiểm tra lại key trong Tài nguyên AI.',
+    );
+  } else if (details.isDailyQuota) {
+    scheduler.markModelUnavailable(
+      projectId,
+      liveModel,
+      getMsUntilNextPacificMidnight(),
+      'rpd',
+      details.message,
+    );
+  } else if (details.isPlanOrBillingQuota) {
+    scheduler.markRateLimited(projectId, liveModel, 60_000);
+  } else if (details.isRateLimit || details.status === 429) {
+    scheduler.markRateLimited(projectId, liveModel, parseRetryAfterMs(error));
+  }
+  return details;
+}
+
 export function createGeminiSdkClient(apiKey: string, timeoutMs?: number): GoogleGenAI {
   const isNodeServer = typeof window === 'undefined';
   if (isNodeServer) {

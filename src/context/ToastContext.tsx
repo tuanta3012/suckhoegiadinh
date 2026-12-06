@@ -27,12 +27,23 @@ export function isOfflineToastMessage(message: string): boolean {
   );
 }
 
+export function isUpstreamQuotaOrTransientNotice(message: string): boolean {
+  return /429|RESOURCE_EXHAUSTED|503|504|DEADLINE_EXCEEDED|vượt hạn mức|hết quota|quá tải|giới hạn tần suất/i.test(
+    message,
+  );
+}
+
 export function recordToastToLog(message: string, type: ToastType = 'info'): void {
   const trimmed = String(message || '').trim();
   if (!trimmed) return;
 
   if (isOfflineToastMessage(trimmed)) {
     digitizationLogger.log('warn', 'offline_notice', trimmed, { type });
+    return;
+  }
+
+  if (isUpstreamQuotaOrTransientNotice(trimmed)) {
+    digitizationLogger.log('info', 'upstream_quota_notice', trimmed, { type, upstreamTransient: true });
     return;
   }
 

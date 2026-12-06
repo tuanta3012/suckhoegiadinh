@@ -21,6 +21,7 @@ import {
   FolderHeart,
   FolderSync,
   GitMerge,
+  Hand,
   HeartPulse,
   LayoutGrid,
   KeyRound,
@@ -204,6 +205,7 @@ import {
   type LiveVoiceSessionController,
 } from '../utils/geminiLiveService';
 import {
+  compactVoiceProfile,
   executeFamilyHealthLookup,
   mergeVoiceTranscriptFragment,
   sanitizeVoiceTranscriptText,
@@ -253,6 +255,7 @@ import {
   unregisterHealthWorkspace,
 } from '../utils/workspaceShareRelay';
 import { useConfirmDialog } from '../context/ConfirmDialogContext';
+import { isUpstreamQuotaOrTransientNotice } from '../context/ToastContext';
 import { digitizationLogger, type DigitizationLogEntry } from '../utils/digitizationLogger';
 import { buildApiUrl } from '../utils/apiConfig';
 import {
@@ -1042,6 +1045,7 @@ export function HealthDashboard({
   const [isVoiceMuted, setIsVoiceMuted] = useState(false);
   const [isPttPressed, setIsPttPressed] = useState(false);
   const [voiceAudioLevel, setVoiceAudioLevel] = useState(0);
+  const [voiceNotice, setVoiceNotice] = useState('');
 
   const chatScrollRef = useRef<HTMLDivElement>(null);
   const chatRequestIdRef = useRef(0);
@@ -1066,32 +1070,28 @@ export function HealthDashboard({
       targetProfile: HealthProfile,
       detailOverride?: AssistantDetailLevel,
     ): VoiceSessionContextPayload => {
+      // Strictly only send other family members' names/roles for entity recognition;
+      // their medical profiles are NOT sent initially, and only fetched on-demand when mentioned.
       const otherMemberContexts = membersRef.current
         .filter((m) => m.id !== targetMember.id)
-        .slice(0, 4)
-        .flatMap((m) => {
-          const p = profilesRef.current[m.id];
-          if (!p) return [];
-          return [
-            {
-              memberName: m.name,
-              role: m.role,
-              gender: m.gender,
-              birthDate: m.birthDate,
-              profile: {
-                ...p,
-                assistantOverview: buildAssistantOverviewContext(p),
-              },
-            },
-          ];
-        });
+        .slice(0, 6)
+        .map((m) => ({
+          memberName: m.name,
+          role: m.role,
+          gender: m.gender,
+          birthDate: m.birthDate,
+          profile: {},
+        }));
 
       return {
         memberName: targetMember.name,
-        profile: {
-          ...targetProfile,
-          assistantOverview: buildAssistantOverviewContext(targetProfile),
-        },
+        profile: compactVoiceProfile(
+          {
+            ...targetProfile,
+            assistantOverview: buildAssistantOverviewContext(targetProfile),
+          },
+          { maxEvents: 4 },
+        ),
         history: chatMessagesRef.current.slice(-10).map(({ role, text }) => ({ role, text })),
         familyContexts: otherMemberContexts,
         detailLevel: detailOverride ?? assistantDetailLevelRef.current,
@@ -1553,6 +1553,7 @@ export function HealthDashboard({
       setIsVoiceMuted(false);
       setIsPttPressed(false);
       setVoiceAudioLevel(0);
+      setVoiceNotice('');
       chatRequestIdRef.current += 1;
       setChatMessages([]);
       setChatInput('');
@@ -1571,6 +1572,7 @@ export function HealthDashboard({
       setIsVoiceMuted(false);
       setIsPttPressed(false);
       setVoiceAudioLevel(0);
+      setVoiceNotice('');
       chatRequestIdRef.current += 1;
       setChatMessages([]);
       setChatInput('');
@@ -1598,6 +1600,7 @@ export function HealthDashboard({
     setIsVoiceMuted(false);
     setIsPttPressed(false);
     setVoiceAudioLevel(0);
+    setVoiceNotice('');
     chatRequestIdRef.current += 1;
     const nextOfflineState = loadNativeOfflineState(userEmail);
     setWorkspace(nextOfflineState.workspace);
@@ -9603,8 +9606,11 @@ export function HealthDashboard({
           ? error.message
           : 'Không thể kết nối trợ lý AI lúc này. Vui lòng thử lại.';
       const friendlyErrorText = cleanErrorMessage(rawErrorText);
+      const isUpstreamNotice =
+        isUpstreamQuotaOrTransientNotice(rawErrorText) ||
+        isUpstreamQuotaOrTransientNotice(friendlyErrorText);
       digitizationLogger.log(
-        'error',
+        isUpstreamNotice ? 'info' : 'error',
         'assistant_chat_error',
         `Lỗi Trợ lý AI: ${rawErrorText}`,
         {
@@ -9635,6 +9641,7 @@ export function HealthDashboard({
     setIsVoiceMuted(false);
     setIsPttPressed(false);
     setVoiceAudioLevel(0);
+    setVoiceNotice('');
   }
 
   async function startVoiceConversation() {
@@ -9657,6 +9664,7 @@ export function HealthDashboard({
     setIsVoiceMuted(false);
     setIsPttPressed(false);
     setVoiceAudioLevel(0);
+    setVoiceNotice('');
 
     const finalizeAssistantTurn = () => {
       const { assistantMsgId, citations } = voiceTurnIdsRef.current;
@@ -9783,7 +9791,13 @@ export function HealthDashboard({
           }),
         onError: (friendlyMessage) => {
           if (!isCurrentVoiceSession()) return;
-          showToast(friendlyMessage, 'error');
+          const cleaned = cleanErrorMessage(friendlyMessage);
+          setVoiceNotice(cleaned);
+          digitizationLogger.log(
+            isUpstreamQuotaOrTransientNotice(cleaned) ? 'info' : 'warn',
+            'gemini_live_client_notice',
+            cleaned,
+          );
         },
         onClosed: () => {
           finalizeAssistantTurn();
@@ -9807,7 +9821,13 @@ export function HealthDashboard({
       setIsPttPressed(false);
       setVoiceAudioLevel(0);
       const rawMsg = error instanceof Error ? error.message : 'Không thể bắt đầu cuộc gọi thoại 2 chiều.';
-      showToast(cleanErrorMessage(rawMsg), 'error');
+      const cleaned = cleanErrorMessage(rawMsg);
+      setVoiceNotice(cleaned);
+      digitizationLogger.log(
+        isUpstreamQuotaOrTransientNotice(cleaned) ? 'info' : 'warn',
+        'gemini_live_client_notice',
+        cleaned,
+      );
     }
   }
 
@@ -12235,6 +12255,35 @@ export function HealthDashboard({
                     )}
                   </div>
 
+                  {voiceNotice && (
+                    <div
+                      role="status"
+                      className="flex shrink-0 items-start gap-2 border-t border-amber-200 bg-amber-50/90 px-3 py-2 text-xs text-amber-900 sm:px-5"
+                    >
+                      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                      <div className="min-w-0 flex-1 leading-relaxed">
+                        <span>{voiceNotice}</span>
+                        {canManageAiResources && isUpstreamQuotaOrTransientNotice(voiceNotice) && (
+                          <button
+                            type="button"
+                            onClick={() => setShowAiResourcesModal(true)}
+                            className="ml-2 inline-flex items-center font-bold text-amber-800 underline underline-offset-2 hover:text-amber-950"
+                          >
+                            Mở Tài nguyên AI
+                          </button>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setVoiceNotice('')}
+                        aria-label="Đóng thông báo thoại"
+                        className="rounded-lg p-1 text-amber-700 hover:bg-amber-100"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
+
                   {voiceState === 'idle' || voiceState === 'error' ? (
                     <form
                       onSubmit={(e) => void handleAskAssistant(e)}
@@ -12382,34 +12431,26 @@ export function HealthDashboard({
                           onClick={handleToggleVoiceMicMode}
                           title={
                             voiceMicMode === 'hands_free'
-                              ? 'Đang bật Rảnh tay — chạm để đổi sang Chạm để nói'
-                              : 'Đang bật Chạm để nói — chạm để đổi sang Rảnh tay'
+                              ? 'Chế độ Rảnh tay 2 chiều — Chạm để chuyển sang Nhấn giữ để nói'
+                              : 'Chế độ Nhấn giữ để nói — Chạm để chuyển sang Rảnh tay 2 chiều'
                           }
                           aria-label={
                             voiceMicMode === 'hands_free'
-                              ? 'Đổi sang chế độ chạm để nói'
-                              : 'Đổi sang chế độ rảnh tay'
+                              ? 'Chuyển sang chế độ nhấn giữ để nói'
+                              : 'Chuyển sang chế độ rảnh tay 2 chiều'
                           }
-                          className="flex h-11 items-center justify-center rounded-xl border border-slate-200 bg-white px-2.5 text-[11px] font-semibold text-slate-700 transition hover:bg-slate-50 active:scale-95"
+                          className={`flex h-11 w-11 items-center justify-center rounded-xl border transition active:scale-95 shadow-2xs ${
+                            voiceMicMode === 'hands_free'
+                              ? 'border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100/70'
+                              : 'border-indigo-300 bg-indigo-50 text-indigo-700 hover:bg-indigo-100/70'
+                          }`}
                         >
-                          {voiceMicMode === 'hands_free' ? 'Rảnh tay' : 'Nhấn nói'}
+                          {voiceMicMode === 'hands_free' ? (
+                            <AudioLines className="h-5 w-5" />
+                          ) : (
+                            <Hand className="h-5 w-5" />
+                          )}
                         </button>
-
-                        {voiceMicMode === 'hands_free' && (
-                          <button
-                            type="button"
-                            onClick={handleToggleVoiceMute}
-                            aria-label={isVoiceMuted ? 'Bật lại micro' : 'Tắt tạm micro'}
-                            title={isVoiceMuted ? 'Bật lại micro' : 'Tắt tạm micro'}
-                            className={`flex h-11 w-11 items-center justify-center rounded-xl border transition active:scale-95 ${
-                              isVoiceMuted
-                                ? 'border-amber-200 bg-amber-50 text-amber-700'
-                                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-                            }`}
-                          >
-                            {isVoiceMuted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
-                          </button>
-                        )}
 
                         <button
                           type="button"

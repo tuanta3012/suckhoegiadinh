@@ -338,6 +338,59 @@ export class GeminiQuotaScheduler {
     };
   }
 
+  getPrioritizedProjects(model: string): {
+    available: GeminiProject[];
+    coolingDown: GeminiProject[];
+    unavailableReason?: string;
+  } {
+    const now = Date.now();
+    const ordered = this.getOrderedCandidates(`live:${model}`);
+    const available: GeminiProject[] = [];
+    const coolingDown: GeminiProject[] = [];
+    let unavailableReason: string | undefined;
+
+    for (const project of ordered) {
+      if (this.isProjectDisabled(project.id, now)) {
+        if (!unavailableReason) {
+          unavailableReason = this.projectDisableReasons.get(project.id);
+        }
+        continue;
+      }
+      if (this.isModelDisabled(project.id, model, now)) {
+        const reasonInfo = this.modelDisableReasons.get(`${project.id}:${model}`);
+        if (!unavailableReason && reasonInfo?.detail) {
+          unavailableReason = reasonInfo.detail;
+        }
+        continue;
+      }
+      const usage = this.getUsage(project.id, model);
+      const projectCooldown = Math.max(0, (this.projectCooldownUntil.get(project.id) || 0) - now);
+      const modelCooldown = Math.max(0, usage.cooldownUntil - now);
+      if (projectCooldown > 0 || modelCooldown > 0) {
+        coolingDown.push(project);
+      } else {
+        available.push(project);
+      }
+    }
+
+    available.sort(
+      (left, right) => (this.activeRequests.get(left.id) || 0) - (this.activeRequests.get(right.id) || 0),
+    );
+    coolingDown.sort((left, right) => {
+      const leftCd = Math.max(
+        this.projectCooldownUntil.get(left.id) || 0,
+        this.getUsage(left.id, model).cooldownUntil,
+      );
+      const rightCd = Math.max(
+        this.projectCooldownUntil.get(right.id) || 0,
+        this.getUsage(right.id, model).cooldownUntil,
+      );
+      return leftCd - rightCd;
+    });
+
+    return { available, coolingDown, unavailableReason };
+  }
+
   markRateLimited(projectId: string, model: string, retryAfterMs = 60_000): void {
     const usage = this.getUsage(projectId, model);
     usage.cooldownUntil = Math.max(usage.cooldownUntil, Date.now() + retryAfterMs);

@@ -6,6 +6,8 @@ import {
   downsampleFloat32To16k,
   float32PcmToBase64,
 } from './geminiLiveService';
+import { createGeminiRequestContext } from './geminiRequestContext';
+import { recordLiveProjectFailure } from './geminiUnifiedExecutor';
 
 describe('geminiLiveService helpers', () => {
   afterEach(() => {
@@ -38,5 +40,19 @@ describe('geminiLiveService helpers', () => {
     expect(buildLiveWebSocketUrl('/api/gemini/live?session=xyz')).toBe(
       'wss://api.suckhoegiadinh.app/api/gemini/live?session=xyz',
     );
+  });
+
+  it('prioritizes healthy API keys after 429 or invalid-key live failures', () => {
+    const ctx = createGeminiRequestContext(['AIzaKeyOne1234567890', 'AIzaKeyTwo1234567890', 'AIzaKeyThree12345678']);
+    recordLiveProjectFailure(
+      ctx.scheduler,
+      'account-1',
+      new Error('429 RESOURCE_EXHAUSTED: You exceeded your current quota, check your plan and billing details'),
+    );
+    recordLiveProjectFailure(ctx.scheduler, 'account-2', new Error('403 API_KEY_INVALID'));
+
+    const { available, coolingDown } = ctx.scheduler.getPrioritizedProjects('gemini-4-live');
+    expect(available.map((p) => p.id)).toEqual(['account-3']);
+    expect(coolingDown.map((p) => p.id)).toEqual(['account-1']);
   });
 });
