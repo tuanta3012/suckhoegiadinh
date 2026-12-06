@@ -10924,6 +10924,17 @@ export function HealthDashboard({
                         keyboardEvent.preventDefault();
                         toggleEventExpansion();
                       };
+                      const handleTimelineCardClick = (clickEvent: React.MouseEvent<HTMLDivElement>) => {
+                        if (!(clickEvent.target instanceof Element)) return;
+                        if (
+                          clickEvent.target.closest(
+                            'button, a, input, textarea, select, [role="button"], [role="menuitem"]',
+                          )
+                        ) {
+                          return;
+                        }
+                        toggleEventExpansion();
+                      };
                       const visibleDoctorName =
                         hasMultipleTimelineEvents && !isEventExpanded ? undefined : distilled.doctorName;
                       const shouldStackFacilityAndDoctor =
@@ -10938,7 +10949,12 @@ export function HealthDashboard({
                             highlightedTimelineEventId === event.id
                               ? 'border-emerald-400 ring-2 ring-emerald-300 shadow-md'
                               : 'border-slate-200/80 hover:border-emerald-300'
+                          }${
+                            hasMultipleTimelineEvents ? ' cursor-pointer' : ''
                           }`}
+                          onClick={
+                            hasMultipleTimelineEvents ? handleTimelineCardClick : undefined
+                          }
                         >
                           {/* Event Header Top Bar */}
                           <div className="flex items-center justify-between gap-2.5 w-full border-b border-slate-100 pb-2.5">
@@ -11184,6 +11200,18 @@ export function HealthDashboard({
                                     </span>
                                   </p>
                                 )}
+                              </div>
+                            )}
+                            {hasMultipleTimelineEvents && !isEventExpanded && distilled.followUpText && (
+                              <div className="flex items-center gap-1.5 pt-1 text-[11px] font-semibold text-amber-800">
+                                <Calendar className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+                                <span>
+                                  Hẹn tái khám:{' '}
+                                  <HighlightedKeywordText
+                                    text={distilled.followUpText}
+                                    keyword={timelineKeyword}
+                                  />
+                                </span>
                               </div>
                             )}
                             {isEventExpanded && (distilled.samplingTime || distilled.reportTime) && (
@@ -11687,6 +11715,15 @@ export function HealthDashboard({
                             </div>
                           )}
                             </>
+                          )}
+                          {hasMultipleTimelineEvents && !isEventExpanded && (
+                            <div
+                              aria-hidden="true"
+                              className="pointer-events-none flex flex-col items-center pt-1 text-emerald-500/60"
+                            >
+                              <span className="h-0.5 w-12 rounded-full bg-gradient-to-r from-transparent via-emerald-300/70 to-transparent" />
+                              <ChevronDown className="-mt-0.5 h-4 w-4 animate-pulse" />
+                            </div>
                           )}
                         </div>
                       );
