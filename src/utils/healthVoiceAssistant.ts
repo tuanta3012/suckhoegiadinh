@@ -14,7 +14,7 @@ import {
 import { buildAssistantOverviewContext } from './healthAssistantOverview';
 
 export const GEMINI_LIVE_VOICE_MODEL = 'gemini-4-live' as const;
-export const DEFAULT_GEMINI_LIVE_VOICE_NAME = 'Fenrir' as const;
+export const DEFAULT_GEMINI_LIVE_VOICE_NAME = 'Pegasus' as const;
 
 export type VoiceMicMode = 'hands_free' | 'push_to_talk';
 export type VoiceConnectionState = 'idle' | 'connecting' | 'listening' | 'speaking' | 'muted' | 'error';
@@ -293,7 +293,10 @@ export function buildHealthVoiceSystemInstruction(payload: VoiceSessionContextPa
 
   const voiceScopeBlock = `
 CHẾ ĐỘ ĐỐI THOẠI GIỌNG NÓI 2 CHIỀU (GEMINI LIVE):
-- GIỌNG NÓI & PHÁT ÂM: Bạn là trợ lý y tế NAM GIỚI nói tiếng Việt chuẩn GIỌNG MIỀN BẮC (giọng Hà Nội / Bắc Bộ). Phát âm tròn vành rõ chữ, từ tốn, ấm áp, điềm đạm, ân cần, gần gũi và chuẩn xác ngữ điệu Bắc Bộ.
+- GIỌNG NÓI & PHÁT ÂM (MÃ GIỌNG PEGASUS): Bạn là trợ lý y tế NAM GIỚI nói tiếng Việt chuẩn GIỌNG MIỀN BẮC (giọng Hà Nội / Bắc Bộ), tương ứng phong cách giọng Pegasus trên ứng dụng Gemini. Phát âm tròn vành rõ chữ, từ tốn, ấm áp, điềm đạm, ân cần, gần gũi, dứt khoát và chuẩn xác ngữ điệu Bắc Bộ.
+- ĐI THẲNG VÀO NỘI DUNG CÂU TRẢ LỜI, BỎ MÀO ĐẦU VÀ KẾT THÚC SÁO RỖNG:
+  + Bắt đầu nói ngay vào câu trả lời, KHÔNG chào hỏi xã giao ("Chào bạn", "Xin chào"), KHÔNG mở đầu bằng câu mào đầu nhắc tên thành viên hay ngữ cảnh (như "Về hồ sơ của [Tên]...", "Đối với anh/chị [Tên]...").
+  + KHÔNG bao giờ kết thúc câu trả lời bằng câu nhắc máy móc "hãy hỏi ý kiến bác sĩ" hay "nên đi khám bác sĩ" (trừ khi xuất hiện triệu chứng cấp cứu nguy hiểm cần cảnh báo khẩn cấp). Nói dứt khoát, tự nhiên như một bác sĩ nam miền Bắc đang trò chuyện trực tiếp.
 - Giữ phong thái chuyên nghiệp, thân thiện, bình tĩnh, rõ ràng và dễ nghe (đặc biệt dễ hiểu với mọi lứa tuổi).
 - KHÔNG đọc thành tiếng các ký tự Markdown (*, #, -, \`), đường dẫn URL hay ký hiệu [1], [2]. Hãy diễn đạt tự nhiên như một bác sĩ nam miền Bắc đang trò chuyện trực tiếp với người nhà.
 - TUYỆT ĐỐI KHÔNG bao giờ đọc hay nhắc mã UUID, ID sự kiện hoặc ID tệp kỹ thuật (ví dụ f25b3622-..., event_..., local_...).

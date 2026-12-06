@@ -66,16 +66,16 @@ const sampleProfiles: Record<string, HealthProfile> = {
 };
 
 describe('healthVoiceAssistant', () => {
-  it('uses gemini-4-live, Fenrir male voice, and configures all tools as NON_BLOCKING', () => {
+  it('uses gemini-4-live, Pegasus northern male voice, and configures all tools as NON_BLOCKING', () => {
     expect(GEMINI_LIVE_VOICE_MODEL).toBe('gemini-4-live');
-    expect(DEFAULT_GEMINI_LIVE_VOICE_NAME).toBe('Fenrir');
+    expect(DEFAULT_GEMINI_LIVE_VOICE_NAME).toBe('Pegasus');
     expect(HEALTH_VOICE_TOOL_DECLARATIONS.length).toBe(2);
     for (const declaration of HEALTH_VOICE_TOOL_DECLARATIONS) {
       expect(declaration.behavior).toBe(Behavior.NON_BLOCKING);
     }
   });
 
-  it('builds voice system instruction with member profile, cross-member context, detail level, northern male voice, and no technical IDs', () => {
+  it('builds voice system instruction with member profile, cross-member context, detail level, northern male voice, direct response rules, and no technical IDs', () => {
     const instruction = buildHealthVoiceSystemInstruction({
       memberName: 'Vũ Thị Tú Anh',
       profile: sampleProfiles.m1,
@@ -87,6 +87,9 @@ describe('healthVoiceAssistant', () => {
     expect(instruction).toContain('Vũ Thị Tú Anh');
     expect(instruction).toContain('Nguyễn Văn Tuấn');
     expect(instruction).toContain('GIỌNG MIỀN BẮC');
+    expect(instruction).toContain('PEGASUS');
+    expect(instruction).toContain('ĐI THẲNG VÀO NỘI DUNG CÂU TRẢ LỜI');
+    expect(instruction).toContain('KHÔNG chào hỏi xã giao');
     expect(instruction).toContain('Mức CÔ ĐỌNG');
     expect(instruction).toContain('Esomeprazol');
     expect(instruction).not.toContain('f25b3622-b83c-4290-85d6-6e07917afb53');
