@@ -56,6 +56,7 @@ import {
   type HealthAssistantCitation,
   type HealthAssistantHistoryMessage,
 } from './healthAssistantContext';
+import { sanitizeAssistantResponseText } from './assistantMessageFormatting';
 
 export type { AssistantDetailLevel };
 
@@ -774,12 +775,20 @@ async function extractServerHealthEvent(
         file, member, mimeType, base64Data, clientGeminiKeys, requestId, onProgress, options,
       );
     }
-    digitizationLogger.log('error', 'api_response_error', 'Gemini gateway trả lỗi cho OCR.', {
-      requestId,
-      endpoint: 'extract-health-event',
-      status: response.status,
-      durationMs: Date.now() - requestStartedAt,
-    }, Date.now() - requestStartedAt);
+    const isTransientOrRateLimit =
+      response.status === 429 || response.status === 502 || response.status === 503 || response.status === 504;
+    digitizationLogger.log(
+      isTransientOrRateLimit ? 'warn' : 'error',
+      'api_response_error',
+      'Gemini gateway trả lỗi cho OCR.',
+      {
+        requestId,
+        endpoint: 'extract-health-event',
+        status: response.status,
+        durationMs: Date.now() - requestStartedAt,
+      },
+      Date.now() - requestStartedAt,
+    );
     await readApiJson<never>(response, 'Server Gemini (extract-health-event)');
   }
 
@@ -1195,11 +1204,12 @@ export async function askHealthAssistant(
     detailLevel,
     stream: false,
   });
-  if (typeof data.answer !== 'string' || !data.answer.trim()) {
+  const cleanedAnswer = typeof data.answer === 'string' ? sanitizeAssistantResponseText(data.answer) : '';
+  if (!cleanedAnswer.trim()) {
     throw new Error('Trợ lý AI chưa trả về câu trả lời hợp lệ. Vui lòng thử lại.');
   }
   return {
-    answer: data.answer,
+    answer: cleanedAnswer,
     citations: normalizeHealthAssistantCitations(data.citations),
   };
 }
@@ -1272,12 +1282,19 @@ async function callGeminiStream(
         { isMissingGatewayRoute: true },
       );
     }
-    digitizationLogger.log('error', 'api_response_error', `Gemini gateway trả lỗi cho stream (${endpoint}, HTTP ${status}).`, {
-      requestId,
-      endpoint,
-      status,
-      durationMs: Date.now() - requestStartedAt,
-    }, Date.now() - requestStartedAt);
+    const isTransientOrRateLimit = status === 429 || status === 502 || status === 503 || status === 504;
+    digitizationLogger.log(
+      isTransientOrRateLimit ? 'warn' : 'error',
+      'api_response_error',
+      `Gemini gateway trả lỗi cho stream (${endpoint}, HTTP ${status}).`,
+      {
+        requestId,
+        endpoint,
+        status,
+        durationMs: Date.now() - requestStartedAt,
+      },
+      Date.now() - requestStartedAt,
+    );
     if (status === 502 || status === 503 || status === 504) {
       const textBody = await response.text().catch(() => '');
       throw new BackendGatewayError(
@@ -1400,7 +1417,7 @@ export async function streamHealthAssistant(
   };
 
   try {
-    return await callGeminiStream(
+    const streamResult = await callGeminiStream(
       'ask-assistant',
       {
         question,
@@ -1414,6 +1431,10 @@ export async function streamHealthAssistant(
       onSources,
       requestId,
     );
+    return {
+      ...streamResult,
+      answer: sanitizeAssistantResponseText(streamResult.answer),
+    };
   } catch (error) {
     if (emittedChunks) {
       const cleaned = cleanErrorMessage(getRawErrorDetails(error).errorMessage);
@@ -1421,11 +1442,18 @@ export async function streamHealthAssistant(
     }
     if (!shouldFallbackToDirectGemini(error)) {
       const rawInfo = getRawErrorDetails(error);
-      digitizationLogger.log('error', 'assistant_stream_error', `Trợ lý AI stream thất bại: ${rawInfo.errorMessage}`, {
-        requestId,
-        errorName: rawInfo.errorName,
-        errorMessage: rawInfo.errorMessage,
-      });
+      const isUpstreamRateLimitOrTransient =
+        /429|RESOURCE_EXHAUSTED|503|504|502|vượt hạn mức|hết quota|quá tải|giới hạn tần suất/i.test(rawInfo.errorMessage);
+      digitizationLogger.log(
+        isUpstreamRateLimitOrTransient ? 'warn' : 'error',
+        'assistant_stream_error',
+        `Trợ lý AI stream thất bại: ${rawInfo.errorMessage}`,
+        {
+          requestId,
+          errorName: rawInfo.errorName,
+          errorMessage: rawInfo.errorMessage,
+        },
+      );
       const cleaned = cleanErrorMessage(rawInfo.errorMessage);
       if (error instanceof Error && error.message === cleaned) throw error;
       throw new Error(cleaned, { cause: error });
@@ -1475,7 +1503,7 @@ export async function streamHealthAssistant(
           if (chunk) directEmittedChunks = true;
           onChunk(chunk);
         });
-        return { answer: text, citations: research.citations };
+        return { answer: sanitizeAssistantResponseText(text), citations: research.citations };
       } catch (directStreamError) {
         if (directEmittedChunks) throw directStreamError;
         const streamErrInfo = getRawErrorDetails(directStreamError);
@@ -1492,8 +1520,9 @@ export async function streamHealthAssistant(
           requestContext,
           requestId,
         });
-        if (text) onChunk(text);
-        return { answer: text, citations: research.citations };
+        const cleanedText = sanitizeAssistantResponseText(text);
+        if (cleanedText) onChunk(cleanedText);
+        return { answer: cleanedText, citations: research.citations };
       }
     } catch (fallbackError) {
       const errInfo = getRawErrorDetails(fallbackError);

@@ -1,7 +1,9 @@
 {
   "name": "Sức khỏe gia đình",
   "description": "Lưu trữ tài liệu y tế trên Google Drive và theo dõi hồ sơ sức khỏe gia đình theo thời gian.",
-  "requestFramePermissions": [],
+  "requestFramePermissions": [
+    "microphone"
+  ],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
   ]

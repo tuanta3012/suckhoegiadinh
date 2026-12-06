@@ -3,6 +3,8 @@ import {
   AlertCircle,
   AlertTriangle,
   ArrowRight,
+  AudioLines,
+  BookOpenText,
   Calendar,
   Check,
   CheckCircle2,
@@ -26,11 +28,15 @@ import {
   LogIn,
   LogOut,
   Mail,
+  Mic,
+  MicOff,
   MoreVertical,
   Pencil,
+  PhoneOff,
   Pill,
   Plus,
   RefreshCw,
+  Scale,
   Search,
   Send,
   ShieldAlert,
@@ -44,6 +50,7 @@ import {
   Users,
   ChevronRight,
   X,
+  Zap,
 } from 'lucide-react';
 import { App as CapacitorApp } from '@capacitor/app';
 import { Browser } from '@capacitor/browser';
@@ -191,8 +198,21 @@ import {
   findReferencedFamilyMembers,
   type HealthAssistantCitation,
 } from '../utils/healthAssistantContext';
+import { buildAssistantOverviewContext } from '../utils/healthAssistantOverview';
+import {
+  startLiveVoiceSession,
+  type LiveVoiceSessionController,
+} from '../utils/geminiLiveService';
+import {
+  executeFamilyHealthLookup,
+  mergeVoiceTranscriptFragment,
+  sanitizeVoiceTranscriptText,
+  type VoiceConnectionState,
+  type VoiceMicMode,
+  type VoiceSessionContextPayload,
+} from '../utils/healthVoiceAssistant';
 import { parseAssistantMessageLinks } from '../utils/assistantMessageLinks';
-import { parseAssistantMessageBlocks } from '../utils/assistantMessageFormatting';
+import { parseAssistantMessageBlocks, sanitizeAssistantResponseText } from '../utils/assistantMessageFormatting';
 import { DigitizationProgressTrackerModal, type TrackerStep } from './DigitizationProgressTrackerModal';
 import { getPdfPageCount } from '../utils/pdfPageBatches';
 import { RawFilesManagerModal } from './RawFilesManagerModal';
@@ -735,7 +755,7 @@ function renderAssistantMessage(
     });
 
   if (!formatMarkdown) {
-    return <span className="whitespace-pre-wrap">{renderPlainText(text, 'plain')}</span>;
+    return <span className="whitespace-pre-wrap">{renderPlainText(sanitizeAssistantResponseText(text), 'plain')}</span>;
   }
 
   const renderInline = (line: string, keyPrefix: string): React.ReactNode[] => {
@@ -781,7 +801,7 @@ function renderAssistantMessage(
         return (
           <ListTag
             key={key}
-            className={`space-y-1.5 pl-5 leading-7 text-slate-800 ${
+            className={`space-y-1.5 pl-4 leading-relaxed text-slate-800 ${
               block.type === 'ordered-list' ? 'list-decimal' : 'list-disc marker:text-emerald-600'
             }`}
           >
@@ -1009,15 +1029,92 @@ export function HealthDashboard({
     }
     return 'balanced';
   });
+  const [voiceState, setVoiceState] = useState<VoiceConnectionState>('idle');
+  const [voiceMicMode, setVoiceMicMode] = useState<VoiceMicMode>(() => {
+    if (typeof window !== 'undefined') {
+      const saved = localStorage.getItem('health_assistant_voice_mic_mode');
+      if (saved === 'push_to_talk' || saved === 'hands_free') {
+        return saved;
+      }
+    }
+    return 'hands_free';
+  });
+  const [isVoiceMuted, setIsVoiceMuted] = useState(false);
+  const [isPttPressed, setIsPttPressed] = useState(false);
+  const [voiceAudioLevel, setVoiceAudioLevel] = useState(0);
+
+  const chatScrollRef = useRef<HTMLDivElement>(null);
+  const chatRequestIdRef = useRef(0);
+  const voiceControllerRef = useRef<LiveVoiceSessionController | null>(null);
+  const voiceTurnIdsRef = useRef<{
+    userMsgId: string | null;
+    assistantMsgId: string | null;
+    citations: HealthAssistantCitation[];
+  }>({ userMsgId: null, assistantMsgId: null, citations: [] });
+  const voiceTranscriptDraftRef = useRef<{ user: string; assistant: string }>({ user: '', assistant: '' });
+  const lastVoiceLevelPaintRef = useRef(0);
+  const chatMessagesRef = useRef<ChatMessage[]>([]);
+  chatMessagesRef.current = chatMessages;
+  const membersRef = useRef<FamilyMember[]>([]);
+  const selectedMemberRef = useRef<FamilyMember | null>(null);
+  const assistantDetailLevelRef = useRef<AssistantDetailLevel>(assistantDetailLevel);
+  assistantDetailLevelRef.current = assistantDetailLevel;
+
+  const buildVoiceContextForMember = useCallback(
+    (
+      targetMember: FamilyMember,
+      targetProfile: HealthProfile,
+      detailOverride?: AssistantDetailLevel,
+    ): VoiceSessionContextPayload => {
+      const otherMemberContexts = membersRef.current
+        .filter((m) => m.id !== targetMember.id)
+        .slice(0, 4)
+        .flatMap((m) => {
+          const p = profilesRef.current[m.id];
+          if (!p) return [];
+          return [
+            {
+              memberName: m.name,
+              role: m.role,
+              gender: m.gender,
+              birthDate: m.birthDate,
+              profile: {
+                ...p,
+                assistantOverview: buildAssistantOverviewContext(p),
+              },
+            },
+          ];
+        });
+
+      return {
+        memberName: targetMember.name,
+        profile: {
+          ...targetProfile,
+          assistantOverview: buildAssistantOverviewContext(targetProfile),
+        },
+        history: chatMessagesRef.current.slice(-10).map(({ role, text }) => ({ role, text })),
+        familyContexts: otherMemberContexts,
+        detailLevel: detailOverride ?? assistantDetailLevelRef.current,
+      };
+    },
+    [],
+  );
 
   const handleDetailLevelChange = (level: AssistantDetailLevel) => {
     setAssistantDetailLevel(level);
+    assistantDetailLevelRef.current = level;
     try {
       localStorage.setItem('health_assistant_detail_level', level);
     } catch {}
+    if (voiceControllerRef.current && selectedMemberRef.current) {
+      const currentProfile = profilesRef.current[selectedMemberRef.current.id];
+      if (currentProfile) {
+        voiceControllerRef.current.updateContext(
+          buildVoiceContextForMember(selectedMemberRef.current, currentProfile, level),
+        );
+      }
+    }
   };
-  const chatScrollRef = useRef<HTMLDivElement>(null);
-  const chatRequestIdRef = useRef(0);
   const [selectedMetric, setSelectedMetric] = useState('');
   const [timelineFilter, setTimelineFilter] = useState<string>('all');
   const [timelineKeyword, setTimelineKeyword] = useState<string>('');
@@ -1133,7 +1230,14 @@ export function HealthDashboard({
     const chatContainer = chatScrollRef.current;
     if (!chatContainer) return;
     chatContainer.scrollTo({ top: chatContainer.scrollHeight, behavior: 'smooth' });
-  }, [activeTab, chatMessages.length, isChatting]);
+  }, [activeTab, chatMessages, isChatting, voiceState]);
+
+  useEffect(() => {
+    return () => {
+      voiceControllerRef.current?.close();
+      voiceControllerRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
@@ -1443,6 +1547,12 @@ export function HealthDashboard({
   useEffect(() => {
     if (previousSelectedMemberIdRef.current !== selectedMemberId) {
       previousSelectedMemberIdRef.current = selectedMemberId;
+      voiceControllerRef.current?.close();
+      voiceControllerRef.current = null;
+      setVoiceState('idle');
+      setIsVoiceMuted(false);
+      setIsPttPressed(false);
+      setVoiceAudioLevel(0);
       chatRequestIdRef.current += 1;
       setChatMessages([]);
       setChatInput('');
@@ -1455,6 +1565,12 @@ export function HealthDashboard({
   useEffect(() => {
     if (previousWorkspaceRootRef.current !== workspace?.rootFolderId) {
       previousWorkspaceRootRef.current = workspace?.rootFolderId;
+      voiceControllerRef.current?.close();
+      voiceControllerRef.current = null;
+      setVoiceState('idle');
+      setIsVoiceMuted(false);
+      setIsPttPressed(false);
+      setVoiceAudioLevel(0);
       chatRequestIdRef.current += 1;
       setChatMessages([]);
       setChatInput('');
@@ -1476,6 +1592,12 @@ export function HealthDashboard({
     if (previousUserEmailRef.current === normalizedUserEmail) return;
     previousUserEmailRef.current = normalizedUserEmail;
     discoveryAttemptedRef.current = false;
+    voiceControllerRef.current?.close();
+    voiceControllerRef.current = null;
+    setVoiceState('idle');
+    setIsVoiceMuted(false);
+    setIsPttPressed(false);
+    setVoiceAudioLevel(0);
     chatRequestIdRef.current += 1;
     const nextOfflineState = loadNativeOfflineState(userEmail);
     setWorkspace(nextOfflineState.workspace);
@@ -3769,6 +3891,7 @@ export function HealthDashboard({
     onNotification: showToast,
   });
   const members = prioritizeMemberForEmail(workspace?.family.members || [], userEmail);
+  membersRef.current = members;
   const realMembers = useMemo(() => excludeOcrBufferMembers(members), [members]);
   const visibleMembers = realMembers;
   const duplicateMemberPairs = useMemo<DuplicateMemberPair[]>(
@@ -3868,6 +3991,7 @@ export function HealthDashboard({
   }, [driveAuthorized, showToast, workspace?.rootFolderId]);
   const selectedMember =
     realMembers.find((m) => m.id === selectedMemberId) || realMembers[0] || null;
+  selectedMemberRef.current = selectedMember;
   const selectedProfile = selectedMember ? profiles[selectedMember.id] : null;
   const trackerMember =
     members.find((member) => member.id === trackerState.memberId) || selectedMember;
@@ -9501,6 +9625,219 @@ export function HealthDashboard({
       if (isCurrentRequest()) setIsChatting(false);
     }
   }
+
+  function stopVoiceConversation() {
+    voiceControllerRef.current?.close();
+    voiceControllerRef.current = null;
+    voiceTurnIdsRef.current = { userMsgId: null, assistantMsgId: null, citations: [] };
+    voiceTranscriptDraftRef.current = { user: '', assistant: '' };
+    setVoiceState('idle');
+    setIsVoiceMuted(false);
+    setIsPttPressed(false);
+    setVoiceAudioLevel(0);
+  }
+
+  async function startVoiceConversation() {
+    if (!selectedMember || !selectedProfile || isChatting) return;
+    if (voiceControllerRef.current || voiceState === 'connecting') {
+      stopVoiceConversation();
+      return;
+    }
+
+    const callMemberId = selectedMember.id;
+    const callWorkspaceRootId = workspaceRef.current?.rootFolderId;
+    const callUserEmail = authIdentityRef.current.userEmail;
+    const isCurrentVoiceSession = () =>
+      selectedMemberIdRef.current === callMemberId &&
+      workspaceRef.current?.rootFolderId === callWorkspaceRootId &&
+      authIdentityRef.current.userEmail === callUserEmail;
+
+    voiceTurnIdsRef.current = { userMsgId: null, assistantMsgId: null, citations: [] };
+    voiceTranscriptDraftRef.current = { user: '', assistant: '' };
+    setIsVoiceMuted(false);
+    setIsPttPressed(false);
+    setVoiceAudioLevel(0);
+
+    const finalizeAssistantTurn = () => {
+      const { assistantMsgId, citations } = voiceTurnIdsRef.current;
+      const finalAssistantText = sanitizeAssistantResponseText(voiceTranscriptDraftRef.current.assistant);
+      if (assistantMsgId && finalAssistantText) {
+        const finalTime = formatTimeVN(new Date());
+        setChatMessages((prev) =>
+          prev.map((msg) =>
+            msg.id === assistantMsgId
+              ? {
+                  ...msg,
+                  text: finalAssistantText,
+                  citations: citations.length > 0 ? citations : msg.citations,
+                  timestamp: msg.timestamp || finalTime,
+                }
+              : msg,
+          ),
+        );
+      }
+      voiceTurnIdsRef.current = { userMsgId: null, assistantMsgId: null, citations: [] };
+      voiceTranscriptDraftRef.current = { user: '', assistant: '' };
+    };
+
+    try {
+      const controller = await startLiveVoiceSession({
+        context: buildVoiceContextForMember(selectedMember, selectedProfile),
+        initialMicMode: voiceMicMode,
+        onStateChange: (nextState) => {
+          if (!isCurrentVoiceSession()) return;
+          setVoiceState(nextState);
+        },
+        onAudioLevel: (level) => {
+          const now = Date.now();
+          if (level === 0 || now - lastVoiceLevelPaintRef.current >= 70) {
+            lastVoiceLevelPaintRef.current = now;
+            setVoiceAudioLevel(level);
+          }
+        },
+        onInputTranscript: (fragment) => {
+          if (!isCurrentVoiceSession()) return;
+          if (voiceTurnIdsRef.current.assistantMsgId) {
+            finalizeAssistantTurn();
+          }
+          const merged = sanitizeVoiceTranscriptText(
+            mergeVoiceTranscriptFragment(voiceTranscriptDraftRef.current.user, fragment),
+          );
+          if (!merged) return;
+          voiceTranscriptDraftRef.current.user = merged;
+          if (!voiceTurnIdsRef.current.userMsgId) {
+            voiceTurnIdsRef.current.userMsgId = `voice_user_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+          }
+          const msgId = voiceTurnIdsRef.current.userMsgId;
+          const timeStr = formatTimeVN(new Date());
+          setChatMessages((prev) => {
+            const exists = prev.some((m) => m.id === msgId);
+            if (!exists) {
+              return [...prev, { id: msgId, role: 'user', text: merged, timestamp: timeStr }];
+            }
+            return prev.map((m) => (m.id === msgId ? { ...m, text: merged } : m));
+          });
+        },
+        onOutputTranscript: (fragment) => {
+          if (!isCurrentVoiceSession()) return;
+          voiceTurnIdsRef.current.userMsgId = null;
+          voiceTranscriptDraftRef.current.user = '';
+
+          const merged = sanitizeAssistantResponseText(
+            mergeVoiceTranscriptFragment(voiceTranscriptDraftRef.current.assistant, fragment),
+          );
+          if (!merged) return;
+          voiceTranscriptDraftRef.current.assistant = merged;
+          if (!voiceTurnIdsRef.current.assistantMsgId) {
+            voiceTurnIdsRef.current.assistantMsgId = `voice_ai_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+          }
+          const msgId = voiceTurnIdsRef.current.assistantMsgId;
+          const citations = [...voiceTurnIdsRef.current.citations];
+          setChatMessages((prev) => {
+            const exists = prev.some((m) => m.id === msgId);
+            if (!exists) {
+              return [...prev, { id: msgId, role: 'assistant', text: merged, citations }];
+            }
+            return prev.map((m) =>
+              m.id === msgId
+                ? {
+                    ...m,
+                    text: merged,
+                    citations: citations.length > 0 ? citations : m.citations,
+                  }
+                : m,
+            );
+          });
+        },
+        onCitations: (incomingCitations) => {
+          if (!isCurrentVoiceSession() || incomingCitations.length === 0) return;
+          const existingUrls = new Set(voiceTurnIdsRef.current.citations.map((c) => c.url));
+          const mergedCitations = [
+            ...voiceTurnIdsRef.current.citations,
+            ...incomingCitations.filter((c) => !existingUrls.has(c.url)),
+          ].slice(0, 6);
+          voiceTurnIdsRef.current.citations = mergedCitations;
+
+          const activeAssistantId = voiceTurnIdsRef.current.assistantMsgId;
+          if (activeAssistantId) {
+            setChatMessages((prev) =>
+              prev.map((m) => (m.id === activeAssistantId ? { ...m, citations: mergedCitations } : m)),
+            );
+          }
+        },
+        onInterrupted: () => {
+          if (!isCurrentVoiceSession()) return;
+          finalizeAssistantTurn();
+        },
+        onTurnComplete: () => {
+          if (!isCurrentVoiceSession()) return;
+          finalizeAssistantTurn();
+        },
+        onLookupFamilyDetails: (args) =>
+          executeFamilyHealthLookup({
+            members: membersRef.current,
+            profiles: profilesRef.current,
+            selectedMemberId: selectedMemberIdRef.current,
+            memberQuery: args.memberQuery,
+            topic: args.topic,
+          }),
+        onError: (friendlyMessage) => {
+          if (!isCurrentVoiceSession()) return;
+          showToast(friendlyMessage, 'error');
+        },
+        onClosed: () => {
+          finalizeAssistantTurn();
+          voiceControllerRef.current = null;
+          setVoiceState('idle');
+          setIsVoiceMuted(false);
+          setIsPttPressed(false);
+          setVoiceAudioLevel(0);
+        },
+      });
+
+      if (!isCurrentVoiceSession()) {
+        controller.close();
+        return;
+      }
+      voiceControllerRef.current = controller;
+    } catch (error) {
+      voiceControllerRef.current = null;
+      setVoiceState('idle');
+      setIsVoiceMuted(false);
+      setIsPttPressed(false);
+      setVoiceAudioLevel(0);
+      const rawMsg = error instanceof Error ? error.message : 'Không thể bắt đầu cuộc gọi thoại 2 chiều.';
+      showToast(cleanErrorMessage(rawMsg), 'error');
+    }
+  }
+
+  function handleToggleVoiceMicMode() {
+    const nextMode: VoiceMicMode = voiceMicMode === 'hands_free' ? 'push_to_talk' : 'hands_free';
+    setVoiceMicMode(nextMode);
+    setIsPttPressed(false);
+    try {
+      localStorage.setItem('health_assistant_voice_mic_mode', nextMode);
+    } catch {}
+    voiceControllerRef.current?.setMicMode(nextMode);
+  }
+
+  function handleToggleVoiceMute() {
+    const nextMuted = !isVoiceMuted;
+    setIsVoiceMuted(nextMuted);
+    voiceControllerRef.current?.setMuted(nextMuted);
+  }
+
+  function handlePttStart() {
+    if (voiceMicMode !== 'push_to_talk' || isVoiceMuted) return;
+    setIsPttPressed(true);
+    voiceControllerRef.current?.setPushToTalkActive(true);
+  }
+
+  function handlePttEnd() {
+    if (!isPttPressed) return;
+    setIsPttPressed(false);
+    voiceControllerRef.current?.setPushToTalkActive(false);
+  }
   async function handleAiSummary(model: string = getPreferredAnalysisModel()) {
     if (!selectedMember || !selectedProfile) return;
     setIsSummarizing(true);
@@ -10220,7 +10557,7 @@ export function HealthDashboard({
       <main
         ref={mainContentRef}
         className={activeTab === 'assistant'
-          ? 'flex-1 min-h-0 max-w-6xl w-full mx-auto px-3 sm:px-4 pt-2 sm:pt-3 pb-2 sm:pb-3 overflow-hidden flex flex-col'
+          ? 'flex-1 min-h-0 w-full mx-auto px-0 pt-0 pb-0 sm:px-6 sm:pt-3 sm:pb-3 sm:max-w-4xl lg:max-w-5xl overflow-hidden flex flex-col'
           : 'main-scroll-container flex-1 min-h-0 w-full overflow-y-auto overflow-x-hidden overscroll-y-contain'}
       >
         <div
@@ -11732,10 +12069,10 @@ export function HealthDashboard({
             )}
             {/* VIEW 3: TRỢ LÝ AI (HEALTH CHAT ASSISTANT) */}
             {activeTab === 'assistant' && (
-              <div className={`mx-auto flex h-full min-h-0 w-full max-w-2xl md:max-w-3xl flex-col gap-2.5 ${tabSlideClass}`}>
-                <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-sm">
+              <div className={`flex h-full min-h-0 w-full flex-col ${tabSlideClass}`}>
+                <section className="flex min-h-0 flex-1 flex-col overflow-hidden bg-white sm:rounded-2xl sm:border sm:border-slate-200/80 sm:shadow-sm">
                   {/* Toolbar tùy chỉnh mức độ cô đọng */}
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/80 px-3 py-2 sm:px-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/70 px-4 py-2 sm:px-5">
                     <div className="flex items-center gap-1.5 min-w-0">
                       <Sparkles className="h-4 w-4 text-emerald-600 shrink-0" />
                       <span className="text-xs font-bold text-slate-800">Trợ lý AI</span>
@@ -11746,57 +12083,55 @@ export function HealthDashboard({
                       )}
                     </div>
 
-                    <div className="flex items-center gap-1.5">
-                      <div className="flex items-center gap-0.5 rounded-xl bg-slate-200/70 p-0.5 text-xs">
+                    <div className="flex items-center">
+                      <div
+                        role="group"
+                        aria-label="Mức độ chi tiết câu trả lời"
+                        className="flex items-center gap-0.5 rounded-xl bg-slate-200/70 p-0.5"
+                      >
                         <button
                           type="button"
                           onClick={() => handleDetailLevelChange('concise')}
-                          className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
+                          className={`flex h-8 w-9 items-center justify-center rounded-lg transition active:scale-95 ${
                             assistantDetailLevel === 'concise'
                               ? 'bg-white text-emerald-700 shadow-xs'
-                              : 'text-slate-600 hover:text-slate-900'
+                              : 'text-slate-500 hover:text-slate-800'
                           }`}
                           title="Cô đọng: Trả lời súc tích, đi thẳng vào các ý chính và hành động (~80-140 từ)"
+                          aria-label="Cô đọng"
+                          aria-pressed={assistantDetailLevel === 'concise'}
                         >
-                          Cô đọng
+                          <Zap className="h-4 w-4" />
                         </button>
                         <button
                           type="button"
                           onClick={() => handleDetailLevelChange('balanced')}
-                          className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
+                          className={`flex h-8 w-9 items-center justify-center rounded-lg transition active:scale-95 ${
                             assistantDetailLevel === 'balanced'
                               ? 'bg-white text-emerald-700 shadow-xs'
-                              : 'text-slate-600 hover:text-slate-900'
+                              : 'text-slate-500 hover:text-slate-800'
                           }`}
                           title="Cân bằng: Mức tiêu chuẩn, giải thích vừa đủ và giải pháp thực tế (~180-260 từ)"
+                          aria-label="Cân bằng"
+                          aria-pressed={assistantDetailLevel === 'balanced'}
                         >
-                          Cân bằng
+                          <Scale className="h-4 w-4" />
                         </button>
                         <button
                           type="button"
                           onClick={() => handleDetailLevelChange('detailed')}
-                          className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
+                          className={`flex h-8 w-9 items-center justify-center rounded-lg transition active:scale-95 ${
                             assistantDetailLevel === 'detailed'
                               ? 'bg-white text-emerald-700 shadow-xs'
-                              : 'text-slate-600 hover:text-slate-900'
+                              : 'text-slate-500 hover:text-slate-800'
                           }`}
                           title="Chi tiết: Phân tích chuyên sâu về cơ chế, hoạt chất, mức liều & dinh dưỡng toàn diện"
+                          aria-label="Chi tiết"
+                          aria-pressed={assistantDetailLevel === 'detailed'}
                         >
-                          Chi tiết
+                          <BookOpenText className="h-4 w-4" />
                         </button>
                       </div>
-
-                      {chatMessages.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => setChatMessages([])}
-                          className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 transition hover:bg-slate-200/60 hover:text-rose-600 active:scale-95"
-                          title="Xóa cuộc trò chuyện hiện tại"
-                          aria-label="Xóa cuộc trò chuyện"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      )}
                     </div>
                   </div>
 
@@ -11807,7 +12142,7 @@ export function HealthDashboard({
                     aria-relevant="additions text"
                     aria-label="Lịch sử trò chuyện với trợ lý y tế"
                     tabIndex={0}
-                    className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain p-3 sm:p-4 focus:outline-none"
+                    className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-4 py-4 sm:px-6 focus:outline-none"
                   >
                     {chatMessages.length === 0 ? (
                       <div className="flex min-h-full flex-col items-center justify-center px-2 py-5 text-center">
@@ -11816,9 +12151,6 @@ export function HealthDashboard({
                         </div>
                         <p className="text-sm font-bold text-slate-800">
                           Xin chào {selectedMember?.name || 'bạn'}! Bạn muốn hỏi gì?
-                        </p>
-                        <p className="mt-1 max-w-sm text-xs text-slate-500">
-                          Hỏi về hồ sơ của bạn, nhắc tên thành viên khác để hỏi chéo, hoặc tìm hiểu kiến thức y khoa & thuốc tham khảo (có thể chọn mức <strong>Cô đọng</strong>, <strong>Cân bằng</strong> hoặc <strong>Chi tiết</strong> ở thanh trên).
                         </p>
                         <div className="mt-4 flex max-w-lg flex-wrap justify-center gap-2">
                           {[
@@ -11841,79 +12173,256 @@ export function HealthDashboard({
                       </div>
                     ) : (
                       chatMessages.map((msg, index) => (
-                        <div
-                          key={index}
-                          className={`flex max-w-[90%] flex-col sm:max-w-[82%] ${
-                            msg.role === 'user' ? 'ml-auto items-end' : 'mr-auto items-start'
-                          }`}
-                        >
+                        msg.role === 'user' ? (
                           <div
-                            className={`break-words rounded-2xl px-3.5 py-2.5 text-[13px] leading-relaxed whitespace-normal [overflow-wrap:anywhere] ${
-                              msg.role === 'user'
-                                ? 'rounded-br-md bg-emerald-600 text-white'
-                                : 'rounded-bl-md border border-slate-200/70 bg-slate-50 text-slate-800'
-                            }`}
+                            key={index}
+                            className="ml-auto flex max-w-[85%] flex-col items-end sm:max-w-[75%]"
                           >
-                            {renderAssistantMessage(
-                              msg.text,
-                              (url) => void openAssistantExternalUrl(url),
-                              msg.role === 'assistant',
+                            <div className="break-words rounded-2xl rounded-br-md bg-emerald-600 px-3.5 py-2.5 text-[13.5px] leading-relaxed text-white whitespace-normal [overflow-wrap:anywhere]">
+                              {renderAssistantMessage(
+                                msg.text,
+                                (url) => void openAssistantExternalUrl(url),
+                                false,
+                              )}
+                            </div>
+                            {msg.timestamp && (
+                              <span className="mt-1 px-1 text-[10px] text-slate-400">{msg.timestamp}</span>
                             )}
                           </div>
-                          {msg.role === 'assistant' && Boolean(msg.citations?.length) && (
-                            <div className="mt-1.5 flex flex-wrap gap-1.5 px-1">
-                              {msg.citations?.map((citation, citationIndex) => (
-                                <a
-                                  key={citation.url}
-                                  href={citation.url}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="inline-flex max-w-full items-center gap-1 rounded-full border border-emerald-100 bg-white px-2 py-1 text-[10px] font-medium text-emerald-800 hover:bg-emerald-50"
-                                  aria-label={`Nguồn tham khảo ${citationIndex + 1}: ${citation.title}`}
-                                >
-                                  <ExternalLink className="h-3 w-3 shrink-0" />
-                                  <span className="truncate">{`[${citationIndex + 1}] ${citation.title}`}</span>
-                                </a>
-                              ))}
+                        ) : (
+                          <div
+                            key={index}
+                            className={`flex w-full flex-col items-start ${
+                              index < chatMessages.length - 1 ? 'border-b border-slate-100 pb-4' : ''
+                            }`}
+                          >
+                            <div className="w-full break-words text-[14px] leading-relaxed text-slate-800 whitespace-normal [overflow-wrap:anywhere]">
+                              {renderAssistantMessage(
+                                msg.text,
+                                (url) => void openAssistantExternalUrl(url),
+                                true,
+                              )}
                             </div>
-                          )}
-                          {msg.timestamp && (
-                            <span className="mt-1 px-1 text-[10px] text-slate-400">{msg.timestamp}</span>
-                          )}
-                        </div>
+                            {Boolean(msg.citations?.length) && (
+                              <div className="mt-2.5 flex w-full flex-wrap gap-1.5">
+                                {msg.citations?.map((citation, citationIndex) => (
+                                  <a
+                                    key={citation.url}
+                                    href={citation.url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex max-w-full items-center gap-1 rounded-full border border-emerald-100 bg-emerald-50/50 px-2.5 py-1 text-[11px] font-medium text-emerald-800 hover:bg-emerald-50"
+                                    aria-label={`Nguồn tham khảo ${citationIndex + 1}: ${citation.title}`}
+                                  >
+                                    <ExternalLink className="h-3 w-3 shrink-0" />
+                                    <span className="truncate">{`[${citationIndex + 1}] ${citation.title}`}</span>
+                                  </a>
+                                ))}
+                              </div>
+                            )}
+                            {msg.timestamp && (
+                              <span className="mt-1.5 text-[10px] text-slate-400">{msg.timestamp}</span>
+                            )}
+                          </div>
+                        )
                       ))
                     )}
                     {isChatting && chatMessages[chatMessages.length - 1]?.role !== 'assistant' && (
-                      <div role="status" className="flex items-center gap-2 rounded-xl bg-slate-50 px-3 py-2 text-xs text-slate-500">
+                      <div role="status" className="flex w-full items-center gap-2 py-2 text-xs text-slate-500">
                         <LoaderCircle className="h-4 w-4 animate-spin text-emerald-600" />
                         <span>Trợ lý đang tổng hợp câu trả lời...</span>
                       </div>
                     )}
                   </div>
 
-                  <form
-                    onSubmit={(e) => void handleAskAssistant(e)}
-                    className="flex shrink-0 items-end gap-2 border-t border-slate-100 bg-white p-2.5 sm:p-3"
-                  >
-                    <input
-                      type="text"
-                      value={chatInput}
-                      onChange={(e) => setChatInput(e.target.value)}
-                      placeholder="Nhập câu hỏi..."
-                      aria-label={`Hỏi về hồ sơ sức khỏe của ${selectedMember?.name || 'thành viên'}`}
-                      enterKeyHint="send"
-                      disabled={isChatting}
-                      className="min-w-0 flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-3 text-base sm:text-sm text-slate-900 outline-none transition focus:border-emerald-500 focus:bg-white focus:ring-2 focus:ring-emerald-500/15 disabled:opacity-60"
-                    />
-                    <button
-                      type="submit"
-                      aria-label="Gửi câu hỏi"
-                      disabled={isChatting || !chatInput.trim()}
-                      className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-emerald-600 text-white shadow-sm transition hover:bg-emerald-700 active:scale-95 disabled:cursor-not-allowed disabled:opacity-40"
+                  {voiceState === 'idle' || voiceState === 'error' ? (
+                    <form
+                      onSubmit={(e) => void handleAskAssistant(e)}
+                      className="flex shrink-0 items-end gap-2 border-t border-slate-100 bg-white px-3 py-2.5 sm:px-5 sm:py-3"
                     >
-                      <Send className="h-4 w-4" />
-                    </button>
-                  </form>
+                      <input
+                        type="text"
+                        value={chatInput}
+                        onChange={(e) => setChatInput(e.target.value)}
+                        placeholder="Nhập câu hỏi..."
+                        aria-label={`Hỏi về hồ sơ sức khỏe của ${selectedMember?.name || 'thành viên'}`}
+                        enterKeyHint="send"
+                        disabled={isChatting}
+                        className="min-w-0 flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-3 text-base sm:text-sm text-slate-900 outline-none transition focus:border-emerald-500 focus:bg-white focus:ring-2 focus:ring-emerald-500/15 disabled:opacity-60"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void startVoiceConversation()}
+                        aria-label="Gọi thoại 2 chiều với Trợ lý AI"
+                        title="Trò chuyện thoại 2 chiều trực tiếp với Trợ lý AI"
+                        disabled={isChatting || !selectedMember || !selectedProfile}
+                        className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl transition active:scale-95 disabled:cursor-not-allowed disabled:opacity-40 ${
+                          chatInput.trim()
+                            ? 'border border-slate-200 bg-slate-50 text-emerald-700 hover:bg-emerald-50'
+                            : 'bg-emerald-600 text-white shadow-sm hover:bg-emerald-700'
+                        }`}
+                      >
+                        <AudioLines className="h-5 w-5" />
+                      </button>
+                      <button
+                        type="submit"
+                        aria-label="Gửi câu hỏi"
+                        disabled={isChatting || !chatInput.trim()}
+                        className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl transition active:scale-95 disabled:cursor-not-allowed disabled:opacity-40 ${
+                          chatInput.trim()
+                            ? 'bg-emerald-600 text-white shadow-sm hover:bg-emerald-700'
+                            : 'border border-slate-200 bg-slate-100 text-slate-400'
+                        }`}
+                      >
+                        <Send className="h-4 w-4" />
+                      </button>
+                    </form>
+                  ) : (
+                    <div
+                      role="region"
+                      aria-label="Điều khiển cuộc gọi thoại 2 chiều"
+                      className="flex shrink-0 items-center justify-between gap-2 border-t border-emerald-100 bg-emerald-50/40 px-3 py-2.5 sm:px-5 sm:py-3"
+                    >
+                      <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                        <div className="relative flex h-11 w-11 shrink-0 items-center justify-center">
+                          <span
+                            className={`absolute inset-0 rounded-full transition-transform duration-150 ${
+                              voiceAudioLevel > 0.45
+                                ? 'scale-125'
+                                : voiceAudioLevel > 0.15
+                                  ? 'scale-110'
+                                  : 'scale-100'
+                            } ${
+                              voiceState === 'speaking'
+                                ? 'bg-emerald-400/25'
+                                : voiceState === 'listening'
+                                  ? 'bg-teal-400/20'
+                                  : 'bg-slate-300/20'
+                            }`}
+                          />
+                          <div
+                            className={`relative flex h-10 w-10 items-center justify-center rounded-full text-white shadow-xs ${
+                              voiceState === 'connecting'
+                                ? 'bg-amber-500'
+                                : voiceState === 'muted'
+                                  ? 'bg-slate-400'
+                                  : 'bg-emerald-600'
+                            }`}
+                          >
+                            {voiceState === 'connecting' ? (
+                              <LoaderCircle className="h-5 w-5 animate-spin" />
+                            ) : voiceState === 'muted' ? (
+                              <MicOff className="h-4 w-4" />
+                            ) : (
+                              <AudioLines className="h-5 w-5" />
+                            )}
+                          </div>
+                        </div>
+
+                        {voiceMicMode === 'push_to_talk' ? (
+                          <button
+                            type="button"
+                            onPointerDown={handlePttStart}
+                            onPointerUp={handlePttEnd}
+                            onPointerCancel={handlePttEnd}
+                            onPointerLeave={handlePttEnd}
+                            onKeyDown={(e) => {
+                              if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) {
+                                e.preventDefault();
+                                handlePttStart();
+                              }
+                            }}
+                            onKeyUp={(e) => {
+                              if (e.key === ' ' || e.key === 'Enter') {
+                                e.preventDefault();
+                                handlePttEnd();
+                              }
+                            }}
+                            disabled={voiceState === 'connecting' || isVoiceMuted}
+                            className={`flex h-11 min-w-0 flex-1 select-none items-center justify-center gap-2 rounded-xl px-3 text-xs font-bold transition active:scale-[0.98] disabled:opacity-50 ${
+                              isPttPressed
+                                ? 'bg-emerald-700 text-white shadow-sm ring-2 ring-emerald-400/50'
+                                : 'bg-white text-emerald-800 border border-emerald-200 hover:bg-emerald-50'
+                            }`}
+                          >
+                            <Mic className="h-4 w-4 shrink-0" />
+                            <span className="truncate">
+                              {voiceState === 'connecting'
+                                ? 'Đang kết nối...'
+                                : isPttPressed
+                                  ? 'Đang thu giọng nói...'
+                                  : voiceState === 'speaking'
+                                    ? 'Giữ để ngắt & nói'
+                                    : 'Nhấn giữ để nói'}
+                            </span>
+                          </button>
+                        ) : (
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-xs font-bold text-slate-800">
+                              {voiceState === 'connecting'
+                                ? 'Đang kết nối thoại...'
+                                : voiceState === 'speaking'
+                                  ? 'Trợ lý đang trả lời...'
+                                  : voiceState === 'muted'
+                                    ? 'Micro đang tạm tắt'
+                                    : 'Đang lắng nghe bạn nói'}
+                            </p>
+                            <p className="truncate text-[11px] text-slate-500">
+                              {voiceState === 'speaking'
+                                ? 'Nói chen bất cứ lúc nào để ngắt lời'
+                                : 'Rảnh tay 2 chiều'}
+                            </p>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={handleToggleVoiceMicMode}
+                          title={
+                            voiceMicMode === 'hands_free'
+                              ? 'Đang bật Rảnh tay — chạm để đổi sang Chạm để nói'
+                              : 'Đang bật Chạm để nói — chạm để đổi sang Rảnh tay'
+                          }
+                          aria-label={
+                            voiceMicMode === 'hands_free'
+                              ? 'Đổi sang chế độ chạm để nói'
+                              : 'Đổi sang chế độ rảnh tay'
+                          }
+                          className="flex h-11 items-center justify-center rounded-xl border border-slate-200 bg-white px-2.5 text-[11px] font-semibold text-slate-700 transition hover:bg-slate-50 active:scale-95"
+                        >
+                          {voiceMicMode === 'hands_free' ? 'Rảnh tay' : 'Nhấn nói'}
+                        </button>
+
+                        {voiceMicMode === 'hands_free' && (
+                          <button
+                            type="button"
+                            onClick={handleToggleVoiceMute}
+                            aria-label={isVoiceMuted ? 'Bật lại micro' : 'Tắt tạm micro'}
+                            title={isVoiceMuted ? 'Bật lại micro' : 'Tắt tạm micro'}
+                            className={`flex h-11 w-11 items-center justify-center rounded-xl border transition active:scale-95 ${
+                              isVoiceMuted
+                                ? 'border-amber-200 bg-amber-50 text-amber-700'
+                                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                            }`}
+                          >
+                            {isVoiceMuted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={stopVoiceConversation}
+                          aria-label="Kết thúc cuộc gọi thoại"
+                          title="Kết thúc cuộc gọi"
+                          className="flex h-11 w-11 items-center justify-center rounded-xl bg-rose-600 text-white shadow-xs transition hover:bg-rose-700 active:scale-95"
+                        >
+                          <PhoneOff className="h-4 w-4" />
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </section>
               </div>
             )}

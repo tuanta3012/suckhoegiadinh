@@ -4,6 +4,7 @@ import { createHealthProfile } from './healthProfile';
 import {
   buildComprehensiveAnalysisPrompt,
   buildSummarizePrompt,
+  createHealthAssistantPrompt,
   normalizeComprehensiveAnalysisPayload,
 } from './healthAiPrompts';
 
@@ -57,5 +58,37 @@ describe('health AI prompt and response contracts', () => {
     const prompt = buildComprehensiveAnalysisPrompt(member.name, member, createHealthProfile(member));
     expect(prompt).toContain('Chỉ đưa vào "criticalAlerts" khi dữ kiện cho thấy cần xử trí khẩn/cấp thiết');
     expect(prompt).not.toContain('BẮT BUỘC đưa toàn bộ hạng mục');
+  });
+
+  it('omits internal UUIDs and sourceFileIds from recentTimeline in assistant prompt context', () => {
+    const profile = createHealthProfile(member);
+    profile.timeline = [
+      {
+        id: 'f25b3622-b83c-4290-85d6-6e07917afb53',
+        sourceFileId: 'drive_file_12345',
+        sourceFileName: 'don-thuoc.pdf',
+        type: 'prescription',
+        title: 'Đơn thuốc tiêu hóa',
+        date: '2026-12-04',
+        facility: 'Bệnh viện Tâm Anh',
+        diagnoses: ['Viêm dạ dày'],
+        medications: [{ name: 'Esomeprazol', dosage: '40mg' }],
+        metrics: [],
+        recordedAt: '2026-12-04T08:00:00.000Z',
+      },
+    ];
+
+    const prompt = createHealthAssistantPrompt(
+      'Đơn thuốc gần nhất gồm những gì?',
+      member.name,
+      profile,
+      [],
+      { summary: null, citations: [] },
+    );
+
+    expect(prompt).not.toContain('f25b3622-b83c-4290-85d6-6e07917afb53');
+    expect(prompt).not.toContain('drive_file_12345');
+    expect(prompt).toContain('Đơn thuốc tiêu hóa');
+    expect(prompt).toContain('Esomeprazol');
   });
 });

@@ -1,6 +1,6 @@
 export const TASK_MODELS = {
   digitization: ['gemini-3.5-flash-lite'],
-  analysis: ['gemini-4-hydrogen'],
+  analysis: ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite'],
   assistant: ['gemini-3.5-flash-lite'],
   refinement: ['gemini-3.5-flash-lite'],
 } as const;

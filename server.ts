@@ -1,4 +1,6 @@
 import express, { NextFunction, Request, Response } from 'express';
+import { GoogleGenAI, Modality, type LiveServerMessage } from '@google/genai';
+import { WebSocket, WebSocketServer } from 'ws';
 import { randomUUID } from 'node:crypto';
 import { createServer as createViteServer } from 'vite';
 import path from 'path';
@@ -49,9 +51,59 @@ import { redactPublicServerLogs } from './src/utils/publicServerLogs.ts';
 import { parseRobustJson } from './src/utils/healthRecordService.ts';
 import {
   normalizeHealthAssistantHistory,
+  type HealthAssistantHistoryMessage,
 } from './src/utils/healthAssistantContext.ts';
+import {
+  buildHealthVoiceSystemInstruction,
+  DEFAULT_GEMINI_LIVE_VOICE_NAME,
+  GEMINI_LIVE_VOICE_MODEL,
+  HEALTH_VOICE_TOOL_DECLARATIONS,
+} from './src/utils/healthVoiceAssistant.ts';
 
 const isProd = process.env.NODE_ENV === 'production';
+
+// Live API (BidiGenerateContent) requires v1beta; reuse cached v1beta clients per key at module scope.
+const liveAiClientPool = new Map<string, GoogleGenAI>();
+function getLiveGeminiClient(apiKey: string): GoogleGenAI {
+  const existing = liveAiClientPool.get(apiKey);
+  if (existing) return existing;
+  const client = new GoogleGenAI({
+    apiKey,
+    apiVersion: 'v1beta',
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+  liveAiClientPool.set(apiKey, client);
+  return client;
+}
+
+if (process.env.GEMINI_API_KEY?.trim()) {
+  getLiveGeminiClient(process.env.GEMINI_API_KEY.trim());
+}
+
+interface PendingLiveVoiceSession {
+  uid: string;
+  keys: string[];
+  memberName: string;
+  extraMemberNames: string[];
+  history: HealthAssistantHistoryMessage[];
+  systemInstruction: string;
+  createdAt: number;
+}
+
+const pendingLiveVoiceSessions = new Map<string, PendingLiveVoiceSession>();
+const LIVE_SESSION_HANDSHAKE_TTL_MS = 60_000;
+
+function pruneExpiredLiveVoiceSessions(now = Date.now()): void {
+  for (const [token, entry] of pendingLiveVoiceSessions.entries()) {
+    if (now - entry.createdAt > LIVE_SESSION_HANDSHAKE_TTL_MS) {
+      pendingLiveVoiceSessions.delete(token);
+    }
+  }
+}
 
 function getPort(): number {
   const portArgIndex = process.argv.indexOf('--port');
@@ -236,7 +288,8 @@ async function startServer() {
         fallbackMaxBatchPages: FALLBACK_MAX_BATCH_PAGES,
         failedKeyCooldownMs: GEMINI_TIMEOUTS.projectCooldownMs,
         primaryModel: TASK_MODELS.digitization[0],
-        zeroDowngradeEnforced: true,
+        fallbackModels: TASK_MODELS.digitization.slice(1),
+        automaticModelFailover: TASK_MODELS.digitization.length > 1,
       },
       architecture: 'unified-gemini-orchestrator',
     });
@@ -902,6 +955,66 @@ async function startServer() {
     }
   });
 
+  // 7. Khởi tạo phiên thoại Gemini Live 2 chiều (trả sessionToken ngắn hạn, không lộ API key qua URL)
+  app.post('/api/gemini/live/session', async (req: Request, res: Response) => {
+    try {
+      const keys = resolveServerGeminiKeys(req.body?.clientGeminiKeys);
+      if (keys.length === 0) {
+        res.status(400).json({
+          error: 'Chưa có Gemini API key trong Tài nguyên AI để khởi tạo cuộc gọi thoại.',
+        });
+        return;
+      }
+
+      const memberName =
+        typeof req.body?.member?.name === 'string' && req.body.member.name.trim()
+          ? req.body.member.name.trim().slice(0, 120)
+          : 'Thành viên';
+      const history = normalizeHealthAssistantHistory(req.body?.history);
+      const familyContexts = normalizeServerFamilyContexts(req.body?.familyContexts);
+      const detailLevel: AssistantDetailLevel =
+        req.body?.detailLevel === 'concise' || req.body?.detailLevel === 'detailed'
+          ? req.body.detailLevel
+          : 'balanced';
+
+      const systemInstruction = buildHealthVoiceSystemInstruction({
+        memberName,
+        profile: isRecord(req.body?.profile) ? req.body.profile : {},
+        history,
+        familyContexts,
+        detailLevel,
+      });
+
+      pruneExpiredLiveVoiceSessions();
+      if (pendingLiveVoiceSessions.size >= 200) {
+        const oldestKey = pendingLiveVoiceSessions.keys().next().value;
+        if (oldestKey) pendingLiveVoiceSessions.delete(oldestKey);
+      }
+
+      const sessionToken = randomUUID();
+      pendingLiveVoiceSessions.set(sessionToken, {
+        uid: (res.locals.firebaseUid as string | undefined) || req.ip || 'guest-session',
+        keys,
+        memberName,
+        extraMemberNames: familyContexts.map((ctx) => ctx.memberName),
+        history,
+        systemInstruction,
+        createdAt: Date.now(),
+      });
+
+      res.json({
+        success: true,
+        sessionToken,
+        model: GEMINI_LIVE_VOICE_MODEL,
+      });
+    } catch (error) {
+      const details = describeGeminiError(error);
+      const httpStatus = toHttpErrorStatus(details.status);
+      logServerRouteError('/api/gemini/live/session', res, error, httpStatus);
+      res.status(httpStatus).json({ error: details.message });
+    }
+  });
+
   app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
     const status =
       typeof error === 'object' && error !== null && 'status' in error && typeof error.status === 'number'
@@ -938,6 +1051,385 @@ async function startServer() {
   server.keepAliveTimeout = 300_000;
   server.headersTimeout = 305_000;
   server.requestTimeout = 300_000;
+
+  const liveWss = new WebSocketServer({
+    noServer: true,
+    maxPayload: 2 * 1024 * 1024,
+  });
+
+  const sendWsJson = (ws: WebSocket, payload: Record<string, unknown>) => {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(payload));
+    }
+  };
+
+  server.on('upgrade', (request, socket, head) => {
+    let pathname = '';
+    let sessionToken = '';
+    try {
+      const parsedUrl = new URL(request.url || '/', 'http://localhost');
+      pathname = parsedUrl.pathname;
+      sessionToken = parsedUrl.searchParams.get('session') || '';
+    } catch {
+      return;
+    }
+    if (pathname !== '/api/gemini/live') {
+      return;
+    }
+
+    pruneExpiredLiveVoiceSessions();
+    const pendingSession = sessionToken ? pendingLiveVoiceSessions.get(sessionToken) : undefined;
+    if (sessionToken) pendingLiveVoiceSessions.delete(sessionToken);
+
+    if (!pendingSession || Date.now() - pendingSession.createdAt > LIVE_SESSION_HANDSHAKE_TTL_MS) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    liveWss.handleUpgrade(request, socket, head, (clientWs) => {
+      void handleLiveVoiceWebSocket(clientWs, pendingSession);
+    });
+  });
+
+  async function handleLiveVoiceWebSocket(
+    clientWs: WebSocket,
+    sessionConfig: PendingLiveVoiceSession,
+  ): Promise<void> {
+    const admissionAbort = new AbortController();
+    let releaseAdmission: (() => void) | undefined;
+    let liveSession: Awaited<ReturnType<GoogleGenAI['live']['connect']>> | null = null;
+    let cleanedUp = false;
+    const pendingClientToolTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+    const cleanup = () => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      for (const timer of pendingClientToolTimers.values()) {
+        clearTimeout(timer);
+      }
+      pendingClientToolTimers.clear();
+      try {
+        liveSession?.close();
+      } catch {
+        // Ignore close race
+      }
+      liveSession = null;
+      releaseAdmission?.();
+      releaseAdmission = undefined;
+    };
+
+    clientWs.once('close', () => {
+      admissionAbort.abort(new Error('Client closed live WebSocket.'));
+      cleanup();
+    });
+    clientWs.once('error', () => {
+      admissionAbort.abort(new Error('Client live WebSocket error.'));
+      cleanup();
+    });
+
+    try {
+      releaseAdmission = await geminiRequestAdmission.acquire(sessionConfig.uid, admissionAbort.signal);
+    } catch {
+      sendWsJson(clientWs, {
+        type: 'error',
+        message: 'Máy chủ AI đang bận, vui lòng thử lại sau ít giây.',
+      });
+      clientWs.close(1013, 'Admission busy');
+      cleanup();
+      return;
+    }
+
+    if (clientWs.readyState !== WebSocket.OPEN) {
+      cleanup();
+      return;
+    }
+
+    const requestContext = getOrCreateSharedGeminiRequestContext(sessionConfig.keys);
+    let lastConnectError: unknown;
+
+    for (const apiKey of sessionConfig.keys) {
+      if (clientWs.readyState !== WebSocket.OPEN) {
+        cleanup();
+        return;
+      }
+      try {
+        const liveAi = getLiveGeminiClient(apiKey);
+        liveSession = await new Promise<Awaited<ReturnType<GoogleGenAI['live']['connect']>>>((resolve, reject) => {
+          let settled = false;
+          let setupCompleted = false;
+          let createdSession: Awaited<ReturnType<GoogleGenAI['live']['connect']>> | null = null;
+          const handshakeTimeout = setTimeout(() => {
+            if (!settled) {
+              settled = true;
+              try {
+                createdSession?.close();
+              } catch {}
+              reject(new Error('Kết nối Gemini Live vượt quá thời gian chờ thiết lập.'));
+            }
+          }, 12_000);
+
+          liveAi.live.connect({
+            model: GEMINI_LIVE_VOICE_MODEL,
+            config: {
+              responseModalities: [Modality.AUDIO],
+              inputAudioTranscription: {},
+              outputAudioTranscription: {},
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName: DEFAULT_GEMINI_LIVE_VOICE_NAME },
+                },
+              },
+              tools: [{ functionDeclarations: HEALTH_VOICE_TOOL_DECLARATIONS }],
+              systemInstruction: sessionConfig.systemInstruction,
+            },
+            callbacks: {
+              onmessage: (message: LiveServerMessage) => {
+                if (message.setupComplete && !setupCompleted) {
+                  setupCompleted = true;
+                  if (!settled && createdSession) {
+                    settled = true;
+                    clearTimeout(handshakeTimeout);
+                    resolve(createdSession);
+                  }
+                }
+                const content = message.serverContent;
+                if (content?.inputTranscription?.text) {
+                  sendWsJson(clientWs, {
+                    type: 'input_transcript',
+                    text: content.inputTranscription.text,
+                  });
+                }
+                if (content?.outputTranscription?.text) {
+                  sendWsJson(clientWs, {
+                    type: 'output_transcript',
+                    text: content.outputTranscription.text,
+                  });
+                }
+                for (const part of content?.modelTurn?.parts ?? []) {
+                  if (part.inlineData?.data) {
+                    sendWsJson(clientWs, {
+                      type: 'audio',
+                      data: part.inlineData.data,
+                    });
+                  }
+                }
+                if (content?.interrupted) {
+                  sendWsJson(clientWs, { type: 'interrupted' });
+                }
+                if (content?.turnComplete) {
+                  sendWsJson(clientWs, { type: 'turn_complete' });
+                }
+                if (content?.interactionStatus) {
+                  sendWsJson(clientWs, {
+                    type: 'interaction_status',
+                    status: String(content.interactionStatus),
+                  });
+                }
+
+                for (const call of message.toolCall?.functionCalls ?? []) {
+                  if (!call.id || !call.name) continue;
+                  if (call.name === 'lookupMedicalSources') {
+                    const rawArgs = isRecord(call.args) ? call.args : {};
+                    const query = typeof rawArgs.query === 'string' ? rawArgs.query.trim() : '';
+                    void (async () => {
+                      try {
+                        const research = query
+                          ? await researchHealthQuestionWithPool(query, sessionConfig.memberName, {
+                              requestContext,
+                              extraMemberNames: sessionConfig.extraMemberNames,
+                              history: sessionConfig.history,
+                            })
+                          : { summary: null, citations: [] };
+                        if (research.citations.length > 0) {
+                          sendWsJson(clientWs, { type: 'sources', citations: research.citations });
+                        }
+                        liveSession?.sendToolResponse({
+                          functionResponses: [
+                            {
+                              id: call.id,
+                              name: call.name,
+                              response: {
+                                summary:
+                                  research.summary ||
+                                  'Không tìm thấy nguồn trực tuyến phù hợp; hãy trả lời bằng kiến thức y khoa chuẩn mực và dữ liệu hồ sơ.',
+                                citations: research.citations,
+                              },
+                            },
+                          ],
+                        });
+                      } catch {
+                        liveSession?.sendToolResponse({
+                          functionResponses: [
+                            {
+                              id: call.id,
+                              name: call.name,
+                              response: {
+                                summary:
+                                  'Tra cứu trực tuyến tạm thời không khả dụng; tiếp tục trả lời từ kiến thức y khoa nền tảng và hồ sơ.',
+                                citations: [],
+                              },
+                            },
+                          ],
+                        });
+                      }
+                    })();
+                  } else if (call.name === 'lookupFamilyHealthDetails') {
+                    const callId = call.id;
+                    const callName = call.name;
+                    const timeout = setTimeout(() => {
+                      pendingClientToolTimers.delete(callId);
+                      liveSession?.sendToolResponse({
+                        functionResponses: [
+                          {
+                            id: callId,
+                            name: callName,
+                            response: { found: false, reason: 'Hết thời gian truy xuất hồ sơ trên thiết bị.' },
+                          },
+                        ],
+                      });
+                    }, 6_000);
+                    pendingClientToolTimers.set(callId, timeout);
+                    sendWsJson(clientWs, {
+                      type: 'tool_request',
+                      id: callId,
+                      name: callName,
+                      args: isRecord(call.args) ? call.args : {},
+                    });
+                  }
+                }
+              },
+              onerror: (event) => {
+                const details = describeGeminiError(event);
+                if (!settled) {
+                  settled = true;
+                  clearTimeout(handshakeTimeout);
+                  reject(new Error(details.message || 'Lỗi kết nối Gemini Live.'));
+                  return;
+                }
+                digitizationLogger.log(
+                  details.isRateLimit || details.isTransient ? 'warn' : 'error',
+                  'gemini_live_ws_error',
+                  `Gemini Live session error: ${details.message}`,
+                  { status: details.status },
+                  undefined,
+                  'server',
+                );
+                sendWsJson(clientWs, { type: 'error', message: details.message });
+              },
+              onclose: (event) => {
+                if (!settled) {
+                  settled = true;
+                  clearTimeout(handshakeTimeout);
+                  const reason = typeof event?.reason === 'string' && event.reason.trim()
+                    ? event.reason.trim()
+                    : `Gemini Live đóng kết nối (${event?.code || 1006})`;
+                  reject(new Error(reason));
+                  return;
+                }
+                if (clientWs.readyState === WebSocket.OPEN) {
+                  clientWs.close(1000, 'Gemini Live closed');
+                }
+                cleanup();
+              },
+            },
+          })
+            .then((session) => {
+              createdSession = session;
+              if (setupCompleted && !settled) {
+                settled = true;
+                clearTimeout(handshakeTimeout);
+                resolve(session);
+              }
+            })
+            .catch((err) => {
+              if (!settled) {
+                settled = true;
+                clearTimeout(handshakeTimeout);
+                reject(err);
+              }
+            });
+        });
+        break;
+      } catch (err) {
+        lastConnectError = err;
+        const details = describeGeminiError(err);
+        digitizationLogger.log(
+          details.isRateLimit || details.isTransient ? 'warn' : 'error',
+          'gemini_live_connect_failed',
+          `Kết nối Gemini Live với key thất bại (${details.status || 'live'}): ${details.message}`,
+          { status: details.status },
+          undefined,
+          'server',
+        );
+      }
+    }
+
+    if (!liveSession) {
+      const details = describeGeminiError(lastConnectError);
+      sendWsJson(clientWs, {
+        type: 'error',
+        message:
+          details.message ||
+          'Không thể thiết lập cuộc gọi thoại Gemini Live với các API key hiện tại.',
+      });
+      clientWs.close(1011, 'Gemini Live connect failed');
+      cleanup();
+      return;
+    }
+
+    sendWsJson(clientWs, {
+      type: 'ready',
+      model: GEMINI_LIVE_VOICE_MODEL,
+      transport: 'proxy',
+    });
+
+    clientWs.on('message', (rawData) => {
+      if (!liveSession) return;
+      let msg: unknown;
+      try {
+        msg = JSON.parse(rawData.toString());
+      } catch {
+        return;
+      }
+      if (!isRecord(msg) || typeof msg.type !== 'string') return;
+
+      if (msg.type === 'audio' && typeof msg.data === 'string' && msg.data.length > 0 && msg.data.length <= 512_000) {
+        liveSession.sendRealtimeInput({
+          audio: { data: msg.data, mimeType: 'audio/pcm;rate=16000' },
+        });
+      } else if (msg.type === 'audio_stream_end') {
+        liveSession.sendRealtimeInput({ audioStreamEnd: true });
+      } else if (
+        msg.type === 'context_update' &&
+        typeof msg.systemInstruction === 'string' &&
+        msg.systemInstruction.trim().length > 0 &&
+        msg.systemInstruction.length <= 80_000
+      ) {
+        liveSession.sendContextUpdate({ systemInstruction: msg.systemInstruction });
+      } else if (
+        msg.type === 'tool_result' &&
+        typeof msg.id === 'string' &&
+        typeof msg.name === 'string' &&
+        isRecord(msg.response)
+      ) {
+        const timer = pendingClientToolTimers.get(msg.id);
+        if (timer) {
+          clearTimeout(timer);
+          pendingClientToolTimers.delete(msg.id);
+        }
+        liveSession.sendToolResponse({
+          functionResponses: [
+            {
+              id: msg.id,
+              name: msg.name,
+              response: msg.response,
+            },
+          ],
+        });
+      }
+    });
+  }
 }
 
 startServer().catch((err) => {

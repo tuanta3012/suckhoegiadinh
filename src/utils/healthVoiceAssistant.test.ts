@@ -1,0 +1,121 @@
+import { Behavior } from '@google/genai';
+import { describe, expect, it } from 'vitest';
+import type { FamilyMember, HealthProfile } from '../types';
+import {
+  buildHealthVoiceSystemInstruction,
+  executeFamilyHealthLookup,
+  GEMINI_LIVE_VOICE_MODEL,
+  HEALTH_VOICE_TOOL_DECLARATIONS,
+  mergeVoiceTranscriptFragment,
+  sanitizeVoiceTranscriptText,
+} from './healthVoiceAssistant';
+
+const sampleMembers: FamilyMember[] = [
+  { id: 'm1', name: 'Vũ Thị Tú Anh', role: 'Vợ', gender: 'female', birthDate: '1992-05-10', driveFolderId: 'd1', profileFileId: 'p1' },
+  { id: 'm2', name: 'Nguyễn Văn Tuấn', role: 'Chồng', gender: 'male', birthDate: '1990-03-15', driveFolderId: 'd2', profileFileId: 'p2' },
+];
+
+const sampleProfiles: Record<string, HealthProfile> = {
+  m1: {
+    schemaVersion: 2,
+    member: sampleMembers[0],
+    timeline: [
+      {
+        id: 'f25b3622-b83c-4290-85d6-6e07917afb53',
+        date: '2026-10-01',
+        recordedAt: '2026-10-01T08:00:00.000Z',
+        type: 'prescription',
+        title: 'Đơn thuốc dạ dày',
+        sourceFileId: 'src_1',
+        sourceFileName: 'don_thuoc.jpg',
+        facility: 'BV Đại học Y',
+        doctorName: 'BS.CKII Vũ Ngọc Lâm',
+        diagnoses: ['Viêm dạ dày HP dương tính'],
+        medications: [{ name: 'Esomeprazol', dosage: '40mg', frequency: '2 lần/ngày' }],
+        metrics: [],
+      },
+    ],
+    sources: [],
+    summary: { latestDiagnoses: ['Viêm dạ dày'], latestMetrics: {}, bloodType: 'O+' },
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-10-01T08:00:00.000Z',
+  },
+  m2: {
+    schemaVersion: 2,
+    member: sampleMembers[1],
+    timeline: [
+      {
+        id: 'evt_bp_999',
+        date: '2026-11-10',
+        recordedAt: '2026-11-10T09:00:00.000Z',
+        type: 'test_result',
+        title: 'Đo huyết áp định kỳ',
+        sourceFileId: 'src_2',
+        sourceFileName: 'huyet_ap.jpg',
+        diagnoses: ['Tăng huyết áp nhẹ'],
+        medications: [],
+        metrics: [{ name: 'Huyết áp', value: '142/88', unit: 'mmHg', status: 'warning_high' }],
+      },
+    ],
+    sources: [],
+    summary: { latestDiagnoses: ['Tăng huyết áp nhẹ'], latestMetrics: {} },
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-11-10T09:00:00.000Z',
+  },
+};
+
+describe('healthVoiceAssistant', () => {
+  it('uses gemini-4-live and configures all tools as NON_BLOCKING', () => {
+    expect(GEMINI_LIVE_VOICE_MODEL).toBe('gemini-4-live');
+    expect(HEALTH_VOICE_TOOL_DECLARATIONS.length).toBe(2);
+    for (const declaration of HEALTH_VOICE_TOOL_DECLARATIONS) {
+      expect(declaration.behavior).toBe(Behavior.NON_BLOCKING);
+    }
+  });
+
+  it('builds voice system instruction with member profile, cross-member context, detail level, and no technical IDs', () => {
+    const instruction = buildHealthVoiceSystemInstruction({
+      memberName: 'Vũ Thị Tú Anh',
+      profile: sampleProfiles.m1,
+      history: [{ role: 'user', text: 'Gần đây tôi khám dạ dày [f25b3622-b83c-4290-85d6-6e07917afb53]' }],
+      familyContexts: [{ memberName: 'Nguyễn Văn Tuấn', role: 'Chồng', profile: sampleProfiles.m2 }],
+      detailLevel: 'concise',
+    });
+
+    expect(instruction).toContain('Vũ Thị Tú Anh');
+    expect(instruction).toContain('Nguyễn Văn Tuấn');
+    expect(instruction).toContain('Mức CÔ ĐỌNG');
+    expect(instruction).toContain('Esomeprazol');
+    expect(instruction).not.toContain('f25b3622-b83c-4290-85d6-6e07917afb53');
+    expect(instruction).not.toContain('evt_bp_999');
+  });
+
+  it('looks up cross-member records by name/topic and strips technical IDs', () => {
+    const result = executeFamilyHealthLookup({
+      members: sampleMembers,
+      profiles: sampleProfiles,
+      selectedMemberId: 'm1',
+      memberQuery: 'Hồ sơ của Tuấn',
+      topic: 'huyết áp',
+    });
+
+    expect(result.found).toBe(true);
+    expect(result.memberName).toBe('Nguyễn Văn Tuấn');
+    expect(result.matchedTopicCount).toBe(1);
+    const serialized = JSON.stringify(result);
+    expect(serialized).toContain('142/88');
+    expect(serialized).not.toContain('evt_bp_999');
+  });
+
+  it('sanitizes UUIDs and merges live transcript chunks smoothly', () => {
+    expect(
+      sanitizeVoiceTranscriptText('Đơn thuốc [f25b3622-b83c-4290-85d6-6e07917afb53] gồm Esomeprazol.'),
+    ).toBe('Đơn thuốc gồm Esomeprazol.');
+
+    let merged = '';
+    merged = mergeVoiceTranscriptFragment(merged, 'Xin chào');
+    merged = mergeVoiceTranscriptFragment(merged, 'bạn cần hỏi gì?');
+    expect(merged).toBe('Xin chào bạn cần hỏi gì?');
+    expect(mergeVoiceTranscriptFragment('Xin chào', 'Xin chào bác sĩ')).toBe('Xin chào bác sĩ');
+  });
+});

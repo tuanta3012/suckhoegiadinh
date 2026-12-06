@@ -76,6 +76,7 @@ function getRawErrorText(error: unknown): { errorName: string; errorMessage: str
 function getErrorCategory(details: ReturnType<typeof describeGeminiError>): string {
   if (details.isInvalidKey) return 'invalid_key';
   if (details.isDailyQuota) return 'daily_quota';
+  if (details.isPlanOrBillingQuota) return 'plan_or_billing_quota';
   if (details.isRateLimit) return 'rate_limit';
   if (details.isTransient) return 'transient';
   return 'provider_or_scheduler_error';
@@ -229,6 +230,18 @@ export function describeGeminiError(error: unknown): {
     };
   }
 
+  if (/Chưa có Gemini API key trong Tài nguyên AI/i.test(candidateMessage)) {
+    return {
+      status: statusCode || 400,
+      message: candidateMessage.trim(),
+      isInvalidKey: false,
+      isDailyQuota: false,
+      isPlanOrBillingQuota: false,
+      isRateLimit: false,
+      isTransient: false,
+    };
+  }
+
   const isProxyGenerationDisabled = /PROXY_GENERATION_DISABLED/i.test(candidateMessage);
   if (isProxyGenerationDisabled) {
     return {
@@ -275,13 +288,20 @@ export function describeGeminiError(error: unknown): {
   const hasRetryDelayHint = /retry(?:\s+in)?\s+\d+(?:\.\d+)?\s*s/i.test(candidateMessage);
   const isDailyQuota =
     isRateLimit &&
-    (RPD_EXPLICIT_REGEX.test(candidateMessage) || RPD_EXPLICIT_REGEX.test(structuredDetailsText));
+    (
+      RPD_EXPLICIT_REGEX.test(candidateMessage) ||
+      RPD_EXPLICIT_REGEX.test(structuredDetailsText) ||
+      /hết quota ngày/i.test(candidateMessage)
+    );
   const isPlanOrBillingQuota =
     isRateLimit &&
     !isDailyQuota &&
     !hasRetryDelayHint &&
-    /exceeded your current quota/i.test(candidateMessage) &&
-    /check your plan and billing details/i.test(candidateMessage);
+    (
+      (/exceeded your current quota/i.test(candidateMessage) &&
+        /check your plan and billing details/i.test(candidateMessage)) ||
+      /vượt hạn mức sử dụng hoặc gói hiện tại/i.test(candidateMessage)
+    );
   const isTransient =
     !isInternalSchedulerMessage && (
       isDeadline ||
@@ -371,12 +391,15 @@ export function recordProjectFailure(
   error: unknown,
   disableInvalidProject = true,
   disableUnavailableModel = true,
+  disablePlanQuotaModel = false,
 ): boolean {
   const details = describeGeminiError(error);
   if (details.isRateLimit || details.status === 429) {
     if (details.isDailyQuota) {
       const msUntilReset = getMsUntilNextPacificMidnight();
       scheduler.markModelUnavailable(projectId, model, msUntilReset, 'rpd', details.message);
+    } else if (details.isPlanOrBillingQuota && disableUnavailableModel && disablePlanQuotaModel) {
+      scheduler.markModelUnavailable(projectId, model, 5 * 60_000, 'unavailable', details.message);
     } else {
       scheduler.markRateLimited(projectId, model, parseRetryAfterMs(error));
     }
@@ -513,6 +536,29 @@ async function callGeminiSingleAttempt(
   }
 }
 
+function resolveCandidateModels(options: UnifiedExecuteOptions): string[] {
+  const rawPreferred = options.preferredModel
+    ? normalizeModelName(options.preferredModel)
+    : undefined;
+  const defaultTaskModels = TASK_MODELS[options.task]?.length
+    ? TASK_MODELS[options.task]
+    : ['gemini-3.5-flash-lite'];
+  const primaryCandidate = rawPreferred || defaultTaskModels[0];
+
+  if (Array.isArray(options.fallbackModels)) {
+    return [
+      primaryCandidate,
+      ...options.fallbackModels
+        .map((m) => normalizeModelName(m))
+        .filter((m) => m !== primaryCandidate),
+    ];
+  }
+  if (rawPreferred) {
+    return [rawPreferred];
+  }
+  return [...defaultTaskModels];
+}
+
 /**
  * Single unified Gemini orchestrator shared identically by Server (/server.ts)
  * and Standalone APK Client (geminiService.ts).
@@ -526,20 +572,7 @@ export async function executeGeminiWithPool(
   const { projects, scheduler } = options.requestContext
     || getOrCreateSharedGeminiRequestContext(options.clientGeminiKeys);
 
-  const rawPreferred = options.preferredModel
-    ? normalizeModelName(options.preferredModel)
-    : undefined;
-  const defaultTaskModels = (TASK_MODELS[options.task]?.length ? TASK_MODELS[options.task] : ['gemini-3.5-flash-lite']);
-  const candidateModels = options.fallbackModels && options.fallbackModels.length > 0
-    ? [
-        rawPreferred || defaultTaskModels[0],
-        ...options.fallbackModels
-          .map((m) => normalizeModelName(m))
-          .filter((m) => m !== (rawPreferred || defaultTaskModels[0])),
-      ]
-    : options.preferredModel
-    ? [rawPreferred!]
-    : [...defaultTaskModels];
+  const candidateModels = resolveCandidateModels(options);
   const primaryModel = candidateModels[0];
   const totalBudgetMs = options.timeoutMs
     || (options.task === 'digitization' ? GEMINI_TIMEOUTS.ocrTotalMs : GEMINI_TIMEOUTS.analysisTotalMs);
@@ -719,6 +752,7 @@ export async function executeGeminiWithPool(
               error,
               true,
               options.task !== 'digitization' || candidateModels.length > 1,
+              candidateModels.length > 1,
             );
             if (details.isTransient) {
               if (!isNetworkOrTimeoutBeforeProvider(error)) {
@@ -788,7 +822,7 @@ export async function executeGeminiWithPool(
   if (projects.length > 0 && allModelsExhaustedDailyQuota) {
     const error = new Error(`All configured Gemini API keys have exhausted daily quota for ${lastAttemptedModel}.`);
     digitizationLogger.log(
-      options.nonFatal ? 'warn' : 'error',
+      'warn',
       'gemini_request_failed',
       'Tất cả key Gemini đều báo hết quota ngày (RPD) từ Gemini API.',
       {
@@ -808,7 +842,9 @@ export async function executeGeminiWithPool(
   const finalDetails = describeGeminiError(finalError);
   const finalErrInfo = getRawErrorText(finalError);
   digitizationLogger.log(
-    options.nonFatal || finalDetails.isTransient ? 'warn' : 'error',
+    options.nonFatal || finalDetails.isTransient || finalDetails.isRateLimit || finalDetails.status === 429
+      ? 'warn'
+      : 'error',
     'gemini_request_failed',
     `Tác vụ Gemini thất bại: ${finalErrInfo.errorMessage}`,
     {
@@ -834,235 +870,272 @@ export async function executeGeminiStreamWithPool(
   const { projects, scheduler } = options.requestContext
     || getOrCreateSharedGeminiRequestContext(options.clientGeminiKeys);
 
-  const rawPreferred = options.preferredModel
-    ? normalizeModelName(options.preferredModel)
-    : undefined;
-  const targetModel = rawPreferred
-    || (TASK_MODELS[options.task] ? TASK_MODELS[options.task][0] : 'gemini-3.5-flash-lite');
-  const quota = getModelQuota(targetModel);
+  const candidateModels = resolveCandidateModels(options);
+  const primaryModel = candidateModels[0];
   const totalBudgetMs = options.timeoutMs || GEMINI_TIMEOUTS.analysisTotalMs;
   const deadline = Date.now() + totalBudgetMs;
   const minimumAttemptMs = getMinimumAttemptDuration(options.task, options.attemptTimeoutMs, totalBudgetMs);
   const maxPoolPasses = options.maxPoolPasses ?? 4;
-  const dailyQuotaExhaustedProjectIds = new Set<string>();
   let lastError: Error | null = null;
+  let lastAttemptedModel = primaryModel;
+  let allModelsExhaustedDailyQuota = projects.length > 0;
+
   digitizationLogger.log('info', 'gemini_stream_start', 'Bắt đầu luồng Gemini.', {
     requestId: options.requestId,
     task: options.task,
-    model: targetModel,
+    model: primaryModel,
+    candidateModels,
     keyCount: projects.length,
     maxPoolPasses,
-    rpmLimit: quota.rpm,
+    rpmLimit: getModelQuota(primaryModel).rpm,
   });
 
-  for (let pass = 0; pass < maxPoolPasses; pass++) {
+  for (let modelIdx = 0; modelIdx < candidateModels.length; modelIdx++) {
     if (options.signal?.aborted) throw new Error('Gemini stream was cancelled.');
     if (Date.now() >= deadline - minimumAttemptMs) break;
 
-    const attemptedProjectIds = new Set<string>();
-    let sawRetryableFailureInPass = false;
+    const targetModel = candidateModels[modelIdx];
+    lastAttemptedModel = targetModel;
+    const quota = getModelQuota(targetModel);
+    const dailyQuotaExhaustedProjectIds = new Set<string>();
 
-    while (
-      new Set([...attemptedProjectIds, ...dailyQuotaExhaustedProjectIds]).size < projects.length &&
-      Date.now() < deadline - minimumAttemptMs
-    ) {
+    if (modelIdx > 0) {
+      await sleep(Math.min(300, Math.max(50, deadline - Date.now() - minimumAttemptMs)), options.signal);
+    }
+
+    for (let pass = 0; pass < maxPoolPasses; pass++) {
       if (options.signal?.aborted) throw new Error('Gemini stream was cancelled.');
+      if (Date.now() >= deadline - minimumAttemptMs) break;
 
-      const remainingAcquireMs = Math.max(1, deadline - Date.now() - minimumAttemptMs);
-      const streamAcquireTimeoutMs = remainingAcquireMs;
-      const excludedProjectIds = new Set([...attemptedProjectIds, ...dailyQuotaExhaustedProjectIds]);
+      const attemptedProjectIds = new Set<string>();
+      let sawRetryableFailureInPass = false;
 
-      let lease: Awaited<ReturnType<GeminiQuotaScheduler['acquire']>>;
-      try {
-        lease = await scheduler.acquire(
-          options.task,
-          targetModel,
-          quota,
-          excludedProjectIds,
-          streamAcquireTimeoutMs,
-          undefined,
-          options.signal,
-        );
-      } catch (error) {
-        if (!lastError) {
-          lastError = error instanceof Error ? error : new Error(String(error));
+      while (
+        new Set([...attemptedProjectIds, ...dailyQuotaExhaustedProjectIds]).size < projects.length &&
+        Date.now() < deadline - minimumAttemptMs
+      ) {
+        if (options.signal?.aborted) throw new Error('Gemini stream was cancelled.');
+
+        const remainingAcquireMs = Math.max(1, deadline - Date.now() - minimumAttemptMs);
+        const streamAcquireTimeoutMs = remainingAcquireMs;
+        const excludedProjectIds = new Set([...attemptedProjectIds, ...dailyQuotaExhaustedProjectIds]);
+
+        let lease: Awaited<ReturnType<GeminiQuotaScheduler['acquire']>>;
+        try {
+          lease = await scheduler.acquire(
+            options.task,
+            targetModel,
+            quota,
+            excludedProjectIds,
+            streamAcquireTimeoutMs,
+            undefined,
+            options.signal,
+          );
+        } catch (error) {
+          if (isRequestCancelledError(error, options.signal)) throw error;
+          if (!lastError) {
+            lastError = error instanceof Error ? error : new Error(String(error));
+          }
+          const errInfo = getRawErrorText(error);
+          digitizationLogger.log('warn', 'gemini_stream_slot_wait_failed', `Không cấp được slot gọi Gemini stream: ${errInfo.errorMessage}`, {
+            requestId: options.requestId,
+            task: options.task,
+            model: targetModel,
+            pass: pass + 1,
+            status: describeGeminiError(error).status,
+            errorName: errInfo.errorName,
+            errorMessage: errInfo.errorMessage,
+            schedulerSnapshot: scheduler.getDiagnosticsSnapshot(targetModel, quota, excludedProjectIds),
+          });
+          break;
         }
-        const errInfo = getRawErrorText(error);
-        digitizationLogger.log('warn', 'gemini_stream_slot_wait_failed', `Không cấp được slot gọi Gemini stream: ${errInfo.errorMessage}`, {
+
+        attemptedProjectIds.add(lease.project.id);
+        const attemptStartedAt = Date.now();
+        digitizationLogger.log('info', 'gemini_stream_attempt_start', 'Bắt đầu lần gọi Gemini dạng stream.', {
           requestId: options.requestId,
           task: options.task,
           model: targetModel,
+          projectId: lease.project.id,
           pass: pass + 1,
-          status: describeGeminiError(error).status,
-          errorName: errInfo.errorName,
-          errorMessage: errInfo.errorMessage,
-          schedulerSnapshot: scheduler.getDiagnosticsSnapshot(targetModel, quota, excludedProjectIds),
+          attempt: attemptedProjectIds.size,
         });
+
+        const remainingTime = Math.max(1_000, deadline - Date.now());
+        const requestedAttemptTimeout = options.attemptTimeoutMs || GEMINI_TIMEOUTS.analysisAttemptMs;
+        const calculatedTimeoutMs = Math.min(requestedAttemptTimeout, remainingTime);
+
+        const attemptController = new AbortController();
+        const cancelAttempt = () => attemptController.abort(new Error('Client disconnected.'));
+        options.signal?.addEventListener('abort', cancelAttempt, { once: true });
+        const attemptTimeout = setTimeout(
+          () => attemptController.abort(new Error('Gemini stream timed out.')),
+          calculatedTimeoutMs,
+        );
+
+        let hasOutput = false;
+        let fullText = '';
+        let refundRpm = false;
+
+        try {
+          const targetSdkModel = normalizeModelName(targetModel);
+          const ai = createGeminiSdkClient(lease.project.apiKey, calculatedTimeoutMs);
+          const config: Record<string, unknown> = {
+            ...options.generationConfig,
+            abortSignal: attemptController.signal,
+          };
+          if (options.systemInstruction) config.systemInstruction = options.systemInstruction;
+          if (!config.thinkingConfig && (targetSdkModel.includes('gemini-4') || targetSdkModel.includes('gemini-3.8'))) {
+            config.thinkingConfig = {
+              thinkingLevel: options.task === 'analysis' ? ThinkingLevel.HIGH : ThinkingLevel.LOW,
+            };
+          }
+
+          const streamResult = await ai.models.generateContentStream({
+            model: targetSdkModel,
+            contents: options.contents as any,
+            config,
+          });
+
+          for await (const chunk of streamResult) {
+            if (attemptController.signal.aborted) throw new Error('Gemini stream was cancelled.');
+            const piece = chunk.text || '';
+            if (piece) {
+              hasOutput = true;
+              fullText += piece;
+              onChunk(piece, targetModel);
+            }
+          }
+
+          if (!hasOutput) throw new Error('Gemini returned an empty stream.');
+          digitizationLogger.log(
+            'info',
+            'gemini_stream_attempt_complete',
+            'Gemini stream hoàn tất.',
+            {
+              requestId: options.requestId,
+              task: options.task,
+              model: targetModel,
+              projectId: lease.project.id,
+              pass: pass + 1,
+              durationMs: Date.now() - attemptStartedAt,
+            },
+            Date.now() - attemptStartedAt,
+          );
+          digitizationLogger.log(
+            'info',
+            'gemini_stream_complete',
+            'Luồng Gemini hoàn tất.',
+            {
+              requestId: options.requestId,
+              task: options.task,
+              model: targetModel,
+              projectId: lease.project.id,
+              durationMs: Date.now() - requestStartedAt,
+            },
+            Date.now() - requestStartedAt,
+          );
+          return { text: fullText, modelUsed: targetModel, projectId: lease.project.id };
+        } catch (error) {
+          if (options.signal?.aborted || isRequestCancelledError(error, options.signal)) {
+            refundRpm = true;
+            digitizationLogger.log('warn', 'gemini_stream_cancelled', 'Đã hủy luồng Gemini.', {
+              requestId: options.requestId,
+              task: options.task,
+              model: targetModel,
+              projectId: lease.project.id,
+              durationMs: Date.now() - attemptStartedAt,
+            });
+            throw error;
+          }
+          refundRpm = !hasOutput && isNetworkOrTimeoutBeforeProvider(error);
+          const details = describeGeminiError(error);
+          const errInfo = getRawErrorText(error);
+          lastError =
+            error instanceof Error
+              ? error
+              : Object.assign(new Error(details.message), {
+                  status: details.status,
+                  cause: error,
+                });
+          const shouldRetry = options.skipFailurePenalties
+            ? true
+            : recordProjectFailure(
+                scheduler,
+                lease.project.id,
+                targetModel,
+                error,
+                true,
+                candidateModels.length > 1 || options.task !== 'digitization',
+                candidateModels.length > 1,
+              );
+          if (details.isDailyQuota) {
+            dailyQuotaExhaustedProjectIds.add(lease.project.id);
+          } else if (details.isTransient) {
+            if (!isNetworkOrTimeoutBeforeProvider(error)) {
+              scheduler.markProjectCooldown(lease.project.id, GEMINI_TIMEOUTS.projectCooldownMs);
+            }
+            sawRetryableFailureInPass = true;
+          } else if (details.isRateLimit && !details.isPlanOrBillingQuota) {
+            sawRetryableFailureInPass = true;
+          }
+
+          digitizationLogger.log(
+            'warn',
+            'gemini_stream_attempt_error',
+            `Lần gọi Gemini dạng stream thất bại (${lease.project.id}): ${errInfo.errorMessage}`,
+            {
+              requestId: options.requestId,
+              task: options.task,
+              model: targetModel,
+              projectId: lease.project.id,
+              pass: pass + 1,
+              attempt: attemptedProjectIds.size,
+              status: details.status,
+              errorName: errInfo.errorName,
+              errorMessage: errInfo.errorMessage,
+              errorCategory: getErrorCategory(details),
+              hasOutput,
+              durationMs: Date.now() - attemptStartedAt,
+            },
+            Date.now() - attemptStartedAt,
+          );
+          if (hasOutput) throw lastError;
+          if (!shouldRetry) throw lastError;
+        } finally {
+          clearTimeout(attemptTimeout);
+          options.signal?.removeEventListener('abort', cancelAttempt);
+          lease.release({ refundRpm });
+        }
+      }
+
+      if (
+        !sawRetryableFailureInPass ||
+        pass >= maxPoolPasses - 1 ||
+        Date.now() >= deadline - minimumAttemptMs
+      ) {
         break;
       }
 
-      attemptedProjectIds.add(lease.project.id);
-      const attemptStartedAt = Date.now();
-      digitizationLogger.log('info', 'gemini_stream_attempt_start', 'Bắt đầu lần gọi Gemini dạng stream.', {
-        requestId: options.requestId,
-        task: options.task,
-        model: targetModel,
-        projectId: lease.project.id,
-        pass: pass + 1,
-        attempt: attemptedProjectIds.size,
-      });
-
-      const remainingTime = Math.max(1_000, deadline - Date.now());
-      const requestedAttemptTimeout = options.attemptTimeoutMs || GEMINI_TIMEOUTS.analysisAttemptMs;
-      const calculatedTimeoutMs = Math.min(requestedAttemptTimeout, remainingTime);
-
-      const attemptController = new AbortController();
-      const cancelAttempt = () => attemptController.abort(new Error('Client disconnected.'));
-      options.signal?.addEventListener('abort', cancelAttempt, { once: true });
-      const attemptTimeout = setTimeout(
-        () => attemptController.abort(new Error('Gemini stream timed out.')),
-        calculatedTimeoutMs,
+      const backoffMs = Math.min(
+        Math.pow(2, pass + 1) * 1_500,
+        10_000,
+        Math.max(1_000, deadline - Date.now() - minimumAttemptMs),
       );
-
-      let hasOutput = false;
-      let fullText = '';
-      let refundRpm = false;
-
-      try {
-        const targetSdkModel = normalizeModelName(targetModel);
-        const ai = createGeminiSdkClient(lease.project.apiKey, calculatedTimeoutMs);
-        const config: Record<string, unknown> = {
-          ...options.generationConfig,
-          abortSignal: attemptController.signal,
-        };
-        if (options.systemInstruction) config.systemInstruction = options.systemInstruction;
-        if (!config.thinkingConfig && (targetSdkModel.includes('gemini-4') || targetSdkModel.includes('gemini-3.8'))) {
-          config.thinkingConfig = {
-            thinkingLevel: options.task === 'analysis' ? ThinkingLevel.HIGH : ThinkingLevel.LOW,
-          };
-        }
-
-        const streamResult = await ai.models.generateContentStream({
-          model: targetSdkModel,
-          contents: options.contents as any,
-          config,
-        });
-
-        for await (const chunk of streamResult) {
-          if (attemptController.signal.aborted) throw new Error('Gemini stream was cancelled.');
-          const piece = chunk.text || '';
-          if (piece) {
-            hasOutput = true;
-            fullText += piece;
-            onChunk(piece, targetModel);
-          }
-        }
-
-        if (!hasOutput) throw new Error('Gemini returned an empty stream.');
-        digitizationLogger.log(
-          'info',
-          'gemini_stream_attempt_complete',
-          'Gemini stream hoàn tất.',
-          {
-            requestId: options.requestId,
-            task: options.task,
-            model: targetModel,
-            projectId: lease.project.id,
-            pass: pass + 1,
-            durationMs: Date.now() - attemptStartedAt,
-          },
-          Date.now() - attemptStartedAt,
-        );
-        digitizationLogger.log(
-          'info',
-          'gemini_stream_complete',
-          'Luồng Gemini hoàn tất.',
-          {
-            requestId: options.requestId,
-            task: options.task,
-            model: targetModel,
-            projectId: lease.project.id,
-            durationMs: Date.now() - requestStartedAt,
-          },
-          Date.now() - requestStartedAt,
-        );
-        return { text: fullText, modelUsed: targetModel, projectId: lease.project.id };
-      } catch (error) {
-        refundRpm = Boolean(options.signal?.aborted) || (!hasOutput && isNetworkOrTimeoutBeforeProvider(error));
-        const details = describeGeminiError(error);
-        const errInfo = getRawErrorText(error);
-        lastError =
-          error instanceof Error
-            ? error
-            : Object.assign(new Error(details.message), {
-                status: details.status,
-                cause: error,
-              });
-        const shouldRetry = recordProjectFailure(scheduler, lease.project.id, targetModel, error);
-        if (details.isDailyQuota) {
-          dailyQuotaExhaustedProjectIds.add(lease.project.id);
-        } else if (details.isTransient) {
-          if (!isNetworkOrTimeoutBeforeProvider(error)) {
-            scheduler.markProjectCooldown(lease.project.id, GEMINI_TIMEOUTS.projectCooldownMs);
-          }
-          sawRetryableFailureInPass = true;
-        } else if (details.isRateLimit && !details.isPlanOrBillingQuota) {
-          sawRetryableFailureInPass = true;
-        }
-
-        digitizationLogger.log(
-          'warn',
-          options.signal?.aborted ? 'gemini_stream_cancelled' : 'gemini_stream_attempt_error',
-          options.signal?.aborted
-            ? 'Đã hủy luồng Gemini.'
-            : `Lần gọi Gemini dạng stream thất bại (${lease.project.id}): ${errInfo.errorMessage}`,
-          {
-            requestId: options.requestId,
-            task: options.task,
-            model: targetModel,
-            projectId: lease.project.id,
-            pass: pass + 1,
-            attempt: attemptedProjectIds.size,
-            status: details.status,
-            errorName: errInfo.errorName,
-            errorMessage: errInfo.errorMessage,
-            errorCategory: getErrorCategory(details),
-            hasOutput,
-            durationMs: Date.now() - attemptStartedAt,
-          },
-          Date.now() - attemptStartedAt,
-        );
-        if (hasOutput || options.signal?.aborted) throw lastError;
-        if (!shouldRetry) throw lastError;
-      } finally {
-        clearTimeout(attemptTimeout);
-        options.signal?.removeEventListener('abort', cancelAttempt);
-        lease.release({ refundRpm });
-      }
+      await sleep(backoffMs, options.signal);
     }
 
-    if (
-      !sawRetryableFailureInPass ||
-      pass >= maxPoolPasses - 1 ||
-      Date.now() >= deadline - minimumAttemptMs
-    ) {
-      break;
+    if (dailyQuotaExhaustedProjectIds.size !== projects.length) {
+      allModelsExhaustedDailyQuota = false;
     }
-
-    const backoffMs = Math.min(
-      Math.pow(2, pass + 1) * 1_500,
-      10_000,
-      Math.max(1_000, deadline - Date.now() - minimumAttemptMs),
-    );
-    await sleep(backoffMs, options.signal);
   }
 
-  if (projects.length > 0 && dailyQuotaExhaustedProjectIds.size === projects.length) {
-    const error = new Error(`All configured Gemini API keys have exhausted daily quota for ${targetModel}.`);
-    digitizationLogger.log('error', 'gemini_stream_failed', 'Tất cả key Gemini đều báo hết quota ngày (RPD) từ Gemini API.', {
+  if (projects.length > 0 && allModelsExhaustedDailyQuota) {
+    const error = new Error(`All configured Gemini API keys have exhausted daily quota for ${lastAttemptedModel}.`);
+    digitizationLogger.log('warn', 'gemini_stream_failed', 'Tất cả key Gemini đều báo hết quota ngày (RPD) từ Gemini API.', {
       requestId: options.requestId,
       task: options.task,
-      model: targetModel,
+      model: lastAttemptedModel,
       keyCount: projects.length,
       durationMs: Date.now() - requestStartedAt,
       status: 429,
@@ -1075,13 +1148,15 @@ export async function executeGeminiStreamWithPool(
   const finalDetails = describeGeminiError(finalError);
   const finalErrInfo = getRawErrorText(finalError);
   digitizationLogger.log(
-    options.nonFatal || finalDetails.isTransient ? 'warn' : 'error',
+    options.nonFatal || finalDetails.isTransient || finalDetails.isRateLimit || finalDetails.status === 429
+      ? 'warn'
+      : 'error',
     'gemini_stream_failed',
     `Luồng Gemini thất bại: ${finalErrInfo.errorMessage}`,
     {
       requestId: options.requestId,
       task: options.task,
-      model: targetModel,
+      model: lastAttemptedModel,
       keyCount: projects.length,
       durationMs: Date.now() - requestStartedAt,
       status: finalDetails.status,
@@ -1134,6 +1209,7 @@ export async function researchHealthQuestionWithPool(
   try {
     const { text } = await executeGeminiWithPool({
       task: 'assistant',
+      fallbackModels: [],
       contents: [
         {
           text: `Tìm thông tin y khoa, hướng dẫn lâm sàng, hoạt chất/nhóm thuốc tham khảo, liều tham khảo, lưu ý an toàn và chăm sóc sức khỏe đáng tin cậy về chủ đề sau: ${searchQuery}`,
@@ -1185,50 +1261,75 @@ export async function testGeminiApiKeyDirect(
   timeoutMs = 15_000,
 ): Promise<{ valid: boolean; workingModel: string; quotaExhausted?: boolean; error?: string }> {
   const cleanKey = apiKey.trim();
-  const modelUsed = TASK_MODELS.assistant[0];
+  const candidateModels = [...TASK_MODELS.assistant];
+  const primaryModel = candidateModels[0];
   const startedAt = Date.now();
   digitizationLogger.log('info', 'gemini_key_test_start', 'Bắt đầu kiểm tra Gemini API key.', {
     task: 'key_test',
-    model: modelUsed,
+    model: primaryModel,
+    candidateModels,
   });
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new Error('Kiểm tra API key bị quá thời gian chờ.')), timeoutMs);
+  let lastError: unknown;
+  let lastModelAttempted = primaryModel;
+  let sawQuotaExhausted = false;
+
   try {
     const ai = createGeminiSdkClient(cleanKey, timeoutMs);
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        await ai.models.generateContent({
-          model: modelUsed,
-          contents: 'OK',
-          config: { maxOutputTokens: 16, abortSignal: controller.signal },
-        });
-        digitizationLogger.log('info', 'gemini_key_test_complete', 'Gemini API key kiểm tra thành công.', {
-          task: 'key_test',
-          model: modelUsed,
-          attempt: attempt + 1,
-          durationMs: Date.now() - startedAt,
-        }, Date.now() - startedAt);
-        return { valid: true, workingModel: modelUsed };
-      } catch (err) {
-        const details = describeGeminiError(err);
-        if (details.isTransient && attempt === 0 && !controller.signal.aborted) {
-          await sleep(1_000, controller.signal);
-          continue;
+    for (const modelUsed of candidateModels) {
+      if (controller.signal.aborted) {
+        throw controller.signal.reason instanceof Error
+          ? controller.signal.reason
+          : new Error('Kiểm tra API key bị quá thời gian chờ.');
+      }
+      lastModelAttempted = modelUsed;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          await ai.models.generateContent({
+            model: modelUsed,
+            contents: 'OK',
+            config: { maxOutputTokens: 16, abortSignal: controller.signal },
+          });
+          digitizationLogger.log('info', 'gemini_key_test_complete', 'Gemini API key kiểm tra thành công.', {
+            task: 'key_test',
+            model: modelUsed,
+            attempt: attempt + 1,
+            durationMs: Date.now() - startedAt,
+          }, Date.now() - startedAt);
+          return { valid: true, workingModel: modelUsed };
+        } catch (err) {
+          lastError = err;
+          const details = describeGeminiError(err);
+          if (details.isTransient && attempt === 0 && !controller.signal.aborted) {
+            await sleep(1_000, controller.signal);
+            continue;
+          }
+          if (details.isInvalidKey || details.status === 400 || controller.signal.aborted) {
+            throw err;
+          }
+          if (details.isRateLimit || details.status === 429) {
+            sawQuotaExhausted = true;
+            break;
+          }
+          if (details.status === 404 || /not found for API version|model.{0,40}(not found|unsupported|not available)/i.test(details.message)) {
+            break;
+          }
+          throw err;
         }
-        throw err;
       }
     }
-    return { valid: true, workingModel: modelUsed };
+    throw lastError || new Error('Không tìm thấy mô hình khả dụng cho API key.');
   } catch (err) {
     const details = describeGeminiError(err);
     const errInfo = getRawErrorText(err);
     digitizationLogger.log(
-      details.isTransient || details.isRateLimit || details.status === 429 ? 'warn' : 'error',
+      details.isTransient || details.isRateLimit || details.status === 429 || sawQuotaExhausted ? 'warn' : 'error',
       'gemini_key_test_failed',
       `Gemini API key kiểm tra thất bại: ${errInfo.errorMessage}`,
       {
         task: 'key_test',
-        model: modelUsed,
+        model: lastModelAttempted,
         status: details.status,
         errorName: errInfo.errorName,
         errorMessage: errInfo.errorMessage,
@@ -1237,10 +1338,10 @@ export async function testGeminiApiKeyDirect(
       },
       Date.now() - startedAt,
     );
-    if (details.isRateLimit || details.status === 429) {
-      return { valid: true, workingModel: modelUsed, quotaExhausted: true };
+    if (sawQuotaExhausted || details.isRateLimit || details.status === 429) {
+      return { valid: true, workingModel: primaryModel, quotaExhausted: true };
     }
-    return { valid: false, workingModel: modelUsed, error: details.message };
+    return { valid: false, workingModel: lastModelAttempted, error: details.message };
   } finally {
     clearTimeout(timer);
   }

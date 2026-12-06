@@ -77,7 +77,9 @@ export function DigitizationProgressTrackerModal({
       return;
     }
     setVisibleError(error);
-    digitizationLogger.log('error', 'ocr_tracker_error', error, {
+    const isUpstreamQuotaOrTransient =
+      /429|RESOURCE_EXHAUSTED|503|504|vượt hạn mức|hết quota|quá tải|giới hạn tần suất/i.test(error);
+    digitizationLogger.log(isUpstreamQuotaOrTransient ? 'warn' : 'error', 'ocr_tracker_error', error, {
       fileName: file?.name,
       memberId: member.id,
       step,

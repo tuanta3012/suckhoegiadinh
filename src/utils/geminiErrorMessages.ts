@@ -56,11 +56,14 @@ export function cleanErrorMessage(rawMessage?: string): string {
   }
   if (
     /(?:429|RESOURCE_EXHAUSTED|quota)/i.test(msg) &&
-    /(?:\brpd\b|\bper[\s_-]*day\b|requests?[\s_-]*per[\s_-]*day|RequestsPerDay|GenerateRequestsPerDay|\bdaily\b)/i.test(msg)
+    /(?:\brpd\b|\bper[\s_-]*day\b|requests?[\s_-]*per[\s_-]*day|RequestsPerDay|GenerateRequestsPerDay|\bdaily\b|hết quota ngày)/i.test(msg)
   ) {
     return 'Gemini API báo API key đã hết quota ngày (RPD / 429 RESOURCE_EXHAUSTED). Vui lòng thử lại sau khi reset quota hoặc dùng key khác.';
   }
-  if (/exceeded your current quota/i.test(msg) && /check your plan and billing details/i.test(msg)) {
+  if (
+    (/exceeded your current quota/i.test(msg) && /check your plan and billing details/i.test(msg)) ||
+    /vượt hạn mức sử dụng hoặc gói hiện tại/i.test(msg)
+  ) {
     return 'Gemini API báo vượt hạn mức sử dụng hoặc gói hiện tại (429 RESOURCE_EXHAUSTED). Vui lòng kiểm tra plan/billing trên Google AI Studio hoặc thử lại sau.';
   }
   if (/RESOURCE_EXHAUSTED|429/i.test(msg)) {

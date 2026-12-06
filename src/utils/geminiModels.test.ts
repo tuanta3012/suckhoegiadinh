@@ -47,4 +47,12 @@ describe('geminiModels', () => {
     expect(formatAnalysisModelShortLabel('gemini-3.6-flash')).toBe('3.6 Flash');
     expect(formatAnalysisModelShortLabel('gemini-3.5-flash-lite')).toBe('3.5 Flash Lite');
   });
+
+  it('uses only gemini-3.5-flash-lite for digitization, assistant, and refinement tasks', () => {
+    expect(TASK_MODELS.digitization).toEqual(['gemini-3.5-flash-lite']);
+    expect(TASK_MODELS.assistant).toEqual(['gemini-3.5-flash-lite']);
+    expect(TASK_MODELS.refinement).toEqual(['gemini-3.5-flash-lite']);
+    expect(TASK_MODELS.analysis.length).toBeGreaterThan(1);
+    expect(TASK_MODELS.analysis[0]).toBe('gemini-4-hydrogen');
+  });
 });

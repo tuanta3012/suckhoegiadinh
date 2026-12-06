@@ -3,8 +3,60 @@ export type AssistantMessageBlock =
   | { type: 'paragraph'; text: string }
   | { type: 'unordered-list' | 'ordered-list'; items: string[] };
 
+const UUID_CORE_PATTERN =
+  '[0-9a-f]{8}\\s*-\\s*[0-9a-f]{4}\\s*-\\s*[0-9a-f]{4}\\s*-\\s*[0-9a-f]{4}\\s*-\\s*[0-9a-f]{12}';
+const TRUNCATED_UUID_CORE_PATTERN =
+  '[0-9a-f]{8}\\s*-\\s*[0-9a-f]{4}(?:\\s*-\\s*[0-9a-f]{4}){0,2}\\s*-\\s*(?:\\.{3}|…)';
+const PREFIXED_ID_CORE_PATTERN =
+  '(?:event|evt|member|local|source|drive|profile)_[a-z0-9_-]{6,}';
+const TECH_ID_TOKEN_PATTERN = `(?:${UUID_CORE_PATTERN}|${TRUNCATED_UUID_CORE_PATTERN}|${PREFIXED_ID_CORE_PATTERN})`;
+
+const BRACKETED_TECH_IDS_REGEX = new RegExp(
+  `[ \\t]*(?:\\[(?:\\s*(?:id|source|sourceFileId|ref|event|file)\\s*[:=]\\s*)?${TECH_ID_TOKEN_PATTERN}(?:\\s*[,;]\\s*${TECH_ID_TOKEN_PATTERN})*\\s*\\]|\\((?:\\s*(?:id|source|sourceFileId|ref|event|file)\\s*[:=]\\s*)?${TECH_ID_TOKEN_PATTERN}(?:\\s*[,;]\\s*${TECH_ID_TOKEN_PATTERN})*\\s*\\))`,
+  'gi',
+);
+
+const TRAILING_PARTIAL_TECH_ID_REGEX = new RegExp(
+  `[ \\t]*(?:\\[(?:\\s*(?:id|source|sourceFileId|ref|event|file)\\s*[:=]\\s*)?(?:${PREFIXED_ID_CORE_PATTERN}|[0-9a-f]{8}\\s*-\\s*[0-9a-f\\s-]*(?:\\.{3}|…)?)|\\((?:\\s*(?:id|source|sourceFileId|ref|event|file)\\s*[:=]\\s*)?(?:${PREFIXED_ID_CORE_PATTERN}|[0-9a-f]{8}\\s*-\\s*[0-9a-f\\s-]*(?:\\.{3}|…)?))$`,
+  'gi',
+);
+
+const STANDALONE_TECH_ID_REGEX = new RegExp(
+  `[ \\t]*(?:\\b${UUID_CORE_PATTERN}\\b|\\b${PREFIXED_ID_CORE_PATTERN}\\b)`,
+  'gi',
+);
+
+export function sanitizeAssistantResponseText(text: string): string {
+  if (!text) return '';
+
+  const urlPlaceholders: string[] = [];
+  let cleaned = text.replace(/(?:https?:\/\/|www\.)[^\s<>"']+/gi, (match) => {
+    const token = `__ASSIST_URL_${urlPlaceholders.length}__`;
+    urlPlaceholders.push(match);
+    return token;
+  });
+
+  cleaned = cleaned
+    .replace(BRACKETED_TECH_IDS_REGEX, '')
+    .replace(TRAILING_PARTIAL_TECH_ID_REGEX, '')
+    .replace(STANDALONE_TECH_ID_REGEX, '')
+    .replace(/[ \t]*(?:\[\s*\]|\(\s*\))/g, '');
+
+  cleaned = cleaned
+    .split('\n')
+    .map((line) =>
+      line
+        .replace(/[ \t]+([,.;:!?])/g, '$1')
+        .replace(/(\S)[ \t]{2,}/g, '$1 ')
+        .replace(/[ \t]+$/, ''),
+    )
+    .join('\n');
+
+  return cleaned.replace(/__ASSIST_URL_(\d+)__/g, (_match, index) => urlPlaceholders[Number(index)] ?? '');
+}
+
 export function parseAssistantMessageBlocks(text: string): AssistantMessageBlock[] {
-  const lines = text
+  const lines = sanitizeAssistantResponseText(text)
     .replace(/\r\n?/g, '\n')
     .replace(/^\s*```(?:markdown|md|text)?\s*$/gim, '')
     .split('\n');

@@ -100,9 +100,13 @@ export function AiResourcesModal({ isOpen, folderId, isAdmin, onClose }: AiResou
     setMessage('');
     try {
       const failures: string[] = [];
+      let quotaExhaustedCount = 0;
       for (let index = 0; index < parsedKeys.length; index += 1) {
         try {
-          await testGeminiApiKey(parsedKeys[index]);
+          const testResult = await testGeminiApiKey(parsedKeys[index]);
+          if (testResult.quotaExhausted) {
+            quotaExhaustedCount += 1;
+          }
         } catch (testError) {
           const reason = testError instanceof Error ? testError.message : 'Lỗi không xác định.';
           failures.push(`Key ${index + 1}: ${reason}`);
@@ -117,10 +121,13 @@ export function AiResourcesModal({ isOpen, folderId, isAdmin, onClose }: AiResou
       setSharedGeminiKeys(parsedKeys);
       setKeys(parsedKeys);
       setInput(parsedKeys.join('\n'));
+      const quotaWarning = quotaExhaustedCount > 0
+        ? ` (Cảnh báo: ${quotaExhaustedCount}/${parsedKeys.length} key đang hết hạn mức 429 trên model gemini-3.5-flash-lite; hãy kiểm tra plan/billing trên Google AI Studio nếu tác vụ AI báo lỗi quota.)`
+        : '';
       if (isLocalWorkspace) {
-        setMessage(`Đã lưu ${parsedKeys.length} key trên máy.`);
+        setMessage(`Đã lưu ${parsedKeys.length} key trên máy.${quotaWarning}`);
       } else {
-        setMessage(`Đã lưu ${parsedKeys.length} key lên Drive.`);
+        setMessage(`Đã lưu ${parsedKeys.length} key lên Drive.${quotaWarning}`);
       }
     } catch (saveError) {
       setError(saveError instanceof Error ? saveError.message : 'Không thể lưu Tài nguyên AI.');

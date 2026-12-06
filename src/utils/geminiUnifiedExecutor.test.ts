@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { generateContentMock } = vi.hoisted(() => ({
+const { generateContentMock, generateContentStreamMock } = vi.hoisted(() => ({
   generateContentMock: vi.fn(),
+  generateContentStreamMock: vi.fn(),
 }));
 
 vi.mock('@google/genai', async (importOriginal) => {
@@ -11,6 +12,7 @@ vi.mock('@google/genai', async (importOriginal) => {
     GoogleGenAI: class {
       models = {
         generateContent: generateContentMock,
+        generateContentStream: generateContentStreamMock,
       };
     },
   };
@@ -21,16 +23,19 @@ import { cleanErrorMessage } from './geminiErrorMessages';
 import { digitizationLogger } from './digitizationLogger';
 import {
   describeGeminiError,
+  executeGeminiStreamWithPool,
   executeGeminiWithPool,
   getTaskQuota,
   getModelQuota,
   researchHealthQuestionWithPool,
+  testGeminiApiKeyDirect,
 } from './geminiUnifiedExecutor';
 import { TASK_MODELS } from './geminiModels';
 
 describe('Gemini unified executor', () => {
   beforeEach(() => {
     generateContentMock.mockReset();
+    generateContentStreamMock.mockReset();
   });
 
   it('executes a short assistant research request within its configured timeout', async () => {
@@ -90,7 +95,7 @@ describe('Gemini unified executor', () => {
     logSpy.mockRestore();
   });
 
-  it('reports RPD exhaustion only after every configured key returns an RPD error', async () => {
+  it('reports RPD exhaustion only after every configured key and fallback model returns an RPD error', async () => {
     generateContentMock.mockRejectedValue(Object.assign(
       new Error('Quota exceeded for requests per day (RPD).'),
       { status: 429 },
@@ -107,7 +112,7 @@ describe('Gemini unified executor', () => {
       maxPoolPasses: 1,
     })).rejects.toThrow('All configured Gemini API keys have exhausted daily quota');
 
-    expect(generateContentMock).toHaveBeenCalledTimes(2);
+    expect(generateContentMock).toHaveBeenCalledTimes(2 * TASK_MODELS.assistant.length);
   });
 
   it('does not classify a generic 429 or quota-exceeded response as daily exhaustion', () => {
@@ -199,8 +204,8 @@ describe('Gemini unified executor', () => {
       maxPoolPasses: 2,
     })).rejects.toThrow('You exceeded your current quota');
 
-    // Stops after 1 pass across the 2 keys instead of sleeping and retrying pass 2
-    expect(generateContentMock).toHaveBeenCalledTimes(2);
+    // Stops after 1 pass per model across the 2 keys instead of sleeping and retrying pass 2
+    expect(generateContentMock).toHaveBeenCalledTimes(2 * TASK_MODELS.assistant.length);
   });
 
   it('confirms daily RPD exhaustion only when Gemini API QuotaFailure details explicitly report PerDay/RPD', () => {
@@ -339,6 +344,7 @@ describe('Gemini unified executor', () => {
       const context2 = createGeminiRequestContext(['AIzaSy-another-key-01234567890123456789012345678901']);
       const promise2 = executeGeminiWithPool({
         task: 'analysis',
+        fallbackModels: [],
         contents: [{ text: 'Analyze' }],
         requestContext: context2,
       });
@@ -478,6 +484,158 @@ describe('Gemini unified executor', () => {
     expect(firstCallConfig.thinkingConfig).toEqual({ thinkingLevel: 'HIGH' });
     const fallbackCallConfig = generateContentMock.mock.calls[1][0].config;
     expect(fallbackCallConfig.thinkingConfig).toEqual({ thinkingLevel: 'HIGH' });
+  });
+
+  it('keeps digitization strictly on gemini-3.5-flash-lite across all 6 keys without failing over to other models on 429 plan/billing quota', async () => {
+    const logSpy = vi.spyOn(digitizationLogger, 'log');
+    const billingError = Object.assign(
+      new Error(JSON.stringify({
+        error: {
+          code: 429,
+          message: 'You exceeded your current quota, please check your plan and billing details.',
+          status: 'RESOURCE_EXHAUSTED',
+          details: [
+            {
+              '@type': 'type.googleapis.com/google.rpc.Help',
+              links: [{ description: 'Learn more', url: 'https://aistudio.google.com/docs/rate-limits' }],
+            },
+          ],
+        },
+      })),
+      { name: 'ApiError', status: 429 },
+    );
+
+    const calledModels: string[] = [];
+    generateContentMock.mockImplementation(async ({ model }: { model: string }) => {
+      calledModels.push(model);
+      throw billingError;
+    });
+
+    const sixKeys = Array.from({ length: 6 }, (_, i) => `AIzaSy-six-key-${i + 1}-012345678901234567890123456789`);
+    const requestContext = createGeminiRequestContext(sixKeys);
+
+    await expect(
+      executeGeminiWithPool({
+        task: 'digitization',
+        contents: [{ text: 'OCR document' }],
+        requestContext,
+      }),
+    ).rejects.toThrow('You exceeded your current quota');
+
+    // Tries each of the 6 keys once on gemini-3.5-flash-lite only, never switches to another model or burns passes 2-4
+    expect(generateContentMock).toHaveBeenCalledTimes(6);
+    expect(calledModels.every((model) => model === 'gemini-3.5-flash-lite')).toBe(true);
+    expect(
+      logSpy.mock.calls.some(
+        ([, event, , data]) =>
+          event === 'gemini_attempt_error' && (data as { errorCategory?: string })?.errorCategory === 'plan_or_billing_quota',
+      ),
+    ).toBe(true);
+    expect(logSpy.mock.calls.some(([level]) => level === 'error')).toBe(false);
+    logSpy.mockRestore();
+  });
+
+  it('rotates keys on gemini-3.5-flash-lite in executeGeminiStreamWithPool and supports explicit fallbackModels on analysis', async () => {
+    const billingError = Object.assign(
+      new Error('{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details.","status":"RESOURCE_EXHAUSTED"}}'),
+      { status: 429 },
+    );
+    const streamModels: string[] = [];
+    generateContentStreamMock
+      .mockImplementationOnce(async ({ model }: { model: string }) => {
+        streamModels.push(model);
+        throw billingError;
+      })
+      .mockImplementationOnce(async ({ model }: { model: string }) => {
+        streamModels.push(model);
+        return {
+          async *[Symbol.asyncIterator]() {
+            yield { text: 'Trả lời từ key thứ hai.' };
+          },
+        };
+      });
+
+    const requestContext = createGeminiRequestContext([
+      'AIzaSy-stream-key-1-0123456789012345678901234567890',
+      'AIzaSy-stream-key-2-0123456789012345678901234567890',
+    ]);
+    const chunks: string[] = [];
+    const result = await executeGeminiStreamWithPool(
+      {
+        task: 'assistant',
+        contents: [{ text: 'Hỏi sức khỏe' }],
+        requestContext,
+      },
+      (chunk) => chunks.push(chunk),
+    );
+
+    expect(result.modelUsed).toBe('gemini-3.5-flash-lite');
+    expect(result.projectId).toBe('account-2');
+    expect(result.text).toBe('Trả lời từ key thứ hai.');
+    expect(chunks.join('')).toBe('Trả lời từ key thứ hai.');
+    expect(streamModels).toEqual(['gemini-3.5-flash-lite', 'gemini-3.5-flash-lite']);
+
+    // Explicit fallbackModels still works for analysis streaming
+    generateContentStreamMock.mockReset();
+    generateContentStreamMock
+      .mockImplementationOnce(async ({ model }: { model: string }) => {
+        expect(model).toBe('gemini-4-hydrogen');
+        throw billingError;
+      })
+      .mockImplementationOnce(async ({ model }: { model: string }) => {
+        expect(model).toBe('gemini-3.8-flash');
+        return {
+          async *[Symbol.asyncIterator]() {
+            yield { text: 'Fallback stream OK.' };
+          },
+        };
+      });
+    const analysisContext = createGeminiRequestContext([
+      'AIzaSy-stream-key-3-0123456789012345678901234567890',
+    ]);
+    const analysisResult = await executeGeminiStreamWithPool(
+      {
+        task: 'analysis',
+        preferredModel: 'gemini-4-hydrogen',
+        fallbackModels: ['gemini-3.8-flash'],
+        contents: [{ text: 'Phân tích' }],
+        requestContext: analysisContext,
+      },
+      () => {},
+    );
+    expect(analysisResult.modelUsed).toBe('gemini-3.8-flash');
+  });
+
+  it('preserves Vietnamese server-translated 429 plan/billing and RPD messages in cleanErrorMessage', () => {
+    const serverPlanBillingMsg =
+      'Gemini API báo vượt hạn mức sử dụng hoặc gói hiện tại (429 RESOURCE_EXHAUSTED). Vui lòng kiểm tra plan/billing trên Google AI Studio hoặc thử lại sau.';
+    expect(cleanErrorMessage(serverPlanBillingMsg)).toBe(serverPlanBillingMsg);
+    expect(describeGeminiError(new Error(serverPlanBillingMsg))).toMatchObject({
+      status: 429,
+      isPlanOrBillingQuota: true,
+      isDailyQuota: false,
+    });
+
+    const serverRpdMsg =
+      'Gemini API báo API key đã hết quota ngày (RPD / 429 RESOURCE_EXHAUSTED). Vui lòng thử lại sau khi reset quota hoặc dùng key khác.';
+    expect(cleanErrorMessage(serverRpdMsg)).toBe(serverRpdMsg);
+  });
+
+  it('tests only gemini-3.5-flash-lite in testGeminiApiKeyDirect and marks quotaExhausted on 429', async () => {
+    const billingError = Object.assign(
+      new Error('{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details.","status":"RESOURCE_EXHAUSTED"}}'),
+      { status: 429 },
+    );
+    generateContentMock.mockRejectedValueOnce(billingError);
+
+    const res = await testGeminiApiKeyDirect('AIzaSy-test-key-012345678901234567890123456789012345');
+    expect(res).toEqual({
+      valid: true,
+      workingModel: 'gemini-3.5-flash-lite',
+      quotaExhausted: true,
+    });
+    expect(generateContentMock).toHaveBeenCalledTimes(1);
+    expect(generateContentMock.mock.calls[0][0].model).toBe('gemini-3.5-flash-lite');
   });
 });
 

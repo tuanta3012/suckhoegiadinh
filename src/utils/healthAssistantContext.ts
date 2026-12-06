@@ -1,3 +1,4 @@
+import { sanitizeAssistantResponseText } from './assistantMessageFormatting';
 import { normalizeVietnamese } from './formatters';
 
 export interface HealthAssistantHistoryMessage {
@@ -308,9 +309,13 @@ export function normalizeHealthAssistantHistory(value: unknown): HealthAssistant
     .flatMap((item): HealthAssistantHistoryMessage[] => {
       if (!isRecord(item) || (item.role !== 'user' && item.role !== 'assistant')) return [];
       if (typeof item.text !== 'string' || !item.text.trim()) return [];
+      const rawText = item.role === 'assistant'
+        ? sanitizeAssistantResponseText(item.text)
+        : item.text;
+      if (!rawText.trim()) return [];
       return [{
         role: item.role,
-        text: item.text.trim().slice(0, MAX_HISTORY_MESSAGE_LENGTH),
+        text: rawText.trim().slice(0, MAX_HISTORY_MESSAGE_LENGTH),
       }];
     })
     .slice(-MAX_HISTORY_MESSAGES);
