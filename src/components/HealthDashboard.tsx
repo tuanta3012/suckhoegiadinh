@@ -10935,12 +10935,12 @@ export function HealthDashboard({
                         }
                         toggleEventExpansion();
                       };
-                      const visibleDoctorName =
-                        hasMultipleTimelineEvents && !isEventExpanded ? undefined : distilled.doctorName;
+                      const visibleDoctorName = distilled.doctorName;
                       const shouldStackFacilityAndDoctor =
                         Boolean(distilled.facility && visibleDoctorName) &&
-                        ((distilled.facility?.length || 0) + (visibleDoctorName?.length || 0) > 65 ||
-                          Boolean(visibleDoctorName?.includes(';')));
+                        ((hasMultipleTimelineEvents && !isEventExpanded) ||
+                          (distilled.facility.length + visibleDoctorName.length > 65) ||
+                          Boolean(visibleDoctorName.includes(';')));
                       return (
                         <div
                           key={event.id}
@@ -10950,7 +10950,7 @@ export function HealthDashboard({
                               ? 'border-emerald-400 ring-2 ring-emerald-300 shadow-md'
                               : 'border-slate-200/80 hover:border-emerald-300'
                           }${
-                            hasMultipleTimelineEvents ? ' cursor-pointer' : ''
+                            hasMultipleTimelineEvents ? ' relative cursor-pointer' : ''
                           }`}
                           onClick={
                             hasMultipleTimelineEvents ? handleTimelineCardClick : undefined
@@ -11717,13 +11717,11 @@ export function HealthDashboard({
                             </>
                           )}
                           {hasMultipleTimelineEvents && !isEventExpanded && (
-                            <div
+                            <span
                               aria-hidden="true"
-                              className="pointer-events-none flex flex-col items-center pt-1 text-emerald-500/60"
+                              className="pointer-events-none absolute bottom-2 left-1/2 h-0.5 w-8 -translate-x-1/2 rounded-full bg-gradient-to-r from-transparent via-emerald-400/70 to-transparent animate-pulse"
                             >
-                              <span className="h-0.5 w-12 rounded-full bg-gradient-to-r from-transparent via-emerald-300/70 to-transparent" />
-                              <ChevronDown className="-mt-0.5 h-4 w-4 animate-pulse" />
-                            </div>
+                            </span>
                           )}
                         </div>
                       );

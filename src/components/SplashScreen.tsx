@@ -49,9 +49,6 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({
           <div className="w-8 h-8 rounded-full border-2 border-emerald-500/30 border-t-emerald-400 animate-spin" />
         </div>
       </div>
-      <div className="absolute bottom-6 text-[10px] text-slate-500 font-mono">
-        Local-First · Google Drive Sync · v1.0.0
-      </div>
     </div>
   );
 };
