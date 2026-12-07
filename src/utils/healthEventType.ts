@@ -261,9 +261,23 @@ export function classifyHealthEventType(
   const hasPhysicalExam = hasMeaningfulPhysicalExam(value.physicalExam);
 
   // 1. TIÊU ĐỀ RÕ RÀNG (Direct explicit document title):
+  // 1.0 Hồ sơ đa chuyên khoa / khám tổng quát đã gộp (VD: title="Hồ sơ khám tổng quát" kèm nội soi/xét nghiệm/sinh hiệu dù sourceFileName gốc là đơn thuốc)
+  const isExplicitComprehensiveTitle =
+    matchesAny(titleLabel, PURE_COMPREHENSIVE_EXAM_PATTERNS) &&
+    !matchesAny(titleLabel, PRESCRIPTION_PATTERNS);
+  if (
+    isExplicitComprehensiveTitle &&
+    (hasImaging || hasMetrics || hasPhysicalExam)
+  ) {
+    return 'comprehensive_exam';
+  }
+
   // 1.1 Đơn thuốc: nếu tiêu đề/tên file nói rõ là đơn thuốc/toa thuốc
   if (matchesAny(directTitleText, PRESCRIPTION_PATTERNS)) {
-    if (hasMeds || (!hasMetrics && !hasImaging)) {
+    const isMergedMultiSpecialtyByTitle =
+      !matchesAny(titleLabel, PRESCRIPTION_PATTERNS) &&
+      (hasImaging && (hasMetrics || hasPhysicalExam));
+    if (!isMergedMultiSpecialtyByTitle && (hasMeds || (!hasMetrics && !hasImaging))) {
       return 'prescription';
     }
   }

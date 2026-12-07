@@ -123,7 +123,12 @@ import {
   type TrashDriveFileOutcome,
 } from '../utils/healthDriveService';
 import { cleanupWorkspaceDuplicates } from '../utils/workspaceAuditService';
-import { getSignedInGoogleEmail } from '../utils/googleDriveService';
+import {
+  getSignedInGoogleEmail,
+  getValidGoogleAccessToken,
+  isGoogleTokenValid,
+  trySilentRefresh,
+} from '../utils/googleDriveService';
 import {
   deleteLocalSource,
   fileFromLocalSource,
@@ -143,7 +148,6 @@ import {
   findMemberForEmail,
   prioritizeMemberForEmail,
 } from '../utils/memberOrdering';
-import { getGoogleAccessToken, getValidGoogleAccessToken } from '../utils/googleDriveService';
 import {
   cleanHospitalizationRecord,
   hasMeaningfulHospitalization,
@@ -255,7 +259,7 @@ import {
   unregisterHealthWorkspace,
 } from '../utils/workspaceShareRelay';
 import { useConfirmDialog } from '../context/ConfirmDialogContext';
-import { isUpstreamQuotaOrTransientNotice } from '../context/ToastContext';
+import { isDriveAuthExpiredNotice, isUpstreamQuotaOrTransientNotice } from '../context/ToastContext';
 import { digitizationLogger, type DigitizationLogEntry } from '../utils/digitizationLogger';
 import { buildApiUrl } from '../utils/apiConfig';
 import {
@@ -440,16 +444,37 @@ const MEDICAL_EXTRACTED_FIELD_LABELS: Record<string, { label: string; icon?: str
   notes: { label: 'Ghi chú', icon: '📝' },
 };
 
+const VIETNAMESE_EXTRACTED_FIELD_ICONS: Array<{ pattern: RegExp; icon: string }> = [
+  { pattern: /\b(?:pathcode|path code|ma so lame|ma giai phau benh)\b/i, icon: '🏷️' },
+  { pattern: /\b(?:vi tri sinh thiet|benh pham)\b/i, icon: '📍' },
+  { pattern: /\b(?:chan doan lam sang)\b/i, icon: '📋' },
+  { pattern: /\b(?:phuong phap nhuom)\b/i, icon: '🧪' },
+  { pattern: /\b(?:nhan xet dai the|mo ta dai the)\b/i, icon: '🔍' },
+  { pattern: /\b(?:nhan xet vi the|mo ta vi the)\b/i, icon: '🔬' },
+  { pattern: /\b(?:ket luan giai phau benh|ket qua giai phau benh|ket qua sinh thiet|ket qua choc hut|ket luan mo benh hoc|ket qua mo benh hoc)\b/i, icon: '🩺' },
+  { pattern: /\b(?:hoa mo mien dich|ihc)\b/i, icon: '🧬' },
+  { pattern: /\b(?:dien cat|hach bach huyet)\b/i, icon: '📏' },
+];
+
 function formatMedicalFieldInfo(key: string): { label: string; icon?: string } {
   if (MEDICAL_EXTRACTED_FIELD_LABELS[key]) {
     return MEDICAL_EXTRACTED_FIELD_LABELS[key];
   }
+  const normalizedNoAccent = key
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D');
+  const iconMatch = VIETNAMESE_EXTRACTED_FIELD_ICONS.find((item) => item.pattern.test(normalizedNoAccent));
   const formatted = key
-    .replace(/([A-Z])/g, ' $1')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
     .replace(/[_-]+/g, ' ')
     .trim()
     .replace(/^./, (str) => str.toUpperCase());
-  return { label: formatted };
+  return {
+    label: formatted,
+    ...(iconMatch ? { icon: iconMatch.icon } : {}),
+  };
 }
 interface HealthDashboardProps {
   userEmail: string | null;
@@ -949,9 +974,10 @@ export function HealthDashboard({
     const trimmed = typeof resolved === 'string' ? resolved.trim() : '';
     if (!trimmed) return;
     const offline = isOfflineNoticeMessage(trimmed);
+    const driveAuthExpired = !offline && isDriveAuthExpiredNotice(trimmed);
     digitizationLogger.log(
-      offline ? 'warn' : 'error',
-      offline ? 'offline_notice' : 'ui_error_banner',
+      offline || driveAuthExpired ? 'warn' : 'error',
+      offline ? 'offline_notice' : driveAuthExpired ? 'drive_auth_notice' : 'ui_error_banner',
       trimmed,
     );
   }, []);
@@ -1191,9 +1217,10 @@ export function HealthDashboard({
   useEffect(() => {
     if (!analysisError) return;
     const offline = isOfflineNoticeMessage(analysisError);
+    const driveAuthExpired = !offline && isDriveAuthExpiredNotice(analysisError);
     digitizationLogger.log(
-      offline ? 'warn' : 'error',
-      offline ? 'offline_notice' : 'ui_analysis_error',
+      offline || driveAuthExpired ? 'warn' : 'error',
+      offline ? 'offline_notice' : driveAuthExpired ? 'drive_auth_notice' : 'ui_analysis_error',
       analysisError,
     );
   }, [analysisError]);
@@ -1201,9 +1228,10 @@ export function HealthDashboard({
   useEffect(() => {
     if (!digitizationError) return;
     const offline = isOfflineNoticeMessage(digitizationError);
+    const driveAuthExpired = !offline && isDriveAuthExpiredNotice(digitizationError);
     digitizationLogger.log(
-      offline ? 'warn' : 'error',
-      offline ? 'offline_notice' : 'ui_digitization_error',
+      offline || driveAuthExpired ? 'warn' : 'error',
+      offline ? 'offline_notice' : driveAuthExpired ? 'drive_auth_notice' : 'ui_digitization_error',
       digitizationError,
     );
   }, [digitizationError]);
@@ -2881,21 +2909,7 @@ export function HealthDashboard({
         offlineOwnerKey || 'apk-local-device',
       );
     } else {
-      const token = await getValidGoogleAccessToken();
-      if (!token) {
-        throw new Error('Phiên Google Drive đã hết hạn hoặc chưa được cấp quyền.');
-      }
-      const response = await fetch(
-        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(source.driveFileId)}?alt=media&supportsAllDrives=true`,
-        {
-          headers: { Authorization: `Bearer ${token}` },
-          signal,
-        },
-      );
-      if (!response.ok) {
-        throw new Error(`Không thể tải tệp từ Google Drive (HTTP ${response.status}).`);
-      }
-      const blob = await response.blob();
+      const blob = await downloadDriveFile(source.driveFileId, signal);
       rawFile = new File([blob], source.fileName, {
         type: source.mimeType || blob.type || 'application/octet-stream',
       });
@@ -3593,10 +3607,12 @@ export function HealthDashboard({
           console.warn('[Sync] Không thể tự động tìm kho thay thế:', recoveryErr);
         }
       }
-      showToast(
-        error instanceof Error ? error.message : 'Lỗi khi đồng bộ dữ liệu với Drive.',
-        'error'
-      );
+      if (options.interactive || !(error instanceof Error && isDriveAuthExpiredNotice(error.message))) {
+        showToast(
+          error instanceof Error ? error.message : 'Lỗi khi đồng bộ dữ liệu với Drive.',
+          'error',
+        );
+      }
       return false;
     } finally {
       setIsLoading(false);
@@ -3622,6 +3638,10 @@ export function HealthDashboard({
         activeQueueRunIdRef.current !== null ||
         (typeof navigator !== 'undefined' && !navigator.onLine)
       ) return;
+      if (!isGoogleTokenValid() && !(await trySilentRefresh())) {
+        return;
+      }
+      if (cancelled || !authIdentityRef.current.driveAuthorized) return;
       syncOnResumeInFlightRef.current = true;
       try {
         await handleManualSync();
@@ -3670,6 +3690,10 @@ export function HealthDashboard({
       ) {
         return;
       }
+      if (!isGoogleTokenValid() && !(await trySilentRefresh())) {
+        return;
+      }
+      if (cancelled || !authIdentityRef.current.driveAuthorized) return;
 
       periodicSyncPollInFlightRef.current = true;
       try {
@@ -4405,9 +4429,10 @@ export function HealthDashboard({
     for (const [memberId, loadError] of Object.entries(nextErrors)) {
       if (!loadError) continue;
       const offline = isOfflineNoticeMessage(loadError);
+      const driveAuthExpired = !offline && isDriveAuthExpiredNotice(loadError);
       digitizationLogger.log(
-        offline ? 'warn' : 'error',
-        offline ? 'offline_notice' : 'profile_load_error',
+        offline || driveAuthExpired ? 'warn' : 'error',
+        offline ? 'offline_notice' : driveAuthExpired ? 'drive_auth_notice' : 'profile_load_error',
         loadError,
         { memberId },
       );
@@ -7109,6 +7134,10 @@ export function HealthDashboard({
         processingPendingUploadIdsRef.current.size > 0 ||
         (typeof navigator !== 'undefined' && !navigator.onLine)
       ) return;
+      if (!isGoogleTokenValid() && !(await trySilentRefresh())) {
+        return;
+      }
+      if (cancelled || !authIdentityRef.current.driveAuthorized) return;
       pendingUploadDrainInFlightRef.current = true;
       try {
         const pending = await localSyncOutbox.listUploads(userEmail);
@@ -7169,10 +7198,12 @@ export function HealthDashboard({
         }
       } catch (error) {
         console.error('[Drive sync] Could not resume pending local uploads.', error);
-        showToast(
-          error instanceof Error ? `Đồng bộ tài liệu đang chờ thất bại: ${error.message}` : 'Không thể đồng bộ tài liệu đang chờ.',
-          'error',
-        );
+        if (!(error instanceof Error && isDriveAuthExpiredNotice(error.message))) {
+          showToast(
+            error instanceof Error ? `Đồng bộ tài liệu đang chờ thất bại: ${error.message}` : 'Không thể đồng bộ tài liệu đang chờ.',
+            'error',
+          );
+        }
       } finally {
         pendingUploadDrainInFlightRef.current = false;
       }
@@ -10585,6 +10616,34 @@ export function HealthDashboard({
             ? 'flex-1 min-h-0 flex flex-col'
             : 'max-w-6xl w-full mx-auto px-4 pt-4 sm:pt-6 pb-8 sm:pb-10'}
         >
+        {hasRemoteWorkspace && userEmail && needsDriveAuthorization && isOnline && (
+          <section
+            role="status"
+            className="mb-4 rounded-2xl border border-amber-300 bg-amber-50 p-3 text-amber-950"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                <div className="min-w-0">
+                  <p className="text-xs sm:text-sm font-extrabold text-amber-950">
+                    Phiên Google Drive đã hết hạn
+                  </p>
+                  <p className="mt-0.5 text-[11px] leading-relaxed text-amber-900">
+                    Dữ liệu đã lưu vẫn xem được; hãy cấp lại quyền Drive để tiếp tục đồng bộ và tải tài liệu mới.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onConnectDrive}
+                className="inline-flex min-h-9 items-center gap-1.5 rounded-xl bg-amber-600 px-3 py-1.5 text-xs font-bold text-white transition-colors hover:bg-amber-700 active:scale-[0.98]"
+              >
+                <LogIn className="h-3.5 w-3.5" />
+                <span>Cấp lại quyền Drive</span>
+              </button>
+            </div>
+          </section>
+        )}
         {isCurrentWorkspaceUnavailable && (
           <section
             role="status"
@@ -13336,15 +13395,9 @@ export function HealthDashboard({
                 offlineOwnerKey || 'apk-local-device',
               );
             } else {
-              // Tải tệp từ Drive về làm File object để OCR lại
-              const token = await getGoogleAccessToken();
-              const response = await fetch(`https://www.googleapis.com/drive/v3/files/${source.driveFileId}?alt=media`, {
-                headers: { Authorization: `Bearer ${token}` },
-                signal: ocrController.signal,
-              });
-              if (!response.ok) throw new Error('Không thể tải tệp từ Google Drive.');
-              const blob = await response.blob();
-              file = new File([blob], source.fileName, { type: source.mimeType });
+              // Tải tệp từ Drive về làm File object để OCR lại (qua authenticatedDriveFetch để tự làm mới token nếu 401)
+              const blob = await downloadDriveFile(source.driveFileId, ocrController.signal);
+              file = new File([blob], source.fileName, { type: source.mimeType || blob.type || 'application/octet-stream' });
             }
             if (ocrController.signal.aborted) {
               return 'cancelled';

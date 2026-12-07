@@ -40,9 +40,46 @@ const REFRESH_TIMEOUT_MS = 8000;
 
 let cachedAccessToken: string | null = null;
 let cachedTokenExpiresAt: number | null = null;
+let tokenExpiryTimer: ReturnType<typeof setTimeout> | null = null;
 let googleAuthInitialization: Promise<void> | null = null;
 let googleAuthInitialized = false;
 let silentRefreshInFlight: Promise<string | null> | null = null;
+
+function notifyDriveTokenStateChanged(): void {
+  if (typeof window === 'undefined' || typeof CustomEvent === 'undefined') return;
+  window.dispatchEvent(
+    new CustomEvent('google-drive-token-changed', {
+      detail: { authorized: isGoogleTokenValid() },
+    }),
+  );
+}
+
+function clearTokenExpiryTimer(): void {
+  if (tokenExpiryTimer !== null) {
+    clearTimeout(tokenExpiryTimer);
+    tokenExpiryTimer = null;
+  }
+}
+
+function scheduleTokenExpiryCheck(expiresAt: number): void {
+  clearTokenExpiryTimer();
+  if (typeof window === 'undefined' || !Number.isFinite(expiresAt)) return;
+  const delayMs = Math.max(1000, Math.min(expiresAt - Date.now() - 60_000, 2_147_483_647));
+  tokenExpiryTimer = setTimeout(() => {
+    tokenExpiryTimer = null;
+    if (isNative) {
+      if (typeof navigator === 'undefined' || navigator.onLine) {
+        void trySilentRefresh(true).then((refreshed) => {
+          if (!refreshed) notifyDriveTokenStateChanged();
+        });
+      } else {
+        notifyDriveTokenStateChanged();
+      }
+      return;
+    }
+    notifyDriveTokenStateChanged();
+  }, delayMs);
+}
 
 const firebasePersistenceReady = setPersistence(auth, browserLocalPersistence).catch((error: unknown) => {
   console.error('[Firebase Auth] Could not configure local persistence.', error);
@@ -73,9 +110,20 @@ export async function getFirebaseIdToken(): Promise<string | null> {
 }
 
 export function getGoogleAccessToken(): string | null {
-  if (cachedAccessToken) return cachedAccessToken;
+  if (cachedAccessToken) {
+    if (cachedTokenExpiresAt && Date.now() >= cachedTokenExpiresAt) {
+      return null;
+    }
+    return cachedAccessToken;
+  }
   if (typeof window !== 'undefined') {
-    return sessionStorage.getItem(ACCESS_TOKEN_KEY);
+    const token = sessionStorage.getItem(ACCESS_TOKEN_KEY);
+    if (!token) return null;
+    const expiry = Number(sessionStorage.getItem(ACCESS_TOKEN_EXPIRY_KEY));
+    if (Number.isFinite(expiry) && Date.now() >= expiry) {
+      return null;
+    }
+    return token;
   }
   return null;
 }
@@ -102,9 +150,12 @@ async function storeAccessToken(token: string, expiresAt = Date.now() + ACCESS_T
   }
   cachedAccessToken = token;
   cachedTokenExpiresAt = expiresAt;
+  scheduleTokenExpiryCheck(expiresAt);
+  notifyDriveTokenStateChanged();
 }
 
 export async function clearAccessToken(): Promise<void> {
+  clearTokenExpiryTimer();
   cachedAccessToken = null;
   cachedTokenExpiresAt = null;
   if (isNative) {
@@ -118,6 +169,7 @@ export async function clearAccessToken(): Promise<void> {
     localStorage.removeItem(ACCESS_TOKEN_KEY);
     localStorage.removeItem(ACCESS_TOKEN_EXPIRY_KEY);
   }
+  notifyDriveTokenStateChanged();
 }
 
 export async function restoreGoogleAuthSession(): Promise<boolean> {
@@ -132,12 +184,20 @@ export async function restoreGoogleAuthSession(): Promise<boolean> {
           sessionStorage.getItem(ACCESS_TOKEN_EXPIRY_KEY),
         ];
     if (!token) {
+      cachedAccessToken = null;
+      cachedTokenExpiresAt = null;
       return false;
     }
 
     const expiresAt = expiry ? Number(expiry) : NaN;
+    if (Number.isFinite(expiresAt) && Date.now() >= expiresAt) {
+      await clearAccessToken();
+      return false;
+    }
     cachedAccessToken = token;
     cachedTokenExpiresAt = Number.isFinite(expiresAt) ? expiresAt : Date.now() + ACCESS_TOKEN_LIFETIME_MS;
+    scheduleTokenExpiryCheck(cachedTokenExpiresAt);
+    notifyDriveTokenStateChanged();
     return true;
   } catch (error) {
     console.error('[Google Auth] Could not restore the Drive session.', error);
@@ -168,9 +228,29 @@ export async function ensureGoogleAuthInitialized(): Promise<void> {
   await googleAuthInitialization;
 }
 
-export async function trySilentRefresh(force = false): Promise<string | null> {
+export async function trySilentRefresh(
+  force = false,
+  rejectedToken?: string,
+): Promise<string | null> {
+  if (
+    rejectedToken &&
+    cachedAccessToken &&
+    cachedAccessToken !== rejectedToken &&
+    isGoogleTokenValid()
+  ) {
+    return cachedAccessToken;
+  }
   if (!force && isGoogleTokenValid()) return cachedAccessToken;
-  if (!isNative) return null;
+  if (!isNative) {
+    if (
+      force ||
+      (rejectedToken && rejectedToken === cachedAccessToken) ||
+      (cachedTokenExpiresAt !== null && Date.now() >= cachedTokenExpiresAt)
+    ) {
+      await clearAccessToken().catch(() => undefined);
+    }
+    return null;
+  }
   if (silentRefreshInFlight) return silentRefreshInFlight;
 
   silentRefreshInFlight = (async () => {
@@ -182,11 +262,34 @@ export async function trySilentRefresh(force = false): Promise<string | null> {
           setTimeout(() => reject(new Error('Hết thời gian gia hạn phiên Google.')), REFRESH_TIMEOUT_MS),
         ),
       ]);
-      if (!refreshed.accessToken) return null;
-      await storeAccessToken(refreshed.accessToken);
-      return refreshed.accessToken;
+      const refreshedRecord = refreshed as {
+        accessToken?: string;
+        expiresIn?: number;
+        expires_in?: number;
+        expires?: number;
+      };
+      if (!refreshedRecord.accessToken || refreshedRecord.accessToken === rejectedToken) {
+        if (force || rejectedToken) {
+          await clearAccessToken().catch(() => undefined);
+        }
+        return null;
+      }
+      const rawExpiresInSec = refreshedRecord.expiresIn ?? refreshedRecord.expires_in;
+      const computedExpiresAt =
+        typeof rawExpiresInSec === 'number' && Number.isFinite(rawExpiresInSec) && rawExpiresInSec > 120
+          ? Math.min(Date.now() + rawExpiresInSec * 1000, Date.now() + ACCESS_TOKEN_LIFETIME_MS)
+          : Date.now() + ACCESS_TOKEN_LIFETIME_MS;
+      await storeAccessToken(refreshedRecord.accessToken, computedExpiresAt);
+      return refreshedRecord.accessToken;
     } catch (error) {
       console.warn('[Google Auth] Silent token refresh failed; interactive sign-in is required.', error);
+      if (
+        force ||
+        rejectedToken ||
+        (cachedTokenExpiresAt !== null && Date.now() >= cachedTokenExpiresAt)
+      ) {
+        await clearAccessToken().catch(() => undefined);
+      }
       return null;
     } finally {
       silentRefreshInFlight = null;
@@ -206,14 +309,14 @@ export async function getValidGoogleAccessToken(): Promise<string> {
   const refreshed = await trySilentRefresh();
   if (refreshed) return refreshed;
 
-  // On Web / fallback: If we still have any token candidate in memory or storage,
-  // return it and let authenticatedDriveFetch perform the actual request.
-  // Google Drive will return 401 if it has truly expired.
-  const candidate = cachedAccessToken ||
-    (typeof window !== 'undefined'
-      ? sessionStorage.getItem(ACCESS_TOKEN_KEY)
-      : null);
+  // Allow using a near-expiry (<60s buffer) token only if its hard expiration timestamp has not passed.
+  const isHardExpired = cachedTokenExpiresAt !== null && Date.now() >= cachedTokenExpiresAt;
+  if (isHardExpired) {
+    await clearAccessToken().catch(() => undefined);
+    throw new Error('Phiên Google Drive đã hết hạn. Hãy đăng nhập lại để cấp quyền Drive.');
+  }
 
+  const candidate = getGoogleAccessToken();
   if (candidate) {
     cachedAccessToken = candidate;
     return candidate;

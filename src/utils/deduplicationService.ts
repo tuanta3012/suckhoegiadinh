@@ -5,6 +5,7 @@ import type {
   HealthProfile,
   HealthSource,
   ImagingResult,
+  JsonValue,
   LabMetadata,
   Medication,
   PatientMetadata,
@@ -1141,7 +1142,16 @@ export function cleanAndDeduplicateEventData<T extends Partial<HealthEvent>>(eve
             mergedFindings = findings;
           }
         }
-        const mergedConclusion = conclusion.length > (existing.conclusion || '').length ? conclusion : (existing.conclusion || '');
+        const prevConclusion = existing.conclusion || '';
+        let mergedConclusion = prevConclusion;
+        if (conclusion && conclusion !== prevConclusion) {
+          if (!prevConclusion) mergedConclusion = conclusion;
+          else if (!prevConclusion.includes(conclusion) && !conclusion.includes(prevConclusion)) {
+            mergedConclusion = `${prevConclusion}; ${conclusion}`;
+          } else {
+            mergedConclusion = conclusion.length > prevConclusion.length ? conclusion : prevConclusion;
+          }
+        }
         imgMap.set(key, {
           modality: existing.modality || modality,
           findings: deduplicateAdviceText(mergedFindings) || mergedFindings,
@@ -1488,8 +1498,21 @@ function buildDiagnosisSignature(diagnosis: string): DiagnosisSignature {
 function areDiagnosisSignaturesCompatible(left: DiagnosisSignature, right: DiagnosisSignature): boolean {
   if (!left.norm && !right.norm) return false;
   if (left.norm && left.norm === right.norm) return true;
-  if (left.icd && right.icd && (left.icd === right.icd || left.icdRoot === right.icdRoot)) {
-    return true;
+  if (left.icd && right.icd) {
+    if (left.icd === right.icd) return true;
+    const isParentAndVariant =
+      (!left.icd.includes('.') && right.icd.startsWith(`${left.icd}.`)) ||
+      (!right.icd.includes('.') && left.icd.startsWith(`${right.icd}.`));
+    if (
+      isParentAndVariant &&
+      left.canonical &&
+      right.canonical &&
+      (left.canonical === right.canonical ||
+        left.canonical.includes(right.canonical) ||
+        right.canonical.includes(left.canonical))
+    ) {
+      return true;
+    }
   }
   if (left.canonical && right.canonical) {
     if (left.canonical === right.canonical) return true;
@@ -1803,6 +1826,306 @@ export function detectDuplicateEvent(
   return bestMatch;
 }
 
+const SPECIMEN_CODE_KEYS = new Set([
+  'pathcode',
+  'path code',
+  'ma giai phau benh',
+  'ma so lame',
+  'ma lame',
+]);
+
+const SPECIMEN_SITE_KEYS = new Set([
+  'vi tri sinh thiet',
+  'vi tri lay mau',
+  'vi tri lay mau sinh thiet',
+  'site of biopsy',
+  'biopsy site',
+  'benh pham duoc lay tu',
+  'specimen',
+]);
+
+const ADMIN_SINGLE_VALUE_EXTRACTED_KEYS = new Set([
+  'ma vach',
+  'ma vach don thuoc',
+  'barcode',
+  'lis barcode',
+  'ma ho so',
+  'ma hs',
+  'ma benh nhan',
+  'ma bn',
+  'ma bn id',
+  'sid',
+  'pid',
+  'so ho so',
+  'ma so vien',
+  'phong kham',
+  'ghi chu',
+  'note',
+  'notes',
+  'para',
+  'doi tuong',
+  'doi tuong group',
+]);
+
+function normalizeExtractedKeyForMerge(rawKey: string): string {
+  return removeVietnameseAccents(
+    rawKey.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase(),
+  )
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isPathologyExtractedFieldKey(normKey: string): boolean {
+  if (!normKey) return false;
+  if (SPECIMEN_CODE_KEYS.has(normKey) || SPECIMEN_SITE_KEYS.has(normKey)) return true;
+  return /\b(?:sinh thiet|giai phau benh|mo benh hoc|te bao hoc|choc hut te bao|dai the|vi the|phuong phap nhuom|hoa mo mien dich|dien cat|hach bach huyet|gross description|microscopic description|pathological diagnosis|pathological conclusion|immunohistochemistry|surgical margins|staining method|histological|tumor size|invasion depth|biopsy|cytolog)\b/.test(
+    normKey,
+  );
+}
+
+function formatExtractedValueAsString(val: JsonValue | undefined): string {
+  if (val === null || val === undefined) return '';
+  if (typeof val === 'string') return val.trim();
+  if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+  try {
+    return JSON.stringify(val);
+  } catch {
+    return String(val);
+  }
+}
+
+function normalizeComparableExtractedText(text: string): string {
+  return removeVietnameseAccents(text.toLowerCase())
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function stripSpecimenBadgePrefix(block: string): string {
+  return block.replace(/^\[[^\]]+\]\s*/g, '').trim();
+}
+
+function isExtractedValueAlreadyContained(existingText: string, candidateText: string): boolean {
+  const existingNorm = normalizeComparableExtractedText(existingText);
+  const candidateNorm = normalizeComparableExtractedText(candidateText);
+  if (!candidateNorm) return true;
+  if (!existingNorm) return false;
+  if (existingNorm === candidateNorm) return true;
+
+  const candidateStripNorm = normalizeComparableExtractedText(stripSpecimenBadgePrefix(candidateText));
+  const existingSegments = existingText
+    .split(/\n+/)
+    .map((seg) => normalizeComparableExtractedText(stripSpecimenBadgePrefix(seg)))
+    .filter(Boolean);
+  if (
+    candidateStripNorm &&
+    existingSegments.some(
+      (seg) =>
+        seg === candidateStripNorm ||
+        (candidateStripNorm.length >= 5 &&
+          (seg.startsWith(`${candidateStripNorm} `) || seg.endsWith(` ${candidateStripNorm}`))),
+    )
+  ) {
+    return true;
+  }
+
+  return candidateStripNorm.length >= 12 && existingNorm.includes(candidateStripNorm);
+}
+
+interface ExtractedSpecimenMeta {
+  code?: string;
+  site?: string;
+  badge?: string;
+  isMultiSpecimen: boolean;
+  hasPathology: boolean;
+}
+
+function extractSpecimenMeta(record?: Record<string, JsonValue>): ExtractedSpecimenMeta {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) {
+    return { isMultiSpecimen: false, hasPathology: false };
+  }
+  let code: string | undefined;
+  let site: string | undefined;
+  let hasPathology = false;
+
+  for (const [key, rawVal] of Object.entries(record)) {
+    const valStr = formatExtractedValueAsString(rawVal);
+    if (!valStr) continue;
+    const normKey = normalizeExtractedKeyForMerge(key);
+    if (isPathologyExtractedFieldKey(normKey)) {
+      hasPathology = true;
+    }
+    if (!code && SPECIMEN_CODE_KEYS.has(normKey)) {
+      code = valStr;
+    }
+    if (!site && SPECIMEN_SITE_KEYS.has(normKey)) {
+      site = valStr;
+    }
+  }
+
+  const isMultiSpecimen = Boolean(
+    (code && (code.includes('\n') || /^\[/.test(code))) ||
+      (site && (site.includes('\n') || /^\[/.test(site))),
+  );
+  if (isMultiSpecimen) {
+    return { isMultiSpecimen: true, hasPathology };
+  }
+
+  const badge = code && site ? `${code} · ${site}` : code || site;
+  return { code, site, badge, isMultiSpecimen: false, hasPathology };
+}
+
+function formatSpecimenTaggedValue(
+  value: string,
+  normKey: string,
+  meta: ExtractedSpecimenMeta,
+): string {
+  if (meta.isMultiSpecimen || !meta.badge || /^\[[^\]]+\]/.test(value)) {
+    return value;
+  }
+  if (SPECIMEN_CODE_KEYS.has(normKey)) {
+    return meta.site ? `${value} (${meta.site})` : value;
+  }
+  if (SPECIMEN_SITE_KEYS.has(normKey)) {
+    return meta.code ? `[${meta.code}] ${value}` : value;
+  }
+  if (value.length > 70 || value.includes('\n')) {
+    return `[${meta.badge}]\n${value}`;
+  }
+  return `[${meta.badge}] ${value}`;
+}
+
+export function mergeExtractedDataRecords(
+  primaryData?: Record<string, JsonValue> | null,
+  secondaryData?: Record<string, JsonValue> | null,
+): Record<string, JsonValue> | undefined {
+  const hasPrimary = Boolean(primaryData && Object.keys(primaryData).length > 0);
+  const hasSecondary = Boolean(secondaryData && Object.keys(secondaryData).length > 0);
+  if (!hasPrimary && !hasSecondary) return undefined;
+  if (!hasPrimary && secondaryData) return { ...secondaryData };
+  if (!hasSecondary && primaryData) return { ...primaryData };
+
+  const primary = primaryData!;
+  const secondary = secondaryData!;
+  const pMeta = extractSpecimenMeta(primary);
+  const sMeta = extractSpecimenMeta(secondary);
+
+  const codesDiffer = Boolean(
+    pMeta.code &&
+      sMeta.code &&
+      normalizeComparableExtractedText(pMeta.code) !== normalizeComparableExtractedText(sMeta.code),
+  );
+  const sitesDiffer = Boolean(
+    pMeta.site &&
+      sMeta.site &&
+      normalizeComparableExtractedText(pMeta.site) !== normalizeComparableExtractedText(sMeta.site) &&
+      !normalizeComparableExtractedText(pMeta.site).includes(normalizeComparableExtractedText(sMeta.site)) &&
+      !normalizeComparableExtractedText(sMeta.site).includes(normalizeComparableExtractedText(pMeta.site)),
+  );
+  const distinctSpecimens = Boolean(
+    pMeta.hasPathology &&
+      sMeta.hasPathology &&
+      (codesDiffer || sitesDiffer || (pMeta.isMultiSpecimen && Boolean(sMeta.badge)) || (sMeta.isMultiSpecimen && Boolean(pMeta.badge))),
+  );
+
+  const merged: Record<string, JsonValue> = {};
+  const normToTargetKey = new Map<string, string>();
+
+  const primaryEntries = Object.entries(primary);
+  const secondaryEntries = Object.entries(secondary);
+  const secondaryByNorm = new Map<string, { rawKey: string; val: JsonValue }>();
+
+  for (const [rawKey, val] of secondaryEntries) {
+    const valStr = formatExtractedValueAsString(val);
+    if (!valStr) continue;
+    const normKey = normalizeExtractedKeyForMerge(rawKey);
+    if (!secondaryByNorm.has(normKey)) {
+      secondaryByNorm.set(normKey, { rawKey, val });
+    }
+  }
+
+  for (const [rawKey, pRawVal] of primaryEntries) {
+    const pStr = formatExtractedValueAsString(pRawVal);
+    const normKey = normalizeExtractedKeyForMerge(rawKey);
+    normToTargetKey.set(normKey, rawKey);
+
+    const secMatch = secondaryByNorm.get(normKey);
+    if (!secMatch) {
+      if (pStr) {
+        if (
+          distinctSpecimens &&
+          !pMeta.isMultiSpecimen &&
+          (isPathologyExtractedFieldKey(normKey) || normKey === 'chan doan lam sang' || normKey === 'clinical diagnosis')
+        ) {
+          merged[rawKey] = formatSpecimenTaggedValue(pStr, normKey, pMeta);
+        } else {
+          merged[rawKey] = pRawVal;
+        }
+      }
+      continue;
+    }
+
+    secondaryByNorm.delete(normKey);
+    const sStr = formatExtractedValueAsString(secMatch.val);
+
+    if (!pStr && sStr) {
+      merged[rawKey] =
+        distinctSpecimens && !sMeta.isMultiSpecimen
+          ? formatSpecimenTaggedValue(sStr, normKey, sMeta)
+          : secMatch.val;
+      continue;
+    }
+    if (!sStr) {
+      merged[rawKey] = pRawVal;
+      continue;
+    }
+
+    if (ADMIN_SINGLE_VALUE_EXTRACTED_KEYS.has(normKey)) {
+      merged[rawKey] = pRawVal;
+      continue;
+    }
+
+    if (isExtractedValueAlreadyContained(pStr, sStr)) {
+      merged[rawKey] = pRawVal;
+      continue;
+    }
+    if (!distinctSpecimens && isExtractedValueAlreadyContained(sStr, pStr)) {
+      merged[rawKey] = secMatch.val;
+      continue;
+    }
+
+    if (distinctSpecimens) {
+      const leftPart = formatSpecimenTaggedValue(pStr, normKey, pMeta);
+      const rightPart = formatSpecimenTaggedValue(sStr, normKey, sMeta);
+      const useDoubleBreak =
+        leftPart.includes('\n') || rightPart.includes('\n') || leftPart.length > 70 || rightPart.length > 70;
+      merged[rawKey] = `${leftPart}${useDoubleBreak ? '\n\n' : '\n'}${rightPart}`;
+    } else {
+      const useDoubleBreak = pStr.length > 70 || sStr.length > 70;
+      merged[rawKey] = `${pStr}${useDoubleBreak ? '\n\n' : '\n'}${sStr}`;
+    }
+  }
+
+  for (const [normKey, { rawKey, val }] of secondaryByNorm.entries()) {
+    const targetKey = normToTargetKey.get(normKey) || rawKey;
+    const sStr = formatExtractedValueAsString(val);
+    if (!sStr) continue;
+
+    if (
+      distinctSpecimens &&
+      !sMeta.isMultiSpecimen &&
+      (isPathologyExtractedFieldKey(normKey) || normKey === 'chan doan lam sang' || normKey === 'clinical diagnosis')
+    ) {
+      merged[targetKey] = formatSpecimenTaggedValue(sStr, normKey, sMeta);
+    } else {
+      merged[targetKey] = val;
+    }
+  }
+
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
 /**
  * Hợp nhất thông minh 2 sự kiện y tế trùng lặp thành một sự kiện toàn diện nhất
  */
@@ -1870,7 +2193,16 @@ export function mergeHealthEvents(
           mergedFindings = findings;
         }
       }
-      const mergedConclusion = conclusion.length > (current.conclusion || '').length ? conclusion : (current.conclusion || '');
+      const prevConclusion = current.conclusion || '';
+      let mergedConclusion = prevConclusion;
+      if (conclusion && conclusion !== prevConclusion) {
+        if (!prevConclusion) mergedConclusion = conclusion;
+        else if (!prevConclusion.includes(conclusion) && !conclusion.includes(prevConclusion)) {
+          mergedConclusion = `${prevConclusion}; ${conclusion}`;
+        } else {
+          mergedConclusion = conclusion.length > prevConclusion.length ? conclusion : prevConclusion;
+        }
+      }
       imgMap.set(key, {
         modality: current.modality || modality,
         findings: deduplicateAdviceText(mergedFindings) || mergedFindings,
@@ -1996,14 +2328,10 @@ export function mergeHealthEvents(
     ? 'Hồ sơ khám tổng quát'
     : primary.title || secondary.title;
 
-  const mergedExtractedData =
-    (primary.extractedData && Object.keys(primary.extractedData).length > 0) ||
-    (secondary.extractedData && Object.keys(secondary.extractedData).length > 0)
-      ? {
-          ...(secondary.extractedData || {}),
-          ...(primary.extractedData || {}),
-        }
-      : undefined;
+  const mergedExtractedData = mergeExtractedDataRecords(
+    primary.extractedData,
+    secondary.extractedData,
+  );
 
   const mergedPatientInfo = mergePatientInfoPair(primary.patientInfo, secondary.patientInfo);
   const mergedLabMetadata = mergeLabMetadataPair(primary.labMetadata, secondary.labMetadata);
@@ -2531,7 +2859,10 @@ export function preserveOrganizedEventClinicalData(
         ? organized.vaccinations
         : original.vaccinations,
     hospitalization: original.hospitalization || organized.hospitalization,
-    extractedData: original.extractedData || organized.extractedData,
+    extractedData:
+      mergeExtractedDataRecords(original.extractedData, organized.extractedData) ||
+      original.extractedData ||
+      organized.extractedData,
     ...(mergedRecommendations ? { recommendations: mergedRecommendations } : {}),
     patientName: original.patientName || organized.patientName,
     patientBirthDate: original.patientBirthDate || organized.patientBirthDate,

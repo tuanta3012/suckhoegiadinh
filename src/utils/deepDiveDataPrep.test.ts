@@ -464,4 +464,62 @@ describe('prepareDataForDeepDive', () => {
     ]);
     expect(prepared.personalContext.currentSymptoms.status).toBe('not_recorded');
   });
+
+  it('retains pre-3Y oncology/infection markers, keeps unranged metrics as unknown, separates APTT_RATIO, and never suppresses pathology with diagnoses', () => {
+    const profile: HealthProfile = {
+      schemaVersion: 2,
+      member: femaleMember,
+      timeline: [
+        {
+          id: 'ev-pre3y-markers',
+          sourceFileId: 's-old',
+          sourceFileName: 'old.pdf',
+          type: 'test_result',
+          title: 'Xét nghiệm tiền sử 2021',
+          date: '2021-05-10',
+          diagnoses: ['CARCINOMA ỐNG TUYẾN VÚ TẠI CHỖ'],
+          medications: [],
+          metrics: [
+            { name: 'HBsAg', value: 'Âm tính', unit: '' },
+            { name: 'CEA', value: 2.1, unit: 'ng/mL', refRange: '0 - 5' },
+          ],
+          extractedData: {
+            'Kết quả sinh thiết vú': 'CARCINOMA ỐNG TUYẾN VÚ TẠI CHỖ, BIẾN ĐỔI NHÂN ĐỘ THẤP',
+          },
+          recordedAt: '2021-05-10T08:00:00.000Z',
+        },
+        {
+          id: 'ev-recent-coag',
+          sourceFileId: 's-new',
+          sourceFileName: 'coag.pdf',
+          type: 'test_result',
+          title: 'Đông máu & Xét nghiệm 2026',
+          date: '2026-11-20',
+          diagnoses: [],
+          medications: [],
+          metrics: [
+            { name: 'APTT', value: 28.1, unit: 'giây (s)', refRange: '26.0 - 36.0' },
+            { name: 'Tỷ lệ APTT bệnh/ APTT chứng', standardKey: 'APTT_ALT_TY_LE', value: 0.95, unit: '', refRange: '0.8 - 1.2' },
+            { name: 'Xét nghiệm lạ chưa có khoảng tham chiếu', value: 42, unit: 'U/L' },
+          ],
+          recordedAt: '2026-11-20T08:00:00.000Z',
+        },
+      ],
+      sources: [],
+      summary: { latestDiagnoses: [], latestMetrics: {} },
+      createdAt: '2021-05-10T00:00:00.000Z',
+      updatedAt: '2026-11-20T08:00:00.000Z',
+    };
+
+    const prepared = prepareDataForDeepDive(femaleMember, profile);
+    expect(prepared.tm[0].metrics?.map((m) => m.key)).toEqual(['HBSAG', 'CEA']);
+    expect(prepared.tm[0].ext).toEqual({
+      'Kết quả sinh thiết vú': 'CARCINOMA ỐNG TUYẾN VÚ TẠI CHỖ, BIẾN ĐỔI NHÂN ĐỘ THẤP',
+    });
+
+    const coagMetrics = prepared.tm[1].metrics || [];
+    expect(coagMetrics.map((m) => m.key)).toContain('APTT');
+    expect(coagMetrics.map((m) => m.key)).toContain('APTT_RATIO');
+    expect(coagMetrics.find((m) => m.name.includes('chưa có khoảng'))?.st).toBe('unknown');
+  });
 });

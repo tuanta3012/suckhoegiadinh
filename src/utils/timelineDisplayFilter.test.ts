@@ -327,4 +327,169 @@ describe('timelineDisplayFilter', () => {
     expect(nonPathologyEvent.extractedData?.phong_kham).toBe('Phòng khám Ngoại vú 501');
     expect(nonPathologyEvent.extractedData?.para).toBe('2002');
   });
+
+  it('displays Vietnamese histopathology and cytology extractedData keys under Chi tiết giải phẫu bệnh', () => {
+    const pathologyEvent: HealthEvent = {
+      id: 'ev_path_vn',
+      sourceFileId: 'f_path',
+      sourceFileName: 'ket-qua-xet-nghiem-mo-benh-hoc-021226.pdf',
+      type: 'comprehensive_exam',
+      title: 'Hồ sơ khám tổng quát',
+      date: '2026-11-27',
+      diagnoses: ['Polyp đại trực tràng đã cắt qua nội soi (K63.5)'],
+      medications: [],
+      metrics: [],
+      extractedData: {
+        'Ghi chú': 'Lấy mẫu vào sáng 27/11/2026.',
+        PathCode: 'G26-32483',
+        'Vị trí sinh thiết': 'ĐẠI TRÀNG SIGMA, TRỰC TRÀNG',
+        'Phương pháp nhuộm': 'HE',
+        'Nhận xét đại thể': '- Lọ 1 (trực tràng): 01 polyp kích thước 15 x 7 x 5 mm.',
+        'Nhận xét vi thể': 'Các tuyến ống với hình ảnh nghịch sản độ thấp.',
+        'Kết luận giải phẫu bệnh': 'Cả 2 lọ: U tuyến ống, nghịch sản độ thấp.',
+      },
+      recordedAt: '2026-11-27T17:17:00Z',
+    };
+
+    const distilled = distillHealthEventForDisplay(pathologyEvent);
+    expect(distilled.extractedSectionTitle).toBe('Chi tiết giải phẫu bệnh:');
+    expect(distilled.extractedFields.map((f) => f.key)).toEqual([
+      'PathCode',
+      'Vị trí sinh thiết',
+      'Phương pháp nhuộm',
+      'Nhận xét đại thể',
+      'Nhận xét vi thể',
+      'Kết luận giải phẫu bệnh',
+    ]);
+    expect(distilled.extractedFields[0].label).toBe('Mã giải phẫu bệnh (PathCode)');
+    expect(distilled.extractedFields.find((f) => f.key === 'Kết luận giải phẫu bệnh')?.isNarrative).toBe(true);
+
+    const breastBiopsyEvent: HealthEvent = {
+      id: 'ev_breast_vn',
+      sourceFileId: 'f_breast',
+      sourceFileName: 'breast_biopsy.pdf',
+      type: 'test_result',
+      title: 'Xét nghiệm Giải phẫu bệnh',
+      date: '2024-05-22',
+      diagnoses: [],
+      medications: [],
+      metrics: [],
+      extractedData: {
+        'Mã số lame': '2024/4829',
+        'Bệnh phẩm được lấy từ': 'CB 02 U VÚ PHẢI 10G',
+        'Kết quả sinh thiết vú': 'CARCINOMA ỐNG TUYẾN VÚ TẠI CHỖ',
+        'Kết quả chọc hút tế bào vú': 'Nghi ngờ ác tính',
+      },
+      recordedAt: '2024-05-22T10:00:00Z',
+    };
+    const breastDistilled = distillExtractedDataForDisplay(breastBiopsyEvent);
+    expect(breastDistilled.sectionTitle).toBe('Chi tiết giải phẫu bệnh:');
+    expect(breastDistilled.fields).toHaveLength(4);
+  });
+
+  it('preserves APTT vs APTT_RATIO, distinct ICD subcodes (K29.4 vs K29.9), surgical history, biopsy site, and clinical imaging subsites', () => {
+    const complexEvent: HealthEvent = {
+      id: 'ev_complex_clinical',
+      sourceFileId: 'f_complex',
+      sourceFileName: 'complex.pdf',
+      type: 'comprehensive_exam',
+      title: 'Khám & Nội soi tiêu hóa',
+      date: '2026-11-27',
+      diagnoses: [
+        'Viêm teo niêm mạc dạ dày C2 theo dõi chuyển sản ruột (K29.4)',
+        'Viêm dạ dày tá tràng (K29.9)',
+        'Vú phải: Đã phẫu thuật',
+      ],
+      medications: [],
+      metrics: [
+        { name: 'Thời gian thromboplastin từng phần hoạt hóa APTT', value: 28.1, unit: 'giây (s)', refRange: '26.0 - 36.0' },
+        { name: 'Tỷ lệ APTT bệnh/ APTT chứng', value: 0.95, unit: '', refRange: '0.8 - 1.2' },
+      ],
+      imagingResults: [
+        {
+          modality: 'Nội soi dạ dày',
+          findings:
+            'Phình vị: Niêm mạc sung huyết. Thân vị: Niêm mạc sung huyết. Góc bờ cong nhỏ: Niêm mạc teo, sung huyết, có niêm mạc chuyển sản ruột. Hang vị: Niêm mạc teo, sung huyết, có niêm mạc chuyển sản ruột. Sinh thiết làm GPBL.',
+          conclusion:
+            'VIÊM SUNG HUYẾT TOÀN BỘ NIÊM MẠC DẠ DÀY, MỨC ĐỘ VỪA. VIÊM TEO NIÊM MẠC DẠ DÀY (KIMURA-TAKEMOTO C2). T/D CHUYỂN SẢN RUỘT Ở HANG VỊ- GÓC BỜ CONG NHỎ.',
+        },
+        {
+          modality: 'Nội soi đại trực tràng',
+          findings:
+            'Đại tràng ngang có 01 polyp, Paris 0-IIa, d#3-5mm. Cắt polyp bằng cold snare và kẹp 01 clip. Trực tràng có 01 polyp d#12mm. Cắt polyp bằng hot snare và kẹp 02 clip.',
+          conclusion: 'POLYP ĐẠI TRỰC TRÀNG. CẮT QUA NỘI SOI.',
+        },
+        {
+          modality: 'Siêu âm ổ bụng',
+          findings: 'Niệu quản phải: Không giãn. Niệu quản trái: Không giãn.',
+          conclusion: 'Bình thường.',
+        },
+      ],
+      extractedData: {
+        PARA: '02000002',
+        'Đối tượng / Group': 'Không bảo hiểm',
+        'Lis Barcode': '2602090066',
+        'Mã BN / ID': '230018107',
+        'Vị trí sinh thiết': 'ĐẠI TRÀNG SIGMA, TRỰC TRÀNG',
+        'Chẩn đoán lâm sàng': 'T/D chuyển sản ruột ở hang vị',
+        'Nhận xét đại thể': '- Lọ 1 (trực tràng): 01 polyp kích thước 15 x 7 x 5 mm.',
+      },
+      recommendations: [
+        'Tư vấn các phương pháp mổ',
+        'Tái khám ngay khi đau bụng nhiều hơn, sốt, nôn ói nhiều, tiêu chảy,... hay khi có triệu chứng bất thường khác.',
+      ],
+      notes: 'Bệnh nhân có chỉ định tư vấn các phương pháp mổ cho ung thư vú phải.',
+      nextFollowUp: '2026-12-04',
+      recordedAt: '2026-11-27T17:17:00Z',
+    };
+
+    const distilled = distillHealthEventForDisplay(complexEvent);
+
+    // Group A: Diagnoses keep K29.4, K29.9 and Vú phải: Đã phẫu thuật
+    expect(distilled.diagnoses).toContain('Viêm teo niêm mạc dạ dày C2 theo dõi chuyển sản ruột (K29.4)');
+    expect(distilled.diagnoses).toContain('Viêm dạ dày tá tràng (K29.9)');
+    expect(distilled.diagnoses).toContain('Vú phải: Đã phẫu thuật');
+
+    // Group A: APTT and APTT_RATIO both preserved
+    expect(distilled.metrics).toHaveLength(2);
+    expect(distilled.metrics.map((m) => m.value)).toEqual([28.1, 0.95]);
+
+    // Group A & B: ExtractedData preserves biopsy site & clinical diagnosis while hiding admin metadata
+    const extKeys = distilled.extractedFields.map((f) => f.key);
+    expect(extKeys).toEqual(['Vị trí sinh thiết', 'Chẩn đoán lâm sàng', 'Nhận xét đại thể']);
+
+    // Group A & B: Imaging preserves gastric subsite findings, cold+hot snare clip details, left+right ureter
+    expect(distilled.imagingResults[0].findings).toContain('Phình vị: Niêm mạc sung huyết.');
+    expect(distilled.imagingResults[0].findings).toContain('Hang vị: Niêm mạc teo');
+    expect(distilled.imagingResults[1].findings).toContain('hot snare và kẹp 02 clip');
+    expect(distilled.imagingResults[2].findings).toContain('Niệu quản trái: Không giãn.');
+
+    // Group B: Ellipses do not break red-flag warnings, and longer notes aren't wiped by short recommendations
+    expect(distilled.recommendations).toContain(
+      'Tái khám ngay khi đau bụng nhiều hơn, sốt, nôn ói nhiều, tiêu chảy,... hay khi có triệu chứng bất thường khác.',
+    );
+    expect(distilled.notes).toBe('Bệnh nhân có chỉ định tư vấn các phương pháp mổ cho ung thư vú phải.');
+  });
+
+  it('displays surgical procedure extractedData when no histopathology fields exist', () => {
+    const surgeryEvent: HealthEvent = {
+      id: 'ev_surgery',
+      sourceFileId: 'f_surg',
+      sourceFileName: 'discharge.pdf',
+      type: 'discharge',
+      title: 'Tóm tắt hồ sơ bệnh án',
+      date: '2024-06-06',
+      diagnoses: ['Ung thư vú phải cTisN0M0 (C50)'],
+      medications: [],
+      metrics: [],
+      extractedData: {
+        'Phẫu thuật': 'Cắt ung thư vú phải tiết kiệm da - tạo hình ngay; Sinh thiết hạch gác cửa trong ung thư vú phải',
+      },
+      recordedAt: '2024-06-06T09:00:00Z',
+    };
+
+    const distilled = distillExtractedDataForDisplay(surgeryEvent);
+    expect(distilled.sectionTitle).toBe('Thông tin thủ thuật & lâm sàng:');
+    expect(distilled.fields.map((f) => f.key)).toEqual(['Phẫu thuật']);
+  });
 });

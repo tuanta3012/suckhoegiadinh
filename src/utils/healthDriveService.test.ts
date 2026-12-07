@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
+  downloadDriveFile,
   ensureDriveFolderAccess,
   deleteDriveFile,
   deleteDriveFamilyMember,
@@ -12,6 +13,7 @@ import {
   openHealthWorkspace,
   openAssignedHealthWorkspace,
   reconcileOrphanRawFilesForWorkspace,
+  resetDriveAuthExpiredDebounceForTest,
   resolveSingleFamilyManifestFile,
   stampHealthWorkspaceFolder,
   syncHealthWorkspaceMemberAssignments,
@@ -19,6 +21,7 @@ import {
   uploadRawHealthFile,
   updateDriveFamilyMember,
 } from './healthDriveService';
+import { trySilentRefresh } from './googleDriveService';
 import { createHealthProfile } from './healthProfile';
 import {
   findAdminWorkspaceRelay,
@@ -1503,6 +1506,74 @@ describe('resolveSingleFamilyManifestFile', () => {
       expect(result.member.profileFileId).toBe('created-profile-file-id');
       expect(result.workspace.family.members).toHaveLength(1);
       expect(result.workspace.family.members[0].driveFolderId).toBe('created-raw-folder-id');
+    });
+  });
+
+  describe('Drive 401 refresh and auth-expired event coalescing', () => {
+    const originalFetch = globalThis.fetch;
+
+    beforeEach(() => {
+      resetDriveAuthExpiredDebounceForTest();
+      vi.mocked(trySilentRefresh).mockResolvedValue(null);
+    });
+
+    afterEach(() => {
+      globalThis.fetch = originalFetch;
+      vi.unstubAllGlobals();
+    });
+
+    it('retries downloadDriveFile cleanly after a 401 when silent refresh succeeds', async () => {
+      vi.mocked(trySilentRefresh).mockResolvedValueOnce('fresh-token');
+      const authHeaders: string[] = [];
+      globalThis.fetch = vi.fn(async (_input, init) => {
+        const headers = new Headers(init?.headers);
+        authHeaders.push(headers.get('Authorization') || '');
+        if (authHeaders.length === 1) {
+          return new Response(null, { status: 401 });
+        }
+        return new Response('pdf-bytes', { status: 200 });
+      });
+
+      const blob = await downloadDriveFile('drive-file-1');
+      expect(await blob.text()).toBe('pdf-bytes');
+      expect(trySilentRefresh).toHaveBeenCalledWith(true, 'test-token');
+      expect(authHeaders).toEqual(['Bearer test-token', 'Bearer fresh-token']);
+    });
+
+    it('coalesces concurrent 401 google-drive-auth-expired events into one emission', async () => {
+      const eventTypes: string[] = [];
+      vi.stubGlobal('window', {
+        dispatchEvent: (event: Event) => {
+          eventTypes.push(event.type);
+          return true;
+        },
+      });
+      globalThis.fetch = vi.fn(async () => new Response(null, { status: 401 }));
+
+      await Promise.allSettled([
+        downloadDriveFile('doc-a'),
+        downloadDriveFile('doc-b'),
+        downloadDriveFile('doc-c'),
+      ]);
+
+      expect(eventTypes.filter((type) => type === 'google-drive-auth-expired')).toHaveLength(1);
+    });
+
+    it('rejects and signals auth expired when Drive still returns 401 after refresh', async () => {
+      const eventTypes: string[] = [];
+      vi.stubGlobal('window', {
+        dispatchEvent: (event: Event) => {
+          eventTypes.push(event.type);
+          return true;
+        },
+      });
+      vi.mocked(trySilentRefresh).mockResolvedValueOnce('fresh-token');
+      globalThis.fetch = vi.fn(async () => new Response(null, { status: 401 }));
+
+      await expect(downloadDriveFile('doc-revoked')).rejects.toThrow(
+        'Google Drive từ chối phiên hiện tại. Hãy đăng nhập lại để cấp quyền Drive.',
+      );
+      expect(eventTypes).toContain('google-drive-auth-expired');
     });
   });
 });

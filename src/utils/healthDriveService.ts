@@ -1,6 +1,5 @@
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import {
-  getGoogleAccessToken,
   getSignedInGoogleEmail,
   getValidGoogleAccessToken,
   trySilentRefresh,
@@ -242,8 +241,19 @@ async function syncHealthWorkspaceMemberAssignmentsNow(
   }
 }
 
-function accessToken(): string {
-  return getGoogleAccessToken() || '';
+const AUTH_EXPIRED_EVENT_DEBOUNCE_MS = 5000;
+let lastAuthExpiredEventAt = 0;
+
+function dispatchDriveAuthExpiredEvent(): void {
+  if (typeof window === 'undefined') return;
+  const now = Date.now();
+  if (now - lastAuthExpiredEventAt < AUTH_EXPIRED_EVENT_DEBOUNCE_MS) return;
+  lastAuthExpiredEventAt = now;
+  window.dispatchEvent(new CustomEvent('google-drive-auth-expired'));
+}
+
+export function resetDriveAuthExpiredDebounceForTest(): void {
+  lastAuthExpiredEventAt = 0;
 }
 
 export function isLocalFolderId(folderId?: string | null): boolean {
@@ -270,6 +280,7 @@ function isRetryableDriveHttpStatus(status: number, method?: string): boolean {
 function reportDriveHttpError(response: Response, ignoredErrorStatuses: number[] = []): void {
   if (typeof window === 'undefined') return;
   if (response.ok) {
+    lastAuthExpiredEventAt = 0;
     window.dispatchEvent(new CustomEvent('google-drive-request-succeeded'));
     return;
   }
@@ -328,9 +339,7 @@ async function authenticatedDriveFetch(
   try {
     token = await getValidGoogleAccessToken();
   } catch (error) {
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('google-drive-auth-expired'));
-    }
+    dispatchDriveAuthExpiredEvent();
     throw error;
   }
   const headers = new Headers(init.headers);
@@ -375,15 +384,27 @@ async function authenticatedDriveFetch(
   }
   if (response.status !== 401) return response;
 
-  const refreshedToken = await trySilentRefresh(true);
+  const refreshedToken = await (trySilentRefresh as (force?: boolean, rejectedToken?: string) => Promise<string | null>)(
+    true,
+    token,
+  );
   if (!refreshedToken) {
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('google-drive-auth-expired'));
-    }
+    dispatchDriveAuthExpiredEvent();
     throw new Error('Google Drive từ chối phiên hiện tại. Hãy đăng nhập lại để cấp quyền Drive.');
   }
   headers.set('Authorization', `Bearer ${refreshedToken}`);
-  return performDriveFetch(url, init, headers, nativeJsonResponse, ignoredErrorStatuses);
+  const retryResponse = await performDriveFetch(
+    url,
+    init,
+    headers,
+    nativeJsonResponse,
+    ignoredErrorStatuses,
+  );
+  if (retryResponse.status === 401) {
+    dispatchDriveAuthExpiredEvent();
+    throw new Error('Google Drive từ chối phiên hiện tại. Hãy đăng nhập lại để cấp quyền Drive.');
+  }
+  return retryResponse;
 }
 
 async function driveRequest<T>(
@@ -391,13 +412,7 @@ async function driveRequest<T>(
   init: RequestInit = {},
   nativeJsonResponse = false,
 ): Promise<T> {
-  const response = await authenticatedDriveFetch(url, {
-    ...init,
-    headers: {
-      Authorization: `Bearer ${accessToken()}`,
-      ...init.headers,
-    },
-  }, nativeJsonResponse);
+  const response = await authenticatedDriveFetch(url, init, nativeJsonResponse);
   if (!response.ok && typeof window !== 'undefined') {
     window.dispatchEvent(
       new CustomEvent('google-drive-request-error', {
@@ -1227,9 +1242,9 @@ export async function saveHealthFamily(workspace: HealthDriveWorkspace, family: 
     };
   }
   for (let attempt = 0; attempt < 3; attempt++) {
-    const response = await authenticatedDriveFetch(`${DRIVE_API}/files/${encodeURIComponent(workspace.familyFileId)}?alt=media&supportsAllDrives=true`, {
-      headers: { Authorization: `Bearer ${accessToken()}` },
-    });
+    const response = await authenticatedDriveFetch(
+      `${DRIVE_API}/files/${encodeURIComponent(workspace.familyFileId)}?alt=media&supportsAllDrives=true`,
+    );
     if (!response.ok) throw new Error(`Không thể tải family.json mới nhất (HTTP ${response.status}).`);
     const latest = await response.json() as HealthFamily;
     if (latest.schemaVersion !== 1 || !Array.isArray(latest.members)) {
@@ -1846,9 +1861,9 @@ export async function loadHealthProfile(fileId: string): Promise<HealthProfile> 
 
 async function saveHealthProfileRemote(fileId: string, profile: HealthProfile): Promise<HealthProfile> {
   for (let attempt = 0; attempt < 3; attempt++) {
-    const response = await authenticatedDriveFetch(`${DRIVE_API}/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`, {
-      headers: { Authorization: `Bearer ${accessToken()}` },
-    });
+    const response = await authenticatedDriveFetch(
+      `${DRIVE_API}/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`,
+    );
     if (!response.ok) throw new Error(`Không thể tải hồ sơ mới nhất trước khi lưu (HTTP ${response.status}).`);
     const latest = parseHealthProfile(await response.json(), profile.member);
     const merged = mergeHealthProfiles(latest, profile);
@@ -2084,10 +2099,11 @@ export async function moveDriveFileToMember(
   );
 }
 
-export async function downloadDriveFile(fileId: string): Promise<Blob> {
-  const response = await authenticatedDriveFetch(`${DRIVE_API}/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`, {
-    headers: { Authorization: `Bearer ${accessToken()}` },
-  });
+export async function downloadDriveFile(fileId: string, signal?: AbortSignal): Promise<Blob> {
+  const response = await authenticatedDriveFetch(
+    `${DRIVE_API}/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`,
+    { signal },
+  );
   if (!response.ok) throw new Error(`Không thể tải tài liệu gốc (HTTP ${response.status}).`);
   return response.blob();
 }

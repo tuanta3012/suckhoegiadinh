@@ -2403,6 +2403,41 @@ describe('health profile', () => {
     expect(merged.medicationLogs?.['2026-12-04']?.['evt-1::losartan::evening']?.taken).toBe(true);
     expect(merged.aiAnalysisInvalidatedAt).toBeUndefined();
   });
+
+  it('clears expectedResultDate pending pathology notice once histopathology extractedData is merged into the same event', () => {
+    const parsed = parseHealthProfile(
+      {
+        schemaVersion: 2,
+        member,
+        timeline: [
+          {
+            ...event,
+            date: '2026-11-27',
+            title: 'Hồ sơ khám tổng quát',
+            type: 'comprehensive_exam',
+            expectedResultDate: '2026-12-04',
+            expectedResultDescription: 'Kết quả giải phẫu bệnh',
+            extractedData: {
+              PathCode: 'G26-32483',
+              'Vị trí sinh thiết': 'ĐẠI TRÀNG SIGMA, TRỰC TRÀNG',
+              'Nhận xét vi thể': 'U tuyến ống, nghịch sản độ thấp.',
+              'Kết luận giải phẫu bệnh': 'U tuyến ống, nghịch sản độ thấp.',
+            },
+          },
+        ],
+        sources: [],
+        summary: {
+          latestDiagnoses: [],
+          latestMetrics: {},
+        },
+      },
+      member,
+    );
+
+    expect(parsed.summary.clinicalPendingItems || []).not.toContain(
+      'Kết quả giải phẫu bệnh dự kiến 04/12/2026.',
+    );
+  });
 });
 
 

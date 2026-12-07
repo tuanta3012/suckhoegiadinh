@@ -77,6 +77,18 @@ const METRIC_STANDARDIZATION_MAP: Array<{
   },
   { standardKey: 'PT_COAG', aliases: ['pt', 'prothrombin time', 'thoi gian prothrombin', 'pt s', 'pt sec'] },
   { standardKey: 'PT_PCT', aliases: ['ty le prothrombin', 'ti le prothrombin', 'hoat do prothrombin', 'prothrombin activity', 'pt pct'] },
+  {
+    standardKey: 'APTT_RATIO',
+    aliases: [
+      'aptt ratio',
+      'ty le aptt',
+      'ti le aptt',
+      'ty le aptt benh aptt chung',
+      'ti le aptt benh aptt chung',
+      'aptt benh aptt chung',
+      'aptt benh chung',
+    ],
+  },
   { standardKey: 'APTT', aliases: ['aptt', 'activated partial thromboplastin time', 'thoi gian thromboplastin tung phan'] },
   { standardKey: 'INR', aliases: ['inr', 'international normalized ratio', 'pt inr'] },
   { standardKey: 'HIV_AG_AB', aliases: ['hiv', 'hiv ag ab', 'hiv ab', 'hiv duo', 'hiv combo', 'anti hiv', 'khang nguyen khang the hiv'] },
@@ -457,6 +469,16 @@ function findCanonicalMetricKey(value: string, unit: string = ''): string | unde
         normalized.includes('ty le') ||
         normalized.includes('ti le') ||
         normalized.includes('inr'))
+    ) {
+      continue;
+    }
+    if (
+      standardKey === 'APTT' &&
+      (normalized.includes('ty le') ||
+        normalized.includes('ti le') ||
+        normalized.includes('ratio') ||
+        normalized.includes('benh aptt') ||
+        normalized.includes('aptt chung'))
     ) {
       continue;
     }
@@ -1369,6 +1391,25 @@ export function standardizeMetricKey(
       return 'PT_PCT';
     }
     return 'PT_COAG';
+  }
+  if (
+    compactKey === 'APTT' ||
+    compactKey.startsWith('APTT ') ||
+    normalizedName.includes('aptt') ||
+    normalizedName.includes('thromboplastin')
+  ) {
+    if (
+      normalizedName.includes('ty le') ||
+      normalizedName.includes('ti le') ||
+      normalizedName.includes('ratio') ||
+      normalizedName.includes('benh aptt') ||
+      normalizedName.includes('aptt chung') ||
+      compactKey.includes('RATIO') ||
+      compactKey.includes('TY LE APTT')
+    ) {
+      return 'APTT_RATIO';
+    }
+    return 'APTT';
   }
   if (
     normalizedName.includes('pdw') ||

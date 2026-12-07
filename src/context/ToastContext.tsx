@@ -33,12 +33,23 @@ export function isUpstreamQuotaOrTransientNotice(message: string): boolean {
   );
 }
 
+export function isDriveAuthExpiredNotice(message: string): boolean {
+  return /phiên google drive đã hết hạn|google drive từ chối phiên hiện tại|cấp quyền drive|kết nối lại (?:google )?drive/i.test(
+    message,
+  );
+}
+
 export function recordToastToLog(message: string, type: ToastType = 'info'): void {
   const trimmed = String(message || '').trim();
   if (!trimmed) return;
 
   if (isOfflineToastMessage(trimmed)) {
     digitizationLogger.log('warn', 'offline_notice', trimmed, { type });
+    return;
+  }
+
+  if (isDriveAuthExpiredNotice(trimmed)) {
+    digitizationLogger.log('warn', 'drive_auth_notice', trimmed, { type });
     return;
   }
 

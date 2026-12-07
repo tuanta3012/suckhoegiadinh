@@ -8,6 +8,7 @@ import { RELEASE_APP_VERSION } from './version';
 import { useToast } from './context/ToastContext';
 import {
   auth,
+  clearAccessToken,
   ensureGeminiAuthUser,
   initGoogleAuth,
   isGoogleTokenValid,
@@ -77,26 +78,34 @@ export default function App() {
         console.warn('Phiên Google Drive:', error);
       });
     const handleDriveExpired = () => {
+      void clearAccessToken();
       setDriveAuthorized(false);
       setDriveRequestFailed(true);
-      showToast('Phiên Google Drive đã hết hạn. Hãy bấm "Cấp quyền Drive" để tiếp tục.', 'error');
+      showToast('Phiên Google Drive đã hết hạn. Hãy bấm "Cấp quyền Drive" để tiếp tục.', 'info');
+    };
+    const handleDriveTokenChanged = (event: Event) => {
+      const detail = (event as CustomEvent<{ authorized?: boolean }>).detail;
+      const authorized = Boolean(detail?.authorized) && isGoogleTokenValid();
+      setDriveAuthorized(authorized);
+      if (authorized) setDriveRequestFailed(false);
     };
     const handleDriveRequestError = () => setDriveRequestFailed(true);
     const handleDriveRequestSucceeded = () => setDriveRequestFailed(false);
     window.addEventListener('google-drive-auth-expired', handleDriveExpired);
+    window.addEventListener('google-drive-token-changed', handleDriveTokenChanged);
     window.addEventListener('google-drive-request-error', handleDriveRequestError);
     window.addEventListener('google-drive-request-succeeded', handleDriveRequestSucceeded);
 
-    // Auto-refresh token on app resume (useful for long-lived background sessions)
+    // Auto-refresh token on app resume and reconcile authorized state accurately
     const handleVisibilityChange = () => {
-      if (
-        document.visibilityState === 'visible' &&
-        auth.currentUser &&
-        (typeof navigator === 'undefined' || navigator.onLine)
-      ) {
+      if (document.visibilityState !== 'visible' || !auth.currentUser) return;
+      if (isGoogleTokenValid()) return;
+      if (typeof navigator === 'undefined' || navigator.onLine) {
         void trySilentRefresh().then((token) => {
-          if (token) setDriveAuthorized(true);
+          setDriveAuthorized(Boolean(token) || isGoogleTokenValid());
         });
+      } else {
+        setDriveAuthorized(false);
       }
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);
@@ -105,6 +114,7 @@ export default function App() {
       cancelled = true;
       unsubscribe?.();
       window.removeEventListener('google-drive-auth-expired', handleDriveExpired);
+      window.removeEventListener('google-drive-token-changed', handleDriveTokenChanged);
       window.removeEventListener('google-drive-request-error', handleDriveRequestError);
       window.removeEventListener('google-drive-request-succeeded', handleDriveRequestSucceeded);
       document.removeEventListener('visibilitychange', handleVisibilityChange);

@@ -1146,5 +1146,120 @@ describe('Deduplication Service', () => {
       expect(new Set((cleaned.metrics || []).map((m) => m.standardKey)).size).toBe(cleaned.metrics?.length);
       expect((cleaned.metrics || []).every((m) => /^[A-Z0-9_#]+$/.test(m.standardKey || ''))).toBe(true);
     });
+
+    it('preserves both biopsy specimen extractedData blocks instead of overwriting when merging same-day pathology events', () => {
+      const colonBiopsy: HealthEvent = {
+        id: 'ev_biopsy_colon',
+        sourceFileId: 'file_021226',
+        sourceFileName: 'ket-qua-xet-nghiem-mo-benh-hoc-021226.pdf',
+        type: 'test_result',
+        title: 'Kết quả xét nghiệm mô bệnh học',
+        date: '2026-11-27',
+        facility: 'Phòng khám Đa Khoa Tâm Anh Quận 7',
+        doctorName: 'BS.CKI Hồ Thanh Trúc',
+        diagnoses: ['Polyp đại trực tràng'],
+        medications: [],
+        metrics: [],
+        extractedData: {
+          PathCode: 'G26-32483',
+          'Vị trí sinh thiết': 'ĐẠI TRÀNG SIGMA, TRỰC TRÀNG',
+          'Phương pháp nhuộm': 'HE',
+          'Nhận xét đại thể': '- Lọ 1 (trực tràng): 01 polyp kích thước 15 x 7 x 5 mm.',
+          'Nhận xét vi thể': 'Trên 02 tiêu bản: U tuyến ống nghịch sản độ thấp.',
+          'Kết luận giải phẫu bệnh': 'Cả 2 lọ: U tuyến ống, nghịch sản độ thấp, diện cắt chân u không còn tổn thương.',
+        },
+        recordedAt: '2026-12-07T07:57:38.000Z',
+      };
+
+      const gastricBiopsy: HealthEvent = {
+        id: 'ev_biopsy_gastric',
+        sourceFileId: 'file_011226',
+        sourceFileName: 'ket-qua-xet-nghiem-mo-benh-hoc-011226.pdf',
+        type: 'test_result',
+        title: 'Kết quả xét nghiệm mô bệnh học',
+        date: '2026-11-27',
+        facility: 'Phòng khám Đa Khoa Tâm Anh Quận 7',
+        doctorName: 'BS.CKI Hồ Thanh Trúc',
+        diagnoses: ['Viêm niêm mạc dạ dày mạn tính mức độ vừa, không hoạt động, teo tuyến mức độ nặng và chuyển sản ruột nặng'],
+        medications: [],
+        metrics: [],
+        extractedData: {
+          PathCode: 'G26-32482',
+          'Chẩn đoán lâm sàng': 'T/D chuyển sản ruột ở hang vị',
+          'Vị trí sinh thiết': 'Hang vị',
+          'Phương pháp nhuộm': 'HE',
+          'Nhận xét đại thể': '01 mảnh bệnh phẩm kích thước 2 x 1 x 1 mm, màu trắng xám.',
+          'Nhận xét vi thể': 'Trên 01 tiêu bản: mảnh sinh thiết niêm mạc dạ dày teo tuyến nặng.',
+          'Kết luận giải phẫu bệnh': 'Viêm niêm mạc dạ dày mạn tính mức độ vừa, teo tuyến mức độ nặng và chuyển sản ruột nặng.',
+        },
+        recordedAt: '2026-12-07T07:57:52.000Z',
+      };
+
+      const merged = mergeHealthEvents(colonBiopsy, gastricBiopsy);
+      expect(String(merged.extractedData?.PathCode)).toContain('G26-32483');
+      expect(String(merged.extractedData?.PathCode)).toContain('G26-32482');
+      expect(String(merged.extractedData?.['Vị trí sinh thiết'])).toContain('ĐẠI TRÀNG SIGMA, TRỰC TRÀNG');
+      expect(String(merged.extractedData?.['Vị trí sinh thiết'])).toContain('Hang vị');
+      expect(String(merged.extractedData?.['Phương pháp nhuộm'])).toBe('HE');
+      expect(String(merged.extractedData?.['Chẩn đoán lâm sàng'])).toContain('G26-32482');
+      expect(String(merged.extractedData?.['Chẩn đoán lâm sàng'])).toContain('T/D chuyển sản ruột ở hang vị');
+      expect(String(merged.extractedData?.['Nhận xét đại thể'])).toContain('01 polyp kích thước 15 x 7 x 5 mm');
+      expect(String(merged.extractedData?.['Nhận xét đại thể'])).toContain('01 mảnh bệnh phẩm kích thước 2 x 1 x 1 mm');
+      expect(String(merged.extractedData?.['Kết luận giải phẫu bệnh'])).toContain('U tuyến ống, nghịch sản độ thấp');
+      expect(String(merged.extractedData?.['Kết luận giải phẫu bệnh'])).toContain('chuyển sản ruột nặng');
+
+      // Merging the incoming biopsy again stays idempotent (no duplicate specimen blocks)
+      const remerged = mergeHealthEvents(merged, gastricBiopsy);
+      expect(String(remerged.extractedData?.['Kết luận giải phẫu bệnh']).match(/chuyển sản ruột nặng/g)).toHaveLength(1);
+      expect(String(remerged.extractedData?.PathCode).match(/G26-32482/g)).toHaveLength(1);
+    });
+
+    it('combines distinct imaging conclusions of the same modality and keeps distinct ICD subcodes separate when merging', () => {
+      const eventA: HealthEvent = {
+        id: 'ev_a',
+        sourceFileId: 'f_a',
+        sourceFileName: 'a.pdf',
+        type: 'comprehensive_exam',
+        title: 'Khám tiêu hóa',
+        date: '2026-11-27',
+        diagnoses: ['Viêm teo niêm mạc dạ dày C2 theo dõi chuyển sản ruột (K29.4)'],
+        medications: [],
+        metrics: [],
+        imagingResults: [
+          {
+            modality: 'Siêu âm ổ bụng',
+            findings: 'Gan tăng âm nhẹ.',
+            conclusion: 'Gan nhiễm mỡ độ 1',
+          },
+        ],
+        recordedAt: '2026-11-27T08:00:00Z',
+      };
+
+      const eventB: HealthEvent = {
+        id: 'ev_b',
+        sourceFileId: 'f_b',
+        sourceFileName: 'b.pdf',
+        type: 'imaging',
+        title: 'Siêu âm bổ sung',
+        date: '2026-11-27',
+        diagnoses: ['Viêm dạ dày tá tràng (K29.9)'],
+        medications: [],
+        metrics: [],
+        imagingResults: [
+          {
+            modality: 'Siêu âm ổ bụng',
+            findings: 'Thành túi mật có polyp d = 4mm.',
+            conclusion: 'Polyp túi mật 4mm',
+          },
+        ],
+        recordedAt: '2026-11-27T09:00:00Z',
+      };
+
+      const merged = mergeHealthEvents(eventA, eventB);
+      expect(merged.diagnoses).toContain('Viêm teo niêm mạc dạ dày C2 theo dõi chuyển sản ruột (K29.4)');
+      expect(merged.diagnoses).toContain('Viêm dạ dày tá tràng (K29.9)');
+      expect(merged.imagingResults?.[0].conclusion).toContain('Gan nhiễm mỡ độ 1');
+      expect(merged.imagingResults?.[0].conclusion).toContain('Polyp túi mật 4mm');
+    });
   });
 });

@@ -161,4 +161,15 @@ describe('classifyHealthEventType', () => {
       medications: [{ name: 'Amlodipine 5mg' }],
     })).toBe('prescription');
   });
+
+  it('keeps merged comprehensive_exam title/data as comprehensive_exam even when primary sourceFileName starts with don-thuoc', () => {
+    expect(classifyHealthEventType({
+      title: 'Hồ sơ khám tổng quát',
+      type: 'comprehensive_exam',
+      medications: [{ name: 'Rabeprazole 20mg' }],
+      metrics: [{ name: 'Glucose', value: 106, unit: 'mg/dL' }],
+      imagingResults: [{ modality: 'Nội soi dạ dày', findings: 'Viêm hang vị', conclusion: 'Viêm hang vị' }],
+      physicalExam: { bp_mmHg: '136/84 mmHg', weight_kg: 60.3 },
+    }, 'don-thuoc-phieu-tu-van-san-pham-ho-tro-d-271126.pdf')).toBe('comprehensive_exam');
+  });
 });

@@ -1,9 +1,10 @@
-import type { HealthMetric, LabMetadata, PatientMetadata, VitalsSnapshot } from '../types';
+import type { HealthMetric, JsonValue, LabMetadata, PatientMetadata, VitalsSnapshot } from '../types';
 import {
   areDistinctClinicalTests,
   cleanAndDeduplicateDiagnoses,
   cleanAndDeduplicateMedications,
   deduplicateAdviceText,
+  mergeExtractedDataRecords,
   normalizeModalityKey,
   removeVietnameseAccents,
 } from './deduplicationService';
@@ -751,7 +752,15 @@ export function cleanExtractedJson(value: unknown): JsonRecord {
           }
         }
         const prevConclusion = typeof existing.conclusion === 'string' ? existing.conclusion : '';
-        const mergedConclusion = conclusion.length > prevConclusion.length ? conclusion : prevConclusion;
+        let mergedConclusion = prevConclusion;
+        if (conclusion && conclusion !== prevConclusion) {
+          if (!prevConclusion) mergedConclusion = conclusion;
+          else if (!prevConclusion.includes(conclusion) && !conclusion.includes(prevConclusion)) {
+            mergedConclusion = `${prevConclusion}; ${conclusion}`;
+          } else {
+            mergedConclusion = conclusion.length > prevConclusion.length ? conclusion : prevConclusion;
+          }
+        }
 
         imagingMap.set(normModality, {
           modality: (existing.modality as string) || modality,
@@ -1183,13 +1192,17 @@ export function mergeExtractedBatches(
     merged.recommendations = recommendations;
   }
 
-  const mergedExtractedData: JsonRecord = {};
+  let mergedExtractedData: Record<string, JsonValue> | undefined;
   for (const val of values) {
     if (isRecord(val.extractedData)) {
-      Object.assign(mergedExtractedData, val.extractedData);
+      mergedExtractedData =
+        mergeExtractedDataRecords(
+          mergedExtractedData,
+          val.extractedData as Record<string, JsonValue>,
+        ) || mergedExtractedData;
     }
   }
-  if (Object.keys(mergedExtractedData).length > 0) {
+  if (mergedExtractedData && Object.keys(mergedExtractedData).length > 0) {
     merged.extractedData = mergedExtractedData;
   }
 

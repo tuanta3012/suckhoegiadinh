@@ -42,6 +42,7 @@ import { normalizeClinicalStandardKey } from './clinicalProfileNormalizer';
 import { createNarrativeSummarySourceSnapshot } from './deepDiveDataPrep';
 import { buildCycleSummaryForAi, mergeCycleEntries } from './menstrualCycleService';
 import { sanitizeOcrPatientName } from './ocrSubjectRouting';
+import { hasPathologyExtractedData } from './timelineDisplayFilter';
 
 const EVENT_TYPES = new Set<HealthEvent['type']>(HEALTH_EVENT_TYPES);
 
@@ -2004,20 +2005,38 @@ function collectClinicalPendingItems(chronologicalTimeline: HealthEvent[]): stri
       .filter(Boolean)
       .join(' ');
 
-    const hasFollowUpPathology = laterEvents.some((later) => {
-      const laterText = [
-        later.title,
-        later.notes,
-        ...(later.diagnoses || []),
-        ...(later.extractedData ? Object.values(later.extractedData).map((v) => String(v ?? '')) : []),
-      ]
-        .filter(Boolean)
-        .join(' ');
-      return (
-        /(?:giải\s*phẫu\s*bệnh|sinh\s*thiết|mô\s*bệnh\s*học)/i.test(laterText) &&
-        !/chờ\s*(?:kết\s*quả|kq)|chưa\s*có\s*kết\s*quả/i.test(laterText)
-      );
-    });
+    const hasSameEventMergedPathology =
+      hasPathologyExtractedData(evt.extractedData) &&
+      Object.entries(evt.extractedData || {}).some(([k, v]) => {
+        if (!v || typeof v !== 'string') return false;
+        const normKey = removeVietnameseAccents(k.toLowerCase());
+        const isActualPathologyFindingKey =
+          /\b(?:nhan xet dai the|mo ta dai the|grossdescription|nhan xet vi the|mo ta vi the|microscopicdescription|ket luan giai phau benh|ket qua giai phau benh|ket luan mo benh hoc|ket qua mo benh hoc|pathologicaldiagnosis|ket qua sinh thiet|ket qua choc hut)\b/.test(
+            normKey.replace(/[_-]+/g, ' '),
+          );
+        return isActualPathologyFindingKey && v.trim().length > 0;
+      });
+
+    const isPathologyPending = /(?:giải\s*phẫu\s*bệnh|sinh\s*thiết|mô\s*bệnh\s*học|tế\s*bào)/i.test(
+      evt.expectedResultDescription || combinedClinicalText,
+    );
+
+    const hasFollowUpPathology =
+      (isPathologyPending && hasSameEventMergedPathology) ||
+      laterEvents.some((later) => {
+        const laterText = [
+          later.title,
+          later.notes,
+          ...(later.diagnoses || []),
+          ...(later.extractedData ? Object.values(later.extractedData).map((v) => String(v ?? '')) : []),
+        ]
+          .filter(Boolean)
+          .join(' ');
+        return (
+          /(?:giải\s*phẫu\s*bệnh|sinh\s*thiết|mô\s*bệnh\s*học)/i.test(laterText) &&
+          !/chờ\s*(?:kết\s*quả|kq)|chưa\s*có\s*kết\s*quả/i.test(laterText)
+        );
+      });
 
     if (
       evt.expectedResultDate &&

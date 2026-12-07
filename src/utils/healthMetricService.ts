@@ -109,6 +109,7 @@ const METRIC_DISPLAY_NAMES: Record<string, string> = {
   RETIC: 'Hồng cầu lưới (Retic)',
   PT_COAG: 'PT (Đông máu)',
   APTT: 'APTT',
+  APTT_RATIO: 'Tỷ lệ APTT (bệnh/chứng)',
   INR: 'INR',
   HIV_AG_AB: 'HIV Ag/Ab',
   AFP: 'AFP',

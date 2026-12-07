@@ -523,7 +523,10 @@ async function authenticatedCalendarFetch(
 
   let response = await performCalendarHttp(url, init, headers);
   if (response.status === 401) {
-    const refreshed = await trySilentRefresh(true);
+    const refreshed = await (trySilentRefresh as (force?: boolean, rejectedToken?: string) => Promise<string | null>)(
+      true,
+      token,
+    );
     if (!refreshed) {
       throw new CalendarPermissionError(
         'Phiên Google đã hết hạn. Vui lòng đăng nhập lại và cấp quyền Google Calendar.',

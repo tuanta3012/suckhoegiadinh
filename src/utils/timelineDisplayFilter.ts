@@ -6,6 +6,7 @@ import type {
   Medication,
 } from '../types';
 import {
+  areDistinctClinicalTests,
   areDoctorsCompatible,
   cleanAndDeduplicateDiagnoses,
   cleanAndDeduplicateMedications,
@@ -20,7 +21,12 @@ import {
   formatFallbackMetricDisplayName,
   getHealthMetricStandardKey,
 } from './healthMetricService';
-import { isKnownCanonicalMetricKey, sanitizeMetricCrossColumnLeak } from './healthRecordService';
+import {
+  areCompatibleMetricUnits,
+  isKnownCanonicalMetricKey,
+  normalizeMetricUnitToken,
+  sanitizeMetricCrossColumnLeak,
+} from './healthRecordService';
 
 export type DistilledImagingResult = ImagingResult;
 
@@ -79,13 +85,47 @@ function tokenizeMeaningful(text: string): string[] {
     .filter((t) => t.length >= 2 && !stopWords.has(t));
 }
 
+function hasConflictingSideOrNumericTokens(normA: string, normB: string): boolean {
+  const hasLeftA = /\btrai\b/.test(normA) && !/\bphai\b/.test(normA);
+  const hasRightA = /\bphai\b/.test(normA) && !/\btrai\b/.test(normA);
+  const hasLeftB = /\btrai\b/.test(normB) && !/\bphai\b/.test(normB);
+  const hasRightB = /\bphai\b/.test(normB) && !/\btrai\b/.test(normB);
+  if ((hasLeftA && hasRightB) || (hasRightA && hasLeftB)) {
+    return true;
+  }
+
+  if ((/\bhot\b/.test(normA) && /\bcold\b/.test(normB)) || (/\bcold\b/.test(normA) && /\bhot\b/.test(normB))) {
+    return true;
+  }
+
+  if (
+    (/\bduong tinh\b/.test(normA) && /\bam tinh\b/.test(normB)) ||
+    (/\bam tinh\b/.test(normA) && /\bduong tinh\b/.test(normB))
+  ) {
+    return true;
+  }
+
+  const numsA = normA.match(/\b\d+(?:\.\d+)?\b/g) || [];
+  const numsB = normB.match(/\b\d+(?:\.\d+)?\b/g) || [];
+  if (numsA.length > 0 && numsB.length > 0 && numsA.join('|') !== numsB.join('|')) {
+    return true;
+  }
+
+  return false;
+}
+
 function areClausesSemanticallyRedundant(a: string, b: string): boolean {
   const normA = normNoAccents(a).replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
   const normB = normNoAccents(b).replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
   if (!normA || !normB) return false;
   if (normA === normB) return true;
-  if (normA.length >= 12 && normB.includes(normA)) return true;
-  if (normB.length >= 12 && normA.includes(normB)) return true;
+  if (hasConflictingSideOrNumericTokens(normA, normB)) return false;
+
+  const minLen = Math.min(normA.length, normB.length);
+  const maxLen = Math.max(normA.length, normB.length);
+  if (minLen >= 12 && maxLen / minLen <= 2.2 && (normB.includes(normA) || normA.includes(normB))) {
+    return true;
+  }
 
   const tokensA = new Set(tokenizeMeaningful(a));
   const tokensB = new Set(tokenizeMeaningful(b));
@@ -97,10 +137,31 @@ function areClausesSemanticallyRedundant(a: string, b: string): boolean {
   }
   const minSize = Math.min(tokensA.size, tokensB.size);
   const maxSize = Math.max(tokensA.size, tokensB.size);
-  // High overlap relative to shorter sentence (>= 80% with at least 3 shared words) or Jaccard/max >= 0.72
-  if (shared >= 3 && shared / minSize >= 0.8) return true;
+  // Chỉ gộp khi 2 mệnh đề tương đồng về độ dài (tránh mệnh đề 5 từ xoá nhầm câu 10 từ mang thông tin bệnh lý thêm)
+  if (shared >= 3 && maxSize / minSize <= 1.65 && shared / minSize >= 0.8) return true;
   if (shared / maxSize >= 0.72) return true;
   return false;
+}
+
+/**
+ * Kiểm tra xem mệnh đề `candidate` có bị bao trùm gần như toàn bộ bởi `reference` hay không (chiều 1 chiều).
+ */
+function isClauseRedundantWithReference(candidate: string, reference: string): boolean {
+  const normCand = normNoAccents(candidate).replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  const normRef = normNoAccents(reference).replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!normCand || !normRef) return false;
+  if (normCand === normRef) return true;
+  if (normCand.length >= 12 && normRef.includes(normCand)) return true;
+
+  const candTokens = new Set(tokenizeMeaningful(candidate));
+  const refTokens = new Set(tokenizeMeaningful(reference));
+  if (candTokens.size === 0 || refTokens.size === 0) return false;
+
+  let shared = 0;
+  for (const t of candTokens) {
+    if (refTokens.has(t)) shared += 1;
+  }
+  return shared >= 3 && shared / candTokens.size >= 0.85;
 }
 
 /**
@@ -235,9 +296,9 @@ function isNormalOrFragmentDiagnosis(diag: string): boolean {
     return true;
   }
 
-  // Mảnh mô tả hình ảnh siêu âm bị cắt rời
+  // Mảnh mô tả hình ảnh siêu âm bị cắt rời (chỉ loại mảnh cụt "Phải:/Trái: Đã phẫu thuật", giữ "Vú phải: Đã phẫu thuật")
   if (
-    /^(?:phai|trai|vu phai|vu trai)\s*:\s*da phau thuat\b/.test(norm) ||
+    /^(?:phai|trai)\s*:\s*da phau thuat\b/.test(norm) ||
     /^(?:mo vu|u mo vu)\s*:\s*khong dong nhat/.test(norm)
   ) {
     return true;
@@ -304,7 +365,22 @@ export function distillDiagnosesForDisplay(diagnoses: string[]): string[] {
   for (const item of parsed) {
     // Kiểm tra xem item có bị bao trùm bởi item đã nhận không
     const existingMatchIdx = accepted.findIndex((acc) => {
-      if (item.icd && acc.icd && item.icd.split('.')[0] === acc.icd.split('.')[0]) return true;
+      if (item.icd && acc.icd) {
+        if (item.icd === acc.icd) return true;
+        const isParentAndVariant =
+          (!item.icd.includes('.') && acc.icd.startsWith(`${item.icd}.`)) ||
+          (!acc.icd.includes('.') && item.icd.startsWith(`${acc.icd}.`));
+        if (
+          isParentAndVariant &&
+          item.coreText &&
+          acc.coreText &&
+          (item.coreText === acc.coreText ||
+            acc.coreText.includes(item.coreText) ||
+            item.coreText.includes(acc.coreText))
+        ) {
+          return true;
+        }
+      }
       if (item.coreText && acc.coreText && item.coreText === acc.coreText) return true;
       if (
         item.coreText.length >= 6 &&
@@ -472,10 +548,34 @@ export function distillMetricsForDisplay(metrics: HealthMetric[]): {
   for (const rawMet of metrics) {
     if (!rawMet || !rawMet.name || !rawMet.name.trim()) continue;
     const met = sanitizeMetricCrossColumnLeak(rawMet);
-    const key = buildDisplayMetricDedupKey(met);
-    const existing = dedupMap.get(key);
+    const stdKey = getHealthMetricStandardKey(met).replace(/\s+/g, '_');
+    const baseKey = buildDisplayMetricDedupKey(met);
+    let targetKey = baseKey;
+    let existing = dedupMap.get(targetKey);
+
+    if (existing) {
+      const isDistinct = areDistinctClinicalTests(existing, met);
+      const compatibleUnits = areCompatibleMetricUnits(stdKey, existing.unit || '', met.unit || '');
+      if (isDistinct || !compatibleUnits) {
+        const unitToken = (normalizeMetricUnitToken(met.unit || '') || 'ALT')
+          .toUpperCase()
+          .replace(/%/g, 'PCT')
+          .replace(/[^A-Z0-9#]+/g, '_')
+          .replace(/^_+|_+$/g, '');
+        const safeSuffix = isDistinct
+          ? normNoAccents(met.name)
+              .toUpperCase()
+              .replace(/[^A-Z0-9]+/g, '_')
+              .replace(/^_+|_+$/g, '')
+              .slice(0, 24)
+          : '';
+        targetKey = safeSuffix ? `${baseKey}__${unitToken || 'ALT'}__${safeSuffix}` : `${baseKey}__${unitToken || 'ALT'}`;
+        existing = dedupMap.get(targetKey);
+      }
+    }
+
     if (!existing) {
-      dedupMap.set(key, met);
+      dedupMap.set(targetKey, met);
     } else {
       // Giữ bản có refRange hoặc tên rõ bối cảnh bệnh phẩm hơn
       const preferNew =
@@ -483,7 +583,7 @@ export function distillMetricsForDisplay(metrics: HealthMetric[]): {
         (existing.refRange === met.refRange &&
           formatTimelineMetricDisplayName(met).length > formatTimelineMetricDisplayName(existing).length);
       if (preferNew) {
-        dedupMap.set(key, {
+        dedupMap.set(targetKey, {
           ...met,
           refRange: met.refRange || existing.refRange,
           ...(met.needsReview || existing.needsReview
@@ -494,7 +594,7 @@ export function distillMetricsForDisplay(metrics: HealthMetric[]): {
             : {}),
         });
       } else if (!existing.refRange && met.refRange) {
-        dedupMap.set(key, { ...existing, refRange: met.refRange });
+        dedupMap.set(targetKey, { ...existing, refRange: met.refRange });
       }
     }
   }
@@ -515,6 +615,47 @@ function stripImagingClassificationLegend(text: string): string {
     .trim();
 }
 
+function hasImagingMeasurementOrSubsiteDetail(sentence: string): boolean {
+  const norm = normNoAccents(sentence);
+  if (
+    /\b\d+(?:[.,]\d+)?\s*(?:x\s*\d+(?:[.,]\d+)?\s*)?(?:mm|cm|ml|%|l\/p|lan\/phut|mmhg|diem)\b/i.test(norm) ||
+    /\bd(?:max)?\s*#?\s*=?\s*\d/i.test(norm) ||
+    /\b(?:ef|paps|ti-?rads|bi-?rads|figo|kyoto|boston|paris|jnet)\b/i.test(norm)
+  ) {
+    return true;
+  }
+  return /^(?:thuy phai|thuy trai|eo giap|vu phai|vu trai|gan|tui mat|tuy|lach|than phai|than trai|bang quang|tu cung|buong trung|thuc quan|tam vi|phinh vi|than vi|goc bo cong nho|hang vi|mon vi|hanh ta trang|hoi trang|manh trang|dai trang|truc trang|hau mon|hach thuong khu tru|hach co|mo mem)\s*:/i.test(
+    norm,
+  );
+}
+
+function isSentenceNearExactInList(sentence: string, referenceSentences: string[]): boolean {
+  const normSeg = normNoAccents(sentence).replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!normSeg) return false;
+  const segTokens = new Set(tokenizeMeaningful(sentence));
+
+  return referenceSentences.some((ref) => {
+    const normRef = normNoAccents(ref).replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!normRef) return false;
+    if (normSeg === normRef) return true;
+
+    const maxLen = Math.max(normSeg.length, normRef.length);
+    const minLen = Math.min(normSeg.length, normRef.length);
+    if (minLen >= 12 && maxLen / minLen <= 1.35 && (normRef.includes(normSeg) || normSeg.includes(normRef))) {
+      return true;
+    }
+
+    const refTokens = new Set(tokenizeMeaningful(ref));
+    if (segTokens.size === 0 || refTokens.size === 0) return false;
+    let shared = 0;
+    for (const t of segTokens) {
+      if (refTokens.has(t)) shared += 1;
+    }
+    const maxTokens = Math.max(segTokens.size, refTokens.size);
+    return shared >= 4 && shared / maxTokens >= 0.85;
+  });
+}
+
 function deduplicateImagingParagraphSentences(findings: string, conclusion: string): string {
   if (!findings) return '';
   const cleanedRaw = stripImagingClassificationLegend(findings);
@@ -525,12 +666,33 @@ function deduplicateImagingParagraphSentences(findings: string, conclusion: stri
 
   if (sentences.length === 0) return '';
 
+  const conclusionSentences = conclusion
+    ? conclusion
+        .split(/\n+|(?<=[.!?;])\s+/)
+        .map((s) => s.trim())
+        .filter((s) => s.length >= 2)
+    : [];
+
   const accepted: string[] = [];
   for (const seg of sentences) {
-    if (conclusion && areClausesSemanticallyRedundant(seg, conclusion)) {
-      continue;
+    if (conclusionSentences.length > 0) {
+      if (isSentenceNearExactInList(seg, conclusionSentences)) {
+        continue;
+      }
+      if (
+        !hasImagingMeasurementOrSubsiteDetail(seg) &&
+        conclusionSentences.some((cSeg) => areClausesSemanticallyRedundant(seg, cSeg))
+      ) {
+        continue;
+      }
     }
-    const isDup = accepted.some((prev) => areClausesSemanticallyRedundant(prev, seg));
+    const isDup = accepted.some((prev) => {
+      if (isSentenceNearExactInList(seg, [prev])) return true;
+      if (!hasImagingMeasurementOrSubsiteDetail(seg) && areClausesSemanticallyRedundant(prev, seg)) {
+        return true;
+      }
+      return false;
+    });
     if (!isDup) {
       accepted.push(seg);
     }
@@ -590,7 +752,7 @@ function mergeTwoImagingRecords(existing: ImagingResult, incoming: ImagingResult
     else if (areClausesSemanticallyRedundant(existingConclusion, conclusion)) {
       mergedConclusion = conclusion.length > existingConclusion.length ? conclusion : existingConclusion;
     } else {
-      mergedConclusion = conclusion.length > existingConclusion.length ? conclusion : existingConclusion;
+      mergedConclusion = `${existingConclusion}; ${conclusion}`;
     }
   }
 
@@ -801,6 +963,15 @@ const DEEPDIVE_EXTRA_ADMIN_KEYS = new Set([
   'department',
 ]);
 
+const CLINICAL_DISPLAY_EXTRA_ADMIN_KEYS = new Set([
+  'para',
+  'doi tuong group',
+  'lis barcode',
+  'ma bn id',
+  'so nhap vien',
+  'so luu tru',
+]);
+
 const PATHOLOGY_KEYS = new Set([
   'grossDescription',
   'microscopicDescription',
@@ -817,17 +988,155 @@ const PATHOLOGY_KEYS = new Set([
   'siteOfBiopsy',
 ]);
 
+const PATHOLOGY_NORMALIZED_BASE_KEYS = new Set([
+  'gross description',
+  'microscopic description',
+  'pathological diagnosis',
+  'pathological conclusion',
+  'pathology conclusion',
+  'pathology result',
+  'immunohistochemistry',
+  'surgical margins',
+  'margins',
+  'lymph nodes',
+  'histological type',
+  'histological grade',
+  'tumor size',
+  'invasion depth',
+  'staining method',
+  'site of biopsy',
+  'biopsy site',
+  'pathcode',
+  'path code',
+  'ma giai phau benh',
+  'ma so lame',
+  'ma lame',
+  'vi tri sinh thiet',
+  'vi tri lay mau',
+  'vi tri lay mau sinh thiet',
+  'benh pham duoc lay tu',
+  'phuong phap nhuom',
+  'nhan xet dai the',
+  'mo ta dai the',
+  'dai the',
+  'nhan xet vi the',
+  'mo ta vi the',
+  'vi the',
+  'ket luan giai phau benh',
+  'ket qua giai phau benh',
+  'chan doan giai phau benh',
+  'ket luan mo benh hoc',
+  'ket qua mo benh hoc',
+  'chan doan mo benh hoc',
+  'giai phau benh',
+  'mo benh hoc',
+  'hoa mo mien dich',
+  'ihc',
+  'dien cat',
+  'tinh trang dien cat',
+  'ria phau thuat',
+  'hach bach huyet',
+  'phan loai mo hoc',
+  'do mo hoc',
+  'kich thuoc u',
+  'do xam lan',
+]);
+
+const PATHOLOGY_NARRATIVE_BASE_KEYS = new Set([
+  'gross description',
+  'microscopic description',
+  'pathological diagnosis',
+  'pathological conclusion',
+  'pathology conclusion',
+  'pathology result',
+  'conclusion',
+  'immunohistochemistry',
+  'clinical history',
+  'nhan xet dai the',
+  'mo ta dai the',
+  'nhan xet vi the',
+  'mo ta vi the',
+  'ket luan giai phau benh',
+  'ket qua giai phau benh',
+  'chan doan giai phau benh',
+  'ket luan mo benh hoc',
+  'ket qua mo benh hoc',
+  'chan doan mo benh hoc',
+  'hoa mo mien dich',
+  'ket luan',
+]);
+
+function normalizeExtractedFieldKey(rawKey: string): string {
+  return normNoAccents(rawKey.replace(/([a-z0-9])([A-Z])/g, '$1 $2'))
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function stripKeySpecimenAnnotation(normKey: string): string {
+  return normKey
+    .replace(/\s*(?:\([^)]*\)|\[[^\]]*\])\s*$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function isPathologyExtractedKey(rawKey: string): boolean {
+  if (PATHOLOGY_KEYS.has(rawKey)) return true;
+  const normKey = normalizeExtractedFieldKey(rawKey);
+  if (!normKey) return false;
+  const baseKey = stripKeySpecimenAnnotation(normKey);
+  if (PATHOLOGY_NORMALIZED_BASE_KEYS.has(normKey) || PATHOLOGY_NORMALIZED_BASE_KEYS.has(baseKey)) {
+    return true;
+  }
+  return /\b(?:sinh thiet|giai phau benh|mo benh hoc|te bao hoc|choc hut te bao|fna|pap smear|biopsy|histopatholog|cytolog|pathcode|ma so lame)\b/i.test(
+    baseKey,
+  );
+}
+
+export function hasPathologyExtractedData(
+  extractedData?: Record<string, JsonValue> | null,
+): boolean {
+  if (!extractedData || typeof extractedData !== 'object' || Array.isArray(extractedData)) {
+    return false;
+  }
+  return Object.entries(extractedData).some(([rawKey, value]) => {
+    if (value === null || value === undefined) return false;
+    const strVal = typeof value === 'object' ? JSON.stringify(value) : String(value).trim();
+    if (!strVal) return false;
+    const normKey = normalizeExtractedFieldKey(rawKey);
+    if (NON_MEDICAL_EXTRACTED_KEYS.has(normKey)) return false;
+    return isPathologyExtractedKey(rawKey);
+  });
+}
+
 const EXTRACTED_FIELD_DISPLAY_OVERRIDES: Record<string, string> = {
   'bowel preparation score': 'Điểm làm sạch đại tràng (Boston)',
   bowelpreparationscore: 'Điểm làm sạch đại tràng (Boston)',
+  'path code': 'Mã giải phẫu bệnh (PathCode)',
+  pathcode: 'Mã giải phẫu bệnh (PathCode)',
 };
+
+function isClinicalProcedureOrDiagnosisExtractedKey(rawKey: string): boolean {
+  const normKey = normalizeExtractedFieldKey(rawKey);
+  if (!normKey) return false;
+  const baseKey = stripKeySpecimenAnnotation(normKey);
+  return (
+    baseKey === 'phau thuat' ||
+    baseKey === 'thu thuat' ||
+    baseKey === 'surgery' ||
+    baseKey === 'procedure' ||
+    baseKey === 'chan doan lam sang' ||
+    baseKey === 'clinical diagnosis' ||
+    /\b(?:phau thuat|thu thuat|surgical|procedure|chan doan lam sang)\b/i.test(baseKey)
+  );
+}
 
 function extractFilteredExtractedFields(
   event: HealthEvent,
   options?: { includeDeepDiveAdminDrops?: boolean; extraRedundancyCorpus?: string },
-): { fields: DistilledExtractedField[]; hasPathology: boolean } {
+): { fields: DistilledExtractedField[]; hasPathology: boolean; hasClinicalProcedure: boolean } {
   if (!event.extractedData || typeof event.extractedData !== 'object') {
-    return { fields: [], hasPathology: false };
+    return { fields: [], hasPathology: false, hasClinicalProcedure: false };
   }
 
   const imagingCombined = [
@@ -846,6 +1155,7 @@ function extractFilteredExtractedFields(
   ]);
 
   let hasPathology = false;
+  let hasClinicalProcedure = false;
   const fields: DistilledExtractedField[] = [];
 
   for (const [rawKey, value] of Object.entries(event.extractedData)) {
@@ -853,53 +1163,71 @@ function extractFilteredExtractedFields(
     const strVal = typeof value === 'object' ? JSON.stringify(value) : String(value).trim();
     if (!strVal) continue;
 
-    const normKey = normNoAccents(
-      rawKey.replace(/([a-z0-9])([A-Z])/g, '$1 $2'),
-    )
-      .replace(/[_-]+/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim();
+    const normKey = normalizeExtractedFieldKey(rawKey);
+    const baseKey = stripKeySpecimenAnnotation(normKey);
 
-    if (NON_MEDICAL_EXTRACTED_KEYS.has(normKey)) continue;
+    if (
+      NON_MEDICAL_EXTRACTED_KEYS.has(normKey) ||
+      CLINICAL_DISPLAY_EXTRA_ADMIN_KEYS.has(normKey) ||
+      /^doi tuong\b/.test(normKey) ||
+      /^ma bn\b/.test(normKey)
+    ) {
+      continue;
+    }
     if (options?.includeDeepDiveAdminDrops && DEEPDIVE_EXTRA_ADMIN_KEYS.has(normKey)) continue;
     // Bỏ qua giá trị chỉ là URL / số điện thoại / mã vạch thuần số >= 6 chữ số
     if (/^https?:\/\//i.test(strVal) || /^\d{6,}$/.test(strVal)) continue;
 
-    // Bỏ qua nếu thông tin này đã nằm nguyên vẹn trong phần chẩn đoán hình ảnh hoặc văn bản tham chiếu
+    const isPathology = isPathologyExtractedKey(rawKey);
+    const isClinicalProcedure = isClinicalProcedureOrDiagnosisExtractedKey(rawKey);
+
+    // Không bao giờ ẩn trường giải phẫu bệnh, chỉ định sinh thiết hay phẫu thuật/thủ thuật do trùng từ với kết luận hình ảnh
     if (
+      !isPathology &&
+      !isClinicalProcedure &&
       imagingCombined &&
       strVal.length >= 12 &&
-      areClausesSemanticallyRedundant(strVal, imagingCombined)
+      isClauseRedundantWithReference(strVal, imagingCombined)
     ) {
       continue;
     }
 
-    if (PATHOLOGY_KEYS.has(rawKey)) {
+    if (isPathology) {
       hasPathology = true;
+    }
+    if (isClinicalProcedure) {
+      hasClinicalProcedure = true;
     }
 
     const compactKey = normKey.replace(/\s+/g, '');
     const overrideLabel =
       EXTRACTED_FIELD_DISPLAY_OVERRIDES[normKey] || EXTRACTED_FIELD_DISPLAY_OVERRIDES[compactKey];
 
+    const isNarrativePathology =
+      narrativeKeys.has(rawKey) ||
+      PATHOLOGY_NARRATIVE_BASE_KEYS.has(normKey) ||
+      PATHOLOGY_NARRATIVE_BASE_KEYS.has(baseKey) ||
+      /\b(?:ket qua sinh thiet|ket qua choc hut|nhan xet dai the|nhan xet vi the|ket luan giai phau|ket luan mo benh)\b/.test(
+        baseKey,
+      );
+
     fields.push({
       key: rawKey,
       ...(overrideLabel ? { label: overrideLabel } : {}),
       value,
-      isNarrative: narrativeKeys.has(rawKey) || strVal.length > 70 || strVal.includes('\n'),
+      isNarrative: isNarrativePathology || strVal.length > 70 || strVal.includes('\n'),
     });
   }
 
-  return { fields, hasPathology };
+  return { fields, hasPathology, hasClinicalProcedure };
 }
 
 export function distillExtractedDataForDisplay(
   event: HealthEvent,
 ): { fields: DistilledExtractedField[]; sectionTitle: string } {
-  const { fields, hasPathology } = extractFilteredExtractedFields(event);
+  const { fields, hasPathology, hasClinicalProcedure } = extractFilteredExtractedFields(event);
 
-  // Ẩn khối "Thông tin chuyên môn bổ sung:" nếu không có dữ liệu giải phẫu bệnh thực sự
-  if (!hasPathology) {
+  if (fields.length === 0 || (!hasPathology && !hasClinicalProcedure)) {
     return {
       fields: [],
       sectionTitle: '',
@@ -908,7 +1236,7 @@ export function distillExtractedDataForDisplay(
 
   return {
     fields,
-    sectionTitle: 'Chi tiết giải phẫu bệnh:',
+    sectionTitle: hasPathology ? 'Chi tiết giải phẫu bệnh:' : 'Thông tin thủ thuật & lâm sàng:',
   };
 }
 
@@ -975,10 +1303,6 @@ const BOILERPLATE_SENTENCE_PATTERNS: RegExp[] = [
   /^doc ket qua tu cac phieu kham/i,
   /^ho so kham suc khoe dinh ky/i,
   /^don thuoc dinh ky dieu tri\b/i,
-  /^thu thuat noi soi .+ co gay me/i,
-  /^thu thuat noi soi .+ co cat polyp/i,
-  /^lay mau (?:vao sang|sinh thiet) /i,
-  /^muc do lam sach chuan bi dai trang/i,
 ];
 
 function isMedicalBoilerplateSentence(sentence: string): boolean {
@@ -991,11 +1315,14 @@ function isMedicalBoilerplateSentence(sentence: string): boolean {
 function splitTextIntoClinicalSentences(text?: string): string[] {
   if (!text || typeof text !== 'string') return [];
   const ABBR_DOT = '\uE000';
+  const ELLIPSIS_TOKEN = '\uE001';
   const preCleaned = text
     // Nối lại lỗi ngắt dòng sau chữ viết tắt "P.\nKSK" hoặc "BS.\n"
     .replace(/\b(P|PK|BS|ThS|TS|PGS|GS|BSCK|BSCKI|BSCKII|TP|BV)\.\s*\n+\s*/gi, '$1. ')
     // Bỏ phần placeholder trống như ", Thang điểm đau: --"
     .replace(/,?\s*Thang\s*điểm\s*đau\s*:\s*[-–—]+/gi, '')
+    // Bảo vệ dấu ba chấm ("...", "…") khỏi bị tách thành mảnh câu cụt
+    .replace(/\.{2,}|…/g, ELLIPSIS_TOKEN)
     // Bảo vệ dấu chấm sau chữ viết tắt khỏi bị tách nhầm thành hết câu
     .replace(/\b(P|PK|BS|ThS|TS|PGS|GS|BSCK|BSCKI|BSCKII|DS|ĐD|CN|KTV|TP|BV|Q)\.(?=\s)/gi, `$1${ABBR_DOT}`);
   return preCleaned
@@ -1003,6 +1330,7 @@ function splitTextIntoClinicalSentences(text?: string): string[] {
     .map((s) =>
       s
         .replace(new RegExp(ABBR_DOT, 'g'), '.')
+        .replace(new RegExp(ELLIPSIS_TOKEN, 'g'), '...')
         .trim()
         .replace(/^[-*•+]\s*/, '')
         .replace(/^\(\d+\)\s*/, '')
@@ -1014,6 +1342,14 @@ function splitTextIntoClinicalSentences(text?: string): string[] {
 
 function isFollowUpAppointmentSentence(sentence: string): boolean {
   const norm = normNoAccents(sentence);
+  // Các câu cảnh báo dấu hiệu nguy hiểm ("Tái khám ngay khi đau bụng, sốt, nôn ói...") KHÔNG phải lịch hẹn hành chính
+  if (
+    /\b(?:ngay khi|dau hieu bat thuong|trieu chung bat thuong|dau bung|non oi|sot|tieu chay|kho tho|chay mau)\b/.test(
+      norm,
+    )
+  ) {
+    return false;
+  }
   return /^(?:hen )?tai kham\b/.test(norm) || /^kham (?:kiem tra )?lai\b/.test(norm);
 }
 
@@ -1059,16 +1395,24 @@ export function distillGuidanceForDisplay(
         }
       }
       const norm = normNoAccents(clean);
-      // Nếu chỉ là câu chung chung ("Hẹn tái khám định kỳ", "Tái khám ngày 04/12/2026", "Hẹn tái khám: Sáng 14/12 tại...") -> bỏ khỏi Lời dặn/Ghi chú
+      // Nếu chỉ là câu chung chung ("Hẹn tái khám định kỳ sáng...", "Tái khám ngày 04/12/2026") không kèm xét nghiệm/thủ thuật -> bỏ khỏi Lời dặn/Ghi chú
       if (
-        !/(?:xet nghiem|giai phau benh|chuyen khoa|sau \d+ (?:tuan|thang))/i.test(norm) ||
-        /^hen tai kham\b/.test(norm)
+        !/(?:xet nghiem|giai phau benh|lay ket qua|noi soi|sieu am|chuyen khoa|sau \d+ (?:tuan|thang))/i.test(
+          norm,
+        )
       ) {
         return null;
       }
     }
 
-    if (acceptedClauses.some((existing) => areClausesSemanticallyRedundant(existing, clean))) {
+    const cleanTokens = tokenizeMeaningful(clean).length;
+    if (
+      acceptedClauses.some((existing) => {
+        if (isClauseRedundantWithReference(clean, existing)) return true;
+        const existingTokens = tokenizeMeaningful(existing).length;
+        return cleanTokens <= existingTokens * 1.25 && areClausesSemanticallyRedundant(existing, clean);
+      })
+    ) {
       return null;
     }
 
@@ -1105,7 +1449,7 @@ export function distillGuidanceForDisplay(
     if (
       alreadyDisplayedCorpus &&
       s.length >= 12 &&
-      areClausesSemanticallyRedundant(s, alreadyDisplayedCorpus)
+      isClauseRedundantWithReference(s, alreadyDisplayedCorpus)
     ) {
       continue;
     }

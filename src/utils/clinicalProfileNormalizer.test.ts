@@ -378,5 +378,40 @@ describe('ClinicalProfileNormalizer', () => {
       expect(deepDiveData.tm[0].img?.[0].finding).toContain('3.5mm');
       expect(deepDiveData.tm[0].metrics?.some((m) => m.key === 'TRIGLYCERID' && m.st === 'warning_high')).toBe(true);
     });
+
+    it('preserves distinct clinical tests and incompatible units instead of overwriting onto the same metric slot', () => {
+      const cleaned = cleanEventMetrics([
+        {
+          name: 'Thời gian thromboplastin từng phần hoạt hóa APTT',
+          standardKey: 'APTT',
+          value: 28.1,
+          unit: 'giây (s)',
+          refRange: '26.0 - 36.0',
+        },
+        {
+          name: 'Tỷ lệ APTT bệnh/ APTT chứng',
+          standardKey: 'APTT_ALT_TY_LE_APTT_BENH_APTT_CHU',
+          value: 0.95,
+          unit: '',
+          refRange: '0.8 - 1.2',
+        },
+        {
+          name: 'Glucose lúc đói',
+          standardKey: 'GLUCOSE',
+          value: 5.2,
+          unit: 'mmol/L',
+        },
+        {
+          name: 'Glucose niệu / Serum test khác biệt',
+          standardKey: 'GLUCOSE',
+          value: 9.8,
+          unit: '%',
+        },
+      ]);
+
+      expect(cleaned.some((m) => m.standardKey === 'APTT' && m.value === 28.1)).toBe(true);
+      expect(cleaned.some((m) => m.standardKey === 'APTT_RATIO' && m.value === 0.95)).toBe(true);
+      expect(cleaned.filter((m) => m.name.toLowerCase().includes('glucose'))).toHaveLength(2);
+    });
   });
 });

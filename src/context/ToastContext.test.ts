@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ToastProvider,
+  isDriveAuthExpiredNotice,
   isDuplicateInlineError,
   isOfflineToastMessage,
   isUpstreamQuotaOrTransientNotice,
@@ -66,6 +67,21 @@ describe('Toast notification suppression & log redirection', () => {
       'Failed to get document because the client is offline.',
       { type: 'error' },
     );
+  });
+
+  it('routes Google Drive session expiration prompts to drive_auth_notice warnings', () => {
+    const logSpy = vi.spyOn(digitizationLogger, 'log').mockImplementation(() => {});
+
+    const expiredMsg = 'Phiên Google Drive đã hết hạn. Hãy bấm "Cấp quyền Drive" để tiếp tục.';
+    const rejectedMsg = 'Google Drive từ chối phiên hiện tại. Hãy đăng nhập lại để cấp quyền Drive.';
+    expect(isDriveAuthExpiredNotice(expiredMsg)).toBe(true);
+    expect(isDriveAuthExpiredNotice(rejectedMsg)).toBe(true);
+
+    recordToastToLog(expiredMsg, 'info');
+    recordToastToLog(rejectedMsg, 'error');
+
+    expect(logSpy).toHaveBeenNthCalledWith(1, 'warn', 'drive_auth_notice', expiredMsg, { type: 'info' });
+    expect(logSpy).toHaveBeenNthCalledWith(2, 'warn', 'drive_auth_notice', rejectedMsg, { type: 'error' });
   });
 
   it('routes upstream 429/503/504 quota notices to info logs instead of error logs', () => {

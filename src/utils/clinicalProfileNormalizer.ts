@@ -6,6 +6,7 @@ import type {
   ImagingResult,
 } from '../types';
 import {
+  areDistinctClinicalTests,
   cleanAndDeduplicateDiagnoses,
   cleanAndDeduplicateMedications,
   deduplicateAdviceText,
@@ -18,7 +19,9 @@ import {
   getHealthMetricStandardKey,
 } from './healthMetricService';
 import {
+  areCompatibleMetricUnits,
   isKnownCanonicalMetricKey,
+  normalizeMetricUnitToken,
   sanitizeMetricCrossColumnLeak,
   standardizeMetricKey,
 } from './healthRecordService';
@@ -267,7 +270,7 @@ export function alignStatusAndAttentionWithRefRange(
   }
 
   return {
-    status: metric.status || 'normal',
+    status: metric.status || undefined,
     needsAttention: Boolean(metric.needsAttention),
   };
 }
@@ -301,13 +304,42 @@ export function cleanEventMetrics(
     const normalizedItem: HealthMetric = {
       ...sanitized,
       standardKey: stdKey,
-      status,
+      ...(status ? { status } : {}),
       needsAttention,
     };
 
-    const existing = metricMap.get(stdKey);
+    let targetKey = stdKey;
+    let existing = metricMap.get(targetKey);
+    if (existing) {
+      const isDistinct = areDistinctClinicalTests(existing, normalizedItem);
+      const unitsCompatible = areCompatibleMetricUnits(
+        stdKey,
+        existing.unit || '',
+        normalizedItem.unit || '',
+      );
+      if (isDistinct || !unitsCompatible) {
+        const unitToken = (normalizeMetricUnitToken(normalizedItem.unit || '') || 'ALT')
+          .toUpperCase()
+          .replace(/%/g, 'PCT')
+          .replace(/[^A-Z0-9#]+/g, '_')
+          .replace(/^_+|_+$/g, '');
+        const safeSuffix = isDistinct
+          ? removeVietnameseAccents(normalizedItem.name)
+              .toUpperCase()
+              .replace(/[^A-Z0-9]+/g, '_')
+              .replace(/^_+|_+$/g, '')
+              .slice(0, 24)
+          : '';
+        targetKey = safeSuffix ? `${stdKey}_${unitToken || 'ALT'}_${safeSuffix}` : `${stdKey}_${unitToken || 'ALT'}`;
+        existing = metricMap.get(targetKey);
+      }
+    }
+
     if (!existing) {
-      metricMap.set(stdKey, normalizedItem);
+      metricMap.set(targetKey, {
+        ...normalizedItem,
+        ...(targetKey !== stdKey ? { standardKey: targetKey } : {}),
+      });
     } else {
       // Ưu tiên bản có refRange, giá trị rõ ràng hơn hoặc tên cụ thể hơn
       const hasBetterRef = !existing.refRange && Boolean(normalizedItem.refRange);
@@ -318,8 +350,9 @@ export function cleanEventMetrics(
       const base = preferIncoming ? normalizedItem : existing;
       const other = preferIncoming ? existing : normalizedItem;
 
-      metricMap.set(stdKey, {
+      metricMap.set(targetKey, {
         ...base,
+        standardKey: existing.standardKey || base.standardKey,
         refRange: base.refRange || other.refRange,
         needsReview: Boolean(base.needsReview || other.needsReview),
         ...(base.reviewNote || other.reviewNote

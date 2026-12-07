@@ -22,9 +22,16 @@ const CORE_INDICATOR_KEYWORDS = [
   'ACID_URIC', 'URIC_ACID', 'URIC',
   'TSH', 'FT4', 'FT3',
   'CHOLESTEROL', 'TRIGLYCERID', 'TRIGLYCERIDE', 'HDL_C', 'HDL', 'LDL_C', 'LDL', 'NON_HDL_C',
-  'AST', 'ALT', 'GGT', 'SGOT', 'SGPT',
-  'WBC', 'RBC', 'HGB', 'PLT',
+  'AST', 'ALT', 'GGT', 'SGOT', 'SGPT', 'ALP',
+  'BILIRUBIN', 'ALBUMIN', 'PROTEIN_TOTAL',
+  'WBC', 'RBC', 'HGB', 'PLT', 'RETIC',
   'BLOOD_GROUP', 'RH_FACTOR', 'ABO', 'RHESUS', 'NHOM_MAU',
+  'HBSAG', 'HBSAB', 'HCV_AB', 'ANTI_HCV', 'HIV',
+  'AFP', 'CEA', 'CA_125', 'CA_15_3', 'CA_19_9', 'CA_72_4', 'CYFRA', 'PSA',
+  'FERRITIN', 'IRON', 'CRP', 'PROCALCITONIN', 'IPTH',
+  'URINE_PRO', 'MICROALBUMIN', 'ACR_URINE',
+  'PT_COAG', 'APTT', 'APTT_RATIO', 'INR',
+  'NA', 'K', 'CL', 'CALCIUM', 'CA_ION',
 ];
 
 function isCoreIndicator(key: string, name: string): boolean {
@@ -343,7 +350,7 @@ export function prepareDataForDeepDive(member: any, profile: any) {
             ? rangeStatus
             : isAbnormal
               ? 'abnormal'
-              : 'normal';
+              : 'unknown';
         const isCore = isCoreIndicator(standardKey, cleanName);
 
         // Trong 3 năm gần nhất: giữ toàn bộ chỉ số đã khử trùng; trước 3 năm: giữ toàn bộ chỉ số bất thường thực sự và chỉ số cốt lõi
@@ -385,7 +392,7 @@ export function prepareDataForDeepDive(member: any, profile: any) {
       .filter((img): img is NonNullable<typeof img> => img !== null);
 
     const meds = distilled.medications
-      .slice(0, inFocus3Y ? 25 : 12)
+      .slice(0, inFocus3Y ? 40 : 20)
       .map((med) => ({
         n: med.name.trim(),
         ...(med.dosage ? { dos: String(med.dosage).trim() } : {}),
@@ -417,10 +424,10 @@ export function prepareDataForDeepDive(member: any, profile: any) {
             ? { dept: String(evt.hospitalization.department).trim() }
             : {}),
           ...(evt.hospitalization.treatmentSummary
-            ? { summary: String(evt.hospitalization.treatmentSummary).trim().slice(0, 600) }
+            ? { summary: String(evt.hospitalization.treatmentSummary).trim().slice(0, 1500) }
             : {}),
           ...(evt.hospitalization.surgicalNotes
-            ? { surgery: String(evt.hospitalization.surgicalNotes).trim().slice(0, 600) }
+            ? { surgery: String(evt.hospitalization.surgicalNotes).trim().slice(0, 1500) }
             : {}),
         }
       : undefined;
@@ -428,7 +435,7 @@ export function prepareDataForDeepDive(member: any, profile: any) {
     const extractedData: Record<string, JsonValue> | undefined =
       distillMedicalExtractedDataForDeepDive(
         evt,
-        [...distilled.diagnoses, distilled.advice || ''].filter(Boolean).join(' '),
+        distilled.advice || '',
       );
 
     const physicalExam = evt.physicalExam;
@@ -484,10 +491,10 @@ export function prepareDataForDeepDive(member: any, profile: any) {
         ? { ageYearsAtEvent: calculateAgeAtDate(birthDate, evt.date || evt.recordedAt) }
         : {}),
       facility: distilled.facility || evt.facility,
-      diag: distilled.diagnoses.slice(0, 20),
+      diag: distilled.diagnoses.slice(0, 40),
       ...(meds.length > 0 ? { meds } : {}),
-      ...(metrics.length > 0 ? { metrics: metrics.slice(0, inFocus3Y ? 120 : 60) } : {}),
-      ...(imagingResults.length > 0 ? { img: imagingResults.slice(0, 20) } : {}),
+      ...(metrics.length > 0 ? { metrics: metrics.slice(0, inFocus3Y ? 200 : 100) } : {}),
+      ...(imagingResults.length > 0 ? { img: imagingResults.slice(0, 30) } : {}),
       ...(vacc.length > 0 ? { vacc } : {}),
       ...(hosp && Object.keys(hosp).length > 0 ? { hosp } : {}),
       ...(extractedData && Object.keys(extractedData).length > 0 ? { ext: extractedData } : {}),
@@ -536,7 +543,7 @@ export function prepareDataForDeepDive(member: any, profile: any) {
   const reviewAlerts = sortedEvents
     .filter((evt) => Boolean(evt.needsReview && evt.reviewNote))
     .map((evt) => `${evt.date || 'N/A'} (${evt.title}): ${evt.reviewNote}`)
-    .slice(0, 10);
+    .slice(0, 25);
 
   return {
     p: {
@@ -575,7 +582,7 @@ export function prepareDataForDeepDive(member: any, profile: any) {
           summary: {
             latestEventDate: normalizedProfile.summary.latestEventDate,
             latestDiagnoses: Array.isArray(normalizedProfile.summary.latestDiagnoses)
-              ? normalizedProfile.summary.latestDiagnoses.slice(0, 15)
+              ? normalizedProfile.summary.latestDiagnoses.slice(0, 30)
               : [],
             ...(normalizedProfile.summary.bloodType ? { bloodType: normalizedProfile.summary.bloodType } : {}),
             nextFollowUp: normalizedProfile.summary.nextFollowUp,
