@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { FamilyMember, HealthProfile } from '../types';
 import { prepareDataForDeepDive, prepareNarrativeSummaryInput } from './deepDiveDataPrep';
+import { buildMedicationKey } from './medicationReminderService';
 
 const femaleMember: FamilyMember = {
   id: 'm-female',
@@ -315,5 +316,152 @@ describe('prepareDataForDeepDive', () => {
     const prepared = prepareDataForDeepDive(femaleMember, profile);
     expect(prepared.summary?.latestDiagnoses).not.toContain('Chẩn đoán cũ không còn mới nhất');
     expect(prepared.summary?.latestDiagnoses).toHaveLength(1);
+  });
+
+  it('adds explicit personal-context gaps, tracked current medications, ages, and merges complementary same-day records', () => {
+    const today = new Date().toISOString().slice(0, 10);
+    const prescriptionId = 'rx-today';
+    const profile: HealthProfile = {
+      schemaVersion: 2,
+      member: femaleMember,
+      timeline: [
+        {
+          id: 'lab-today',
+          sourceFileId: 'lab-file',
+          sourceFileName: 'lab.pdf',
+          type: 'test_result',
+          title: 'Xét nghiệm và theo dõi tại nhà',
+          date: today,
+          facility: 'Phòng khám Gia đình',
+          doctorName: 'BS. Nguyễn Văn A',
+          diagnoses: [],
+          medications: [],
+          metrics: [{ name: 'Huyết áp tự đo', value: '125/80', unit: 'mmHg' }],
+          recordedAt: `${today}T08:00:00.000Z`,
+        },
+        {
+          id: prescriptionId,
+          sourceFileId: 'rx-file',
+          sourceFileName: 'prescription.pdf',
+          type: 'prescription',
+          title: 'Đơn thuốc',
+          date: today,
+          facility: 'Phòng khám Gia đình',
+          doctorName: 'BS. Nguyễn Văn A',
+          diagnoses: ['Tình trạng cần theo dõi'],
+          medications: [{
+            name: 'Losartan 50mg',
+            dosage: '50mg',
+            frequency: '1 lần/ngày',
+            timing: 'Buổi sáng',
+            instructions: 'Uống sau ăn',
+          }],
+          metrics: [],
+          extractedData: {
+            allergies: 'Chưa rõ, cần xác nhận',
+            familyHistory: 'Có ghi nhận trong hồ sơ',
+            lifestyle: 'Đi bộ thường xuyên',
+            currentSymptoms: 'Không ghi nhận triệu chứng hiện tại',
+          },
+          recordedAt: `${today}T08:10:00.000Z`,
+        },
+      ],
+      sources: [],
+      medicationOverrides: {
+        [buildMedicationKey(prescriptionId, 'Losartan 50mg')]: {
+          medicationKey: buildMedicationKey(prescriptionId, 'Losartan 50mg'),
+          isMaintenance: true,
+          startDate: today,
+          updatedAt: `${today}T08:00:00.000Z`,
+        },
+      },
+      summary: { latestDiagnoses: [], latestMetrics: {} },
+      createdAt: `${today}T00:00:00.000Z`,
+      updatedAt: `${today}T08:10:00.000Z`,
+    };
+
+    const prepared = prepareDataForDeepDive(femaleMember, profile);
+
+    expect(prepared.totalEvents).toBe(2);
+    expect(prepared.preparedEvents).toBe(1);
+    expect(prepared.episodeConsolidation?.mergedRecords).toBe(1);
+    expect(prepared.tm).toHaveLength(1);
+    expect(prepared.tm[0].diag).toContain('Tình trạng cần theo dõi');
+    expect(prepared.tm[0].ageYearsAtEvent).toBeGreaterThan(0);
+    expect(prepared.currentMedicationContext.activeAccordingToAppSchedule).toEqual([
+      expect.objectContaining({
+        name: 'Losartan 50mg',
+        startDate: today,
+        recordedIndication: ['Tình trạng cần theo dõi'],
+        maintenance: true,
+        actualUseConfirmedToday: false,
+      }),
+    ]);
+    expect(prepared.personalContext.allergies).toMatchObject({
+      status: 'recorded',
+      entries: [expect.objectContaining({ value: 'Chưa rõ, cần xác nhận' })],
+    });
+    expect(prepared.personalContext.familyHistory.status).toBe('recorded');
+    expect(prepared.personalContext.lifestyle.status).toBe('recorded');
+    expect(prepared.personalContext.currentSymptoms.status).toBe('recorded');
+    expect(prepared.personalContext.homeMonitoring.entries).toEqual([
+      expect.objectContaining({ label: 'Huyết áp tự đo', date: today }),
+    ]);
+  });
+
+  it('marks personal context as not recorded rather than interpreting missing data as negative', () => {
+    const profile: HealthProfile = {
+      schemaVersion: 2,
+      member: femaleMember,
+      timeline: [],
+      sources: [],
+      summary: { latestDiagnoses: [], latestMetrics: {} },
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    };
+
+    const prepared = prepareDataForDeepDive(femaleMember, profile);
+
+    expect(prepared.personalContext.allergies).toEqual({ status: 'not_recorded', entries: [] });
+    expect(prepared.currentMedicationContext.status).toBe('not_recorded');
+    expect(prepared.currentMedicationContext.activeAccordingToAppSchedule).toEqual([]);
+  });
+
+  it('keeps repeated home measurements on separate dates and does not treat historical symptoms as current', () => {
+    const makeEvent = (id: string, date: string) => ({
+      id,
+      sourceFileId: `${id}-file`,
+      sourceFileName: `${id}.pdf`,
+      type: 'other' as const,
+      title: 'Theo dõi tại nhà',
+      date,
+      facility: '',
+      diagnoses: [],
+      medications: [],
+      metrics: [],
+      notes: 'Tự theo dõi tại nhà: Huyết áp 120/80 mmHg',
+      extractedData: { symptoms: 'Đau đầu' },
+      recordedAt: `${date}T08:00:00.000Z`,
+    });
+    const profile: HealthProfile = {
+      schemaVersion: 2,
+      member: femaleMember,
+      timeline: [
+        makeEvent('home-1', '2026-01-10'),
+        makeEvent('home-2', '2026-01-12'),
+      ],
+      sources: [],
+      summary: { latestDiagnoses: [], latestMetrics: {} },
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-12T08:00:00.000Z',
+    };
+
+    const prepared = prepareDataForDeepDive(femaleMember, profile);
+
+    expect(prepared.personalContext.homeMonitoring.entries.map((entry) => entry.date)).toEqual([
+      '2026-01-10',
+      '2026-01-12',
+    ]);
+    expect(prepared.personalContext.currentSymptoms.status).toBe('not_recorded');
   });
 });

@@ -158,10 +158,29 @@ export function AiDeepAnalysisCard({
   const velocityTrends = analysis?.velocityTrends || [];
   const chronicSurveillance = analysis?.chronicSurveillance || [];
   const roadmap = analysis?.roadmap;
+  const medicationReview = analysis?.medicationReview;
+  const followUpQuestions = analysis?.followUpQuestions || [];
+  const surgeries = medicalHistory?.surgeries || [];
+  const chronicConditions = medicalHistory?.chronicConditions || [];
   const criticalCorrelations = crossCorrelations.filter((item) => item.severity === 'critical');
   const criticalAlerts = Array.from(
     new Set([...(roadmap?.criticalAlerts || []), ...(aiAnalysis?.criticalAlerts || [])]),
   );
+  const riskLevel = analysis?.riskLevel || (
+    healthScore === undefined ? undefined :
+      healthScore >= 80 ? 'low' :
+        healthScore >= 60 ? 'moderate' :
+          healthScore >= 40 ? 'high' : 'very_high'
+  );
+  const riskLevelLabel = riskLevel === 'low'
+    ? 'Thấp'
+    : riskLevel === 'moderate'
+      ? 'Trung bình'
+      : riskLevel === 'high'
+        ? 'Cao'
+        : riskLevel === 'very_high'
+          ? 'Rất cao'
+          : undefined;
 
   const scoreColor =
     healthScore === undefined ? 'text-slate-500 bg-slate-50 border-slate-200' :
@@ -196,6 +215,9 @@ export function AiDeepAnalysisCard({
             <p className="text-[10.5px] text-slate-500 truncate mt-0.5">
               Cập nhật: {formattedDate}{modelLabel ? ` (${modelLabel})` : ''}
             </p>
+            <p className="text-[10px] text-slate-500">
+              Điểm tham khảo của ứng dụng, không phải thang điểm y khoa đã thẩm định.
+            </p>
           </div>
         </div>
 
@@ -218,6 +240,48 @@ export function AiDeepAnalysisCard({
           )}
         </div>
       </div>
+
+      {riskLevelLabel && (
+        <div className="flex flex-wrap items-center gap-2 text-[11px]">
+          <span className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 font-bold text-slate-700">
+            Mức nguy cơ tham khảo: {riskLevelLabel}
+          </span>
+          {analysis?.scoreBreakdown && (
+            <details className="group min-w-0 flex-1 rounded-xl border border-slate-200 bg-white">
+              <summary className="cursor-pointer list-none px-3 py-2 font-semibold text-slate-700 hover:bg-slate-50 [&::-webkit-details-marker]:hidden">
+                Căn cứ điểm số · 3 trụ cột
+              </summary>
+              <div className="grid gap-2 border-t border-slate-100 p-2.5 sm:grid-cols-3">
+                {([
+                  ['clinicalData', 'Chỉ số & sinh tồn', 40],
+                  ['diseaseBurden', 'Bệnh lý & tổn thương', 35],
+                  ['trajectoryAndPrevention', 'Diễn tiến & dự phòng', 25],
+                ] as const).map(([key, label, maxScore]) => {
+                  const pillar = analysis.scoreBreakdown?.[key];
+                  if (!pillar) return null;
+                  const evidenceLabel = pillar.evidenceLevel === 'sufficient'
+                    ? 'Đủ dữ liệu'
+                    : pillar.evidenceLevel === 'limited'
+                      ? 'Dữ liệu hạn chế'
+                      : 'Chưa đủ dữ liệu';
+                  return (
+                    <div key={key} className="rounded-lg border border-slate-200 bg-slate-50 p-2.5">
+                      <div className="flex items-start justify-between gap-2">
+                        <span className="font-bold text-slate-800">{label}</span>
+                        <span className="shrink-0 font-extrabold text-emerald-800">
+                          {pillar.score}/{maxScore}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-[10px] font-semibold text-slate-500">{evidenceLabel}</p>
+                      <p className="mt-1 text-slate-700">{pillar.rationale}</p>
+                    </div>
+                  );
+                })}
+              </div>
+            </details>
+          )}
+        </div>
+      )}
 
       {/* Overall Medical Assessment */}
       <div className="p-3 sm:p-4 rounded-xl bg-gradient-to-r from-emerald-50/80 to-teal-50/60 border border-emerald-200/60 shadow-2xs space-y-1.5">
@@ -248,6 +312,46 @@ export function AiDeepAnalysisCard({
             ))}
           </div>
         </div>
+      )}
+
+      {/* Medication Review */}
+      {analysis && (
+        <details className="group rounded-xl border border-slate-200/90 bg-white shadow-2xs overflow-hidden">
+          <summary className="flex cursor-pointer list-none items-center gap-2 p-3 text-xs font-extrabold text-slate-900 hover:bg-slate-50 [&::-webkit-details-marker]:hidden">
+            <Activity className="h-4 w-4 shrink-0 text-indigo-600" />
+            <span className="min-w-0 flex-1">Thuốc đang dùng & lưu ý</span>
+            <span className="text-[10px] font-semibold text-slate-500 group-open:hidden">Xem</span>
+            <span className="hidden text-[10px] font-semibold text-slate-500 group-open:inline">Thu gọn</span>
+          </summary>
+          <div className="space-y-1.5 border-t border-slate-100 bg-slate-50/30 p-3 text-xs">
+            {medicationReview?.status === 'latest_prescription_only' && (
+              <p className="font-semibold text-amber-800">
+                Chỉ có đơn thuốc gần nhất trong hồ sơ; chưa xác nhận thuốc còn đang dùng.
+              </p>
+            )}
+            {medicationReview?.regimen.map((item, index) => (
+              <AnalysisBullet key={`regimen-${index}`} label="Phác đồ ghi nhận">{item}</AnalysisBullet>
+            ))}
+            {medicationReview?.notes.map((item, index) => (
+              <AnalysisBullet key={`note-${index}`} label="Lưu ý">{item}</AnalysisBullet>
+            ))}
+            {medicationReview?.status === 'not_recorded' ? (
+              <p className="text-slate-500">
+                Hồ sơ chưa ghi nhận thuốc đang được theo dõi; điều này không xác nhận rằng người bệnh không dùng thuốc.
+              </p>
+            ) : !medicationReview ? (
+              <p className="text-slate-500">
+                Kết quả phân tích cũ chưa có mục rà soát thuốc.
+              </p>
+            ) : medicationReview.regimen.length === 0 && medicationReview.notes.length === 0 ? (
+              <p className="text-slate-500">
+                Chưa có phác đồ hoặc lưu ý thuốc cần hiển thị trong kết quả này.
+              </p>
+            ) : (
+              null
+            )}
+          </div>
+        </details>
       )}
 
       {/* 4 LAYERS GRID */}
@@ -343,7 +447,7 @@ export function AiDeepAnalysisCard({
       )}
 
       {/* LAYER 3: Chronic Disease Surveillance */}
-      {(chronicSurveillance.length > 0 || (medicalHistory && (medicalHistory.chronicConditions.length > 0 || medicalHistory.surgeries.length > 0))) && (
+      {(chronicSurveillance.length > 0 || chronicConditions.length > 0 || surgeries.length > 0) && (
         <details className="group rounded-xl border border-slate-200/90 bg-white shadow-2xs overflow-hidden">
           <summary className="flex cursor-pointer list-none items-center gap-2 p-3 sm:px-4 sm:py-3 text-xs font-extrabold text-slate-900 hover:bg-slate-50 transition-colors [&::-webkit-details-marker]:hidden">
             <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
@@ -354,14 +458,14 @@ export function AiDeepAnalysisCard({
           <div className="space-y-3 border-t border-slate-100 p-2.5 sm:p-4 bg-slate-50/30">
 
           {/* Display surgeries / fixed baseline conditions if available */}
-          {medicalHistory && (medicalHistory.surgeries.length > 0 || medicalHistory.chronicConditions.length > 0) && (
+          {(surgeries.length > 0 || chronicConditions.length > 0) && (
             <div className="flex flex-wrap gap-1.5 text-xs">
-              {medicalHistory.surgeries.map((s, i) => (
+              {surgeries.map((s, i) => (
                 <span key={i} className="px-2.5 py-1 rounded-lg bg-purple-50 border border-purple-200 text-purple-900 font-medium">
                   ✂️ Phẫu thuật: <strong>{s.procedure}</strong> ({s.year || 'Đã ghi nhận'})
                 </span>
               ))}
-              {medicalHistory.chronicConditions.map((c, i) => (
+              {chronicConditions.map((c, i) => (
                 <span key={i} className="px-2.5 py-1 rounded-lg bg-teal-50 border border-teal-200 text-teal-900 font-medium">
                   🩺 Mạn/nang: <strong>{c.condition}</strong>
                 </span>
@@ -375,7 +479,13 @@ export function AiDeepAnalysisCard({
                 <div className="flex items-center justify-between gap-1 flex-wrap">
                   <span className="font-extrabold text-slate-900">{item.conditionName}</span>
                   <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-bold text-[9.5px]">
-                    🟢 {item.status === 'stable_benign' ? 'Ổn định' : 'Theo dõi định kỳ'}
+                    {item.status === 'stable_benign'
+                      ? 'Ổn định'
+                      : item.status === 'progressing'
+                        ? 'Có dấu hiệu tiến triển'
+                        : item.status === 'resolved'
+                          ? 'Đã giải quyết'
+                          : 'Theo dõi định kỳ'}
                   </span>
                 </div>
                 <div className="space-y-1 text-slate-800">
@@ -400,6 +510,24 @@ export function AiDeepAnalysisCard({
           </summary>
           <div className="space-y-3 border-t border-slate-100 p-2.5 sm:p-4 bg-slate-50/30">
 
+          {roadmap.shortTermActions && roadmap.shortTermActions.length > 0 && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50/80 p-3 text-xs space-y-1.5">
+              <span className="font-bold text-amber-950">Lưu ý ngắn hạn</span>
+              {roadmap.shortTermActions.map((action, index) => (
+                <AnalysisBullet key={index} label="Việc cần làm">{action}</AnalysisBullet>
+              ))}
+            </div>
+          )}
+
+          {roadmap.routineFollowUps && roadmap.routineFollowUps.length > 0 && (
+            <div className="rounded-xl border border-slate-200 bg-white p-3 text-xs space-y-1.5">
+              <span className="font-bold text-slate-900">Theo dõi và đối chiếu định kỳ</span>
+              {roadmap.routineFollowUps.map((followUp, index) => (
+                <AnalysisBullet key={index} label="Theo dõi">{followUp}</AnalysisBullet>
+              ))}
+            </div>
+          )}
+
           {/* Specialist Referrals */}
           {roadmap.specialistReferrals && roadmap.specialistReferrals.length > 0 && (
             <div className="p-3 rounded-xl bg-white border border-slate-200 text-xs space-y-2 shadow-2xs">
@@ -420,6 +548,15 @@ export function AiDeepAnalysisCard({
                   </div>
                 ))}
               </div>
+            </div>
+          )}
+
+          {followUpQuestions.length > 0 && (
+            <div className="rounded-xl border border-blue-200 bg-blue-50/70 p-3 text-xs space-y-1.5">
+              <h5 className="font-extrabold text-blue-950">Câu hỏi cập nhật lần theo dõi sau</h5>
+              {followUpQuestions.map((question, index) => (
+                <AnalysisBullet key={index} label={`${index + 1}`}>{question}</AnalysisBullet>
+              ))}
             </div>
           )}
 

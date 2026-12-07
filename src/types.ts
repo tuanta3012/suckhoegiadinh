@@ -312,6 +312,8 @@ export interface ChronicDiseaseSurveillanceItem {
 
 export interface ActionableHealthRoadmap {
   criticalAlerts: string[];
+  shortTermActions?: string[];
+  routineFollowUps?: string[];
   specialistReferrals: Array<{
     specialty: string;
     reason: string;
@@ -323,14 +325,40 @@ export interface ActionableHealthRoadmap {
   };
 }
 
+export type HealthRiskLevel = 'low' | 'moderate' | 'high' | 'very_high';
+
+export type HealthScoreEvidenceLevel = 'sufficient' | 'limited' | 'insufficient';
+
+export interface HealthScorePillar {
+  score: number;
+  evidenceLevel: HealthScoreEvidenceLevel;
+  rationale: string;
+}
+
+export interface HealthScoreBreakdown {
+  clinicalData: HealthScorePillar;
+  diseaseBurden: HealthScorePillar;
+  trajectoryAndPrevention: HealthScorePillar;
+}
+
+export interface AiMedicationReview {
+  status: 'tracked_active' | 'latest_prescription_only' | 'not_recorded';
+  regimen: string[];
+  notes: string[];
+}
+
 export interface AiDeepAnalysisResult {
   analyzedAt: string;
   modelUsed?: string;
   healthScore: number;
+  riskLevel?: HealthRiskLevel;
+  scoreBreakdown?: HealthScoreBreakdown;
   overallAssessment: string;
   crossCorrelations: CrossParameterCorrelation[];
   velocityTrends: VelocityTrendItem[];
   chronicSurveillance: ChronicDiseaseSurveillanceItem[];
+  medicationReview?: AiMedicationReview;
+  followUpQuestions?: string[];
   roadmap: ActionableHealthRoadmap;
 }
 

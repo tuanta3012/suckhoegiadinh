@@ -374,6 +374,40 @@ export const COMPREHENSIVE_ANALYSIS_RESPONSE_SCHEMA = {
   properties: {
     analyzedAt: { type: Type.STRING },
     healthScore: { type: Type.NUMBER },
+    riskLevel: { type: Type.STRING, enum: ['low', 'moderate', 'high', 'very_high'] },
+    scoreBreakdown: {
+      type: Type.OBJECT,
+      properties: {
+        clinicalData: {
+          type: Type.OBJECT,
+          properties: {
+            score: { type: Type.NUMBER },
+            evidenceLevel: { type: Type.STRING, enum: ['sufficient', 'limited', 'insufficient'] },
+            rationale: { type: Type.STRING },
+          },
+          required: ['score', 'evidenceLevel', 'rationale'],
+        },
+        diseaseBurden: {
+          type: Type.OBJECT,
+          properties: {
+            score: { type: Type.NUMBER },
+            evidenceLevel: { type: Type.STRING, enum: ['sufficient', 'limited', 'insufficient'] },
+            rationale: { type: Type.STRING },
+          },
+          required: ['score', 'evidenceLevel', 'rationale'],
+        },
+        trajectoryAndPrevention: {
+          type: Type.OBJECT,
+          properties: {
+            score: { type: Type.NUMBER },
+            evidenceLevel: { type: Type.STRING, enum: ['sufficient', 'limited', 'insufficient'] },
+            rationale: { type: Type.STRING },
+          },
+          required: ['score', 'evidenceLevel', 'rationale'],
+        },
+      },
+      required: ['clinicalData', 'diseaseBurden', 'trajectoryAndPrevention'],
+    },
     overallAssessment: { type: Type.STRING },
     crossCorrelations: {
       type: Type.ARRAY,
@@ -417,6 +451,8 @@ export const COMPREHENSIVE_ANALYSIS_RESPONSE_SCHEMA = {
       type: Type.OBJECT,
       properties: {
         criticalAlerts: { type: Type.ARRAY, items: { type: Type.STRING } },
+        shortTermActions: { type: Type.ARRAY, items: { type: Type.STRING } },
+        routineFollowUps: { type: Type.ARRAY, items: { type: Type.STRING } },
         specialistReferrals: {
           type: Type.ARRAY,
           items: {
@@ -438,10 +474,37 @@ export const COMPREHENSIVE_ANALYSIS_RESPONSE_SCHEMA = {
           required: ['next3Months', 'next6Months', 'next12Months'],
         },
       },
-      required: ['criticalAlerts', 'specialistReferrals', 'timeBoundPlan'],
+      required: [
+        'criticalAlerts',
+        'shortTermActions',
+        'routineFollowUps',
+        'specialistReferrals',
+        'timeBoundPlan',
+      ],
     },
+    medicationReview: {
+      type: Type.OBJECT,
+      properties: {
+        status: { type: Type.STRING, enum: ['tracked_active', 'latest_prescription_only', 'not_recorded'] },
+        regimen: { type: Type.ARRAY, items: { type: Type.STRING } },
+        notes: { type: Type.ARRAY, items: { type: Type.STRING } },
+      },
+      required: ['status', 'regimen', 'notes'],
+    },
+    followUpQuestions: { type: Type.ARRAY, items: { type: Type.STRING } },
   },
-  required: ['healthScore', 'overallAssessment', 'crossCorrelations', 'velocityTrends', 'chronicSurveillance', 'roadmap'],
+  required: [
+    'healthScore',
+    'riskLevel',
+    'scoreBreakdown',
+    'overallAssessment',
+    'crossCorrelations',
+    'velocityTrends',
+    'chronicSurveillance',
+    'medicationReview',
+    'followUpQuestions',
+    'roadmap',
+  ],
 };
 
 export function buildComprehensiveAnalysisPrompt(memberName: string, member: unknown, profile: unknown): string {
@@ -453,15 +516,21 @@ Nhiệm vụ: Phân tích 4 lớp y khoa chuyên sâu cho thành viên ${memberN
 
 DỮ LIỆU HỒ SƠ SỨC KHỎE (100% dòng thời gian đã cô đọng chống trùng lặp & chuẩn hóa lâm sàng):
 ${JSON.stringify(pruned, null, 2)}
-(Chú thích: p=patient, n=name, g=gender, b=birthDate, h=medicalHistory, totalEvents=tổng số mốc khám, period=toàn bộ khoảng thời gian hồ sơ, focusWindow=khung 3 năm gần nhất để phân tích chuyên sâu, inFocus3Y=mốc thuộc 3 năm gần nhất, cycles=chu kỳ kinh nguyệt gần nhất nếu có, summary.narrative=bản tóm tắt hồ sơ đã lưu gần nhất và narrativeUpdatedAt=thời điểm tạo bản tóm tắt (dùng làm ngữ cảnh tổng hợp, không thay thế dữ kiện chi tiết trong timeline), summary.clinicalPendingItems=các hạng mục lâm sàng đang chờ kết quả hoặc thiếu đối chiếu, dataReviewAlerts=cảnh báo dữ liệu sai lệch hành chính/sinh hiệu/đột biến đơn lẻ cần kiểm tra lại, tm=toàn bộ timeline theo thứ tự thời gian, d=date, t=title, diag=diagnoses đã khử trùng, meds=medications đã gộp trùng [dos=liều, freq=tần suất, dur=thời gian, inst=hướng dẫn], metrics=chỉ số đã quy đổi về 1 đơn vị chuẩn và 1 khoảng tham chiếu chính [st=normal/warning_high/warning_low/critical_high/critical_low/abnormal, val=value, ref=primaryRefRange, needsReview/reviewNote=cờ cần đối chiếu nếu có], img=kết quả hình ảnh đã gộp trùng giữ đủ finding+conclusion, ext=dữ liệu giải phẫu bệnh & chuyên môn đã lọc nhiễu hành chính, phys=physicalExam, bp=bloodPressure, resultExpected=ngày và hạng mục dự kiến trả kết quả (không phải lịch tái khám), hosp=hospitalization, vacc=vaccinations [target=phòng bệnh, lot=số lô], adv=advice, rec=recommendations, followUp=lịch tái khám)
+(Chú thích: p=patient, n=name, g=gender, b=birthDate, ageYearsNow/ageYearsAtEvent=tuổi tính từ ngày sinh nếu dữ liệu hợp lệ, h=medicalHistory, totalEvents=số mốc gốc, preparedEvents=số mốc sau gộp sự kiện cùng đợt an toàn, episodeConsolidation=số bản ghi đã gộp theo dấu hiệu trùng/lâm sàng bổ trợ, personalContext=các dữ liệu cá nhân được ghi rõ trong hồ sơ; status=not_recorded nghĩa là hồ sơ không ghi nhận chứ không có nghĩa là không có, currentMedicationContext.status=tracked_active (lịch ứng dụng đang theo dõi), latest_prescription_only (chỉ có đơn gần nhất, chưa xác nhận còn dùng) hoặc not_recorded; startDateBasis cho biết ngày bắt đầu theo lịch tường minh hay ngày của đơn, recordedIndication là chẩn đoán cùng sự kiện chứ chưa chắc chỉ định riêng thuốc, actualUseConfirmedToday chỉ phản ánh nhật ký đã đánh dấu hôm nay, không xác nhận tuân thủ đầy đủ, period=toàn bộ khoảng thời gian hồ sơ, focusWindow=khung 3 năm gần nhất để phân tích chuyên sâu, inFocus3Y=mốc thuộc 3 năm gần nhất, cycles=chu kỳ kinh nguyệt gần nhất nếu có, summary.narrative=bản tóm tắt hồ sơ đã lưu gần nhất và narrativeUpdatedAt=thời điểm tạo bản tóm tắt (dùng làm ngữ cảnh tổng hợp, không thay thế dữ kiện chi tiết trong timeline), summary.clinicalPendingItems=các hạng mục lâm sàng đang chờ kết quả hoặc thiếu đối chiếu, dataReviewAlerts=cảnh báo dữ liệu sai lệch hành chính/sinh hiệu/đột biến đơn lẻ cần kiểm tra lại, tm=toàn bộ timeline theo thứ tự thời gian, d=date, t=title, diag=diagnoses đã khử trùng, meds=medications đã gộp trùng [dos=liều, freq=tần suất, dur=thời gian, inst=hướng dẫn], metrics=chỉ số đã quy đổi về 1 đơn vị chuẩn và 1 khoảng tham chiếu chính [st=normal/warning_high/warning_low/critical_high/critical_low/abnormal, val=value, ref=primaryRefRange, needsReview/reviewNote=cờ cần đối chiếu nếu có], img=kết quả hình ảnh đã gộp trùng giữ đủ finding+conclusion, ext=dữ liệu giải phẫu bệnh & chuyên môn đã lọc nhiễu hành chính, phys=physicalExam, bp=bloodPressure, resultExpected=ngày và hạng mục dự kiến trả kết quả (không phải lịch tái khám), hosp=hospitalization, vacc=vaccinations [target=phòng bệnh, lot=số lô], adv=advice, rec=recommendations, followUp=lịch tái khám)
 
-YÊU CẦU PHÂN TÍCH (BẮT BUỘC):
-Trước khi tạo JSON, tự kiểm tra lần lượt: (1) dữ kiện nguồn và cờ cần rà soát; (2) các phép đo có cùng standardKey, đơn vị và phương pháp; (3) độ đầy đủ theo thời gian; (4) mức độ ưu tiên dựa trên bằng chứng. Không trình bày chuỗi suy luận nội bộ; chỉ trả kết luận ngắn gọn, có bằng chứng kiểm tra được.
-1. ĐÁNH GIÁ TỔNG QUAN & ĐIỂM SỨC KHỎE (overallAssessment, healthScore): Khái quát bức tranh tổng thể dựa trên 100% lịch sử khám chữa bệnh, sau đó đi sâu đánh giá thực trạng sức khỏe hiện tại dựa trên dữ liệu 3 năm gần nhất. healthScore chỉ là điểm tổng hợp tham khảo của ứng dụng, không phải thang điểm y khoa đã thẩm định hay tiên lượng; không chấm cao chỉ vì thiếu dữ liệu và không thay thế diễn giải mức độ chắc chắn.
-2. LỚP 1 - Tương quan chéo (crossCorrelations): Tập trung đối chiếu sâu các chỉ số xét nghiệm, hình ảnh, thể lực và thuốc điều trị trong 3 năm gần nhất, đặt trên nền tiền sử dài hạn; nếu thiếu dữ liệu, nêu rõ chưa đủ thông tin.
-3. LỚP 2 - Biến động lịch sử (velocityTrends): Tham chiếu nền cũ (nếu có) nhưng tập trung phân tích tốc độ tăng/giảm và độ ổn định của các chỉ số trong 3 năm gần nhất; chỉ kết luận xu hướng khi có từ 2 phép đo trở lên theo thời gian. Với các giá trị có "needsReview": true (như tăng vọt đơn lẻ hoặc sai lệch cân nặng), nêu rõ cần xác minh khả năng sai số đo/OCR trước khi kết luận bệnh lý.
-4. LỚP 3 - Giám sát mạn tính (chronicSurveillance): So sánh diễn tiến từ lúc khởi phát (nền lịch sử) đến tình trạng kiểm soát trong 3 năm gần nhất (khỏi, ổn định, cần giám sát hay tiến triển).
-5. LỚP 4 - Lộ trình hành động (roadmap): Không làm mất bất kỳ mục nào trong "summary.clinicalPendingItems" hoặc "dataReviewAlerts"; đặt vào mốc phù hợp dựa trên thời hạn ghi trong hồ sơ. Chỉ đưa vào "criticalAlerts" khi dữ kiện cho thấy cần xử trí khẩn/cấp thiết; mục chờ thường quy hoặc cần xác minh phải ghi đúng mức độ, không gắn nhãn nghiêm trọng. Chỉ đề xuất chuyên khoa khi có dữ kiện hồ sơ hỗ trợ; không biến gợi ý chung thành chỉ định của bác sĩ. Nếu nguồn không ghi thời hạn, không tự đặt ngày cụ thể; nêu rõ cần xác nhận với cơ sở y tế/bác sĩ.
+YÊU CẦU PHÂN TÍCH THEO PHONG CÁCH BÁC SĨ GIA ĐÌNH (BẮT BUỘC):
+Trước khi tạo JSON, đối chiếu dữ kiện nguồn, cờ cần rà soát, tính tương thích standardKey/đơn vị/phương pháp, độ đầy đủ theo thời gian và mức ưu tiên bằng chứng. Không xuất chuỗi suy luận nội bộ; chỉ đưa kết luận ngắn gọn có căn cứ.
+1. TỔNG QUAN & ĐIỂM THAM KHẢO: Dựa trên toàn bộ timeline và tiền sử, sau đó nêu riêng tình trạng gần đây. Điểm healthScore là heuristic tham khảo của ứng dụng, KHÔNG phải thang điểm y khoa được thẩm định, công cụ chẩn đoán hay tiên lượng.
+   - Chấm scoreBreakdown thành đúng 3 trụ cột: clinicalData tối đa 40 điểm (xét nghiệm/sinh hiệu theo khoảng tham chiếu có sẵn, độ lệch và số lượng bất thường, cờ needsReview); diseaseBurden tối đa 35 điểm (gánh nặng tình trạng đã ghi nhận, tổn thương thực thể và mức ổn định/tiến triển); trajectoryAndPrevention tối đa 25 điểm (xu hướng có đủ phép đo, liên tục theo dõi, lịch tái khám và mục chờ/đối chiếu). Dùng tuổi tại ngày sự kiện và giới tính chỉ khi khoảng tham chiếu tương ứng được ghi rõ/đáng tin cậy; không tự tạo ngưỡng tuổi.
+   - Dùng các dải điểm làm mốc nhất quán, không phải ngưỡng chẩn đoán: clinicalData 32–40 khi dữ liệu đại diện đủ và đa số ổn định; 20–31 khi có một/vài lệch hoặc cần rà soát; 0–19 khi nhiều lệch rõ/rất đáng lo đã được xác minh. diseaseBurden 28–35 khi hồ sơ đủ để cho thấy gánh nặng thấp/được kiểm soát; 17–27 khi có bệnh/tổn thương cần theo dõi; 0–16 khi tình trạng phức tạp, nguy cơ cao hoặc tiến triển. trajectoryAndPrevention 20–25 khi xu hướng ổn định/cải thiện và theo dõi phù hợp; 10–19 khi diễn tiến hỗn hợp hoặc có khoảng trống; 0–9 khi xu hướng xấu được xác nhận hoặc có việc quan trọng chưa xử lý. Chọn điểm trong dải theo mức độ và bằng chứng thực tế, không cộng/trừ máy móc cho từng dòng.
+   - Mỗi trụ cột phải có score nằm trong giới hạn tối đa, evidenceLevel (sufficient/limited/insufficient) và rationale nêu dữ kiện hoặc giới hạn. healthScore phải bằng tổng ba score. Không thưởng điểm tối đa khi thiếu dữ liệu; thiếu dữ liệu không đồng nghĩa bình thường và cũng không tự nó chứng minh nguy cơ cao. Khi chứng cứ không đủ, ghi evidenceLevel=insufficient và nêu rõ chưa thể xác nhận tình trạng; không coi việc không ghi bệnh là bằng chứng chắc chắn không có bệnh.
+   - Dải riskLevel phải khớp tổng điểm: 80–100 low; 60–79 moderate; 40–59 high; 0–39 very_high. Nếu có tình trạng nền phức tạp, tổn thương nguy cơ cao đang theo dõi hoặc nhiều bất thường đã xác minh đồng thời, không xếp tổng điểm vào dải low; nếu có diễn tiến xấu rõ/mất bù hoặc nhiều bất thường nghiêm trọng đã xác minh, không xếp vào dải low/moderate. Không để điểm cao mâu thuẫn với bằng chứng; không nâng mức nguy cơ chỉ từ một cờ chưa xác minh.
+2. LỚP 1 - TƯƠNG QUAN CHÉO: Đối chiếu xét nghiệm, hình ảnh, thể lực và thuốc trong 3 năm gần nhất trên nền lịch sử dài hạn; chỉ nêu liên hệ nhân-quả khi có chuỗi thời gian và dữ kiện hỗ trợ, nếu không thì gọi là tương quan/chưa đủ kết luận.
+3. LỚP 2 - BIẾN ĐỘNG: Tham chiếu nền cũ, tập trung 3 năm gần nhất; chỉ kết luận xu hướng khi có ít nhất 2 phép đo theo thời gian và cùng chỉ số, đơn vị, phương pháp tương thích. Với needsReview, ghi rõ cần xác minh khả năng sai số/OCR trước khi suy luận bệnh lý.
+4. LỚP 3 - GIÁM SÁT BỆNH/TỔN THƯƠNG: So sánh từ khi phát hiện với diễn tiến mới nhất; dùng trạng thái ổn định/theo dõi/tiến triển/đã giải quyết phù hợp bằng chứng. Không gán tình trạng mạn tính nếu hồ sơ không ghi nhận.
+5. THUỐC & PHÁC ĐỒ HIỆN HÀNH: Dùng currentMedicationContext.activeAccordingToAppSchedule như thuốc được lịch ứng dụng theo dõi đang hoạt động, không khẳng định người bệnh thực sự đã uống; đối chiếu với đơn gần nhất, ngày bắt đầu theo nguồn/lịch, liều/cách dùng và chẩn đoán cùng sự kiện (không mặc định là chỉ định riêng cho thuốc). Trong medicationReview.status phản ánh đúng trạng thái nguồn; regimen liệt kê thuốc hoạt động theo lịch với tên/liều/cách dùng/ngày bắt đầu/mục đích được ghi (hoặc nêu rõ chỉ có đơn gần nhất chưa xác nhận còn dùng); nếu không có thì regimen=[] và status=not_recorded. notes chỉ ghi tương tác tiềm ẩn/trùng hoạt chất hoặc nhóm khi nhận diện đủ chắc chắn; phân biệt thông tin đã ghi với lưu ý dược lý chung, nêu mức không chắc chắn khi tên/hoạt chất mơ hồ. Có thể nêu tác dụng phụ thường gặp hoặc dấu hiệu cần lưu ý nếu liên quan và đủ cơ sở; không tự ý yêu cầu ngừng/đổi thuốc, không bịa chỉ định hay tuân thủ.
+6. LỚP 4 - LỘ TRÌNH HÀNH ĐỘNG: Không bỏ bất kỳ mục nào trong summary.clinicalPendingItems hoặc dataReviewAlerts. Tách criticalAlerts (chỉ nguy cơ cần xử trí khẩn/cấp thiết dựa trên dữ kiện), shortTermActions (việc ngắn hạn có căn cứ, không tự đặt ngày), routineFollowUps (theo dõi/đối chiếu/kiểm tra định kỳ), specialistReferrals (chỉ khi có bằng chứng hỗ trợ) và timeBoundPlan (3/6/12 tháng chỉ khi hồ sơ có thời hạn phù hợp). Không biến việc thường quy thành khẩn cấp; không tạo thời hạn/chỉ định không có trong nguồn.
+7. CÂU HỎI CẬP NHẬT: Tạo 2–3 câu hỏi ngắn, cụ thể và không dẫn dắt để cập nhật triệu chứng, việc dùng thuốc/tác dụng phụ hoặc số đo tại nhà; ưu tiên chủ đề có dữ liệu hoặc khoảng trống liên quan. Không hỏi lặp/không cần thiết; nếu thiếu dữ liệu thì hỏi để xác nhận chứ không suy đoán.
 
 QUY TẮC BẢO TOÀN ĐỊNH LƯỢNG (BẮT BUỘC):
 - Đọc cả finding và conclusion của từng kết quả hình ảnh; không coi conclusion là phần thay thế finding.
@@ -490,6 +559,8 @@ export function normalizeComprehensiveAnalysisPayload(
     }
     return value.map((item) => item.trim());
   };
+  const optionalStringArray = (value: unknown, field: string): string[] | undefined =>
+    value === undefined ? undefined : requiredStringArray(value, field);
   const requiredObjectArray = (value: unknown, field: string): Record<string, unknown>[] => {
     if (!Array.isArray(value) || value.some((item) => !isRecord(item))) return invalid(field);
     return value as Record<string, unknown>[];
@@ -499,7 +570,57 @@ export function normalizeComprehensiveAnalysisPayload(
     return invalid('healthScore');
   }
   if (parsed.healthScore < 0 || parsed.healthScore > 100) return invalid('healthScore');
-  const healthScore = Math.min(100, Math.max(0, Math.round(parsed.healthScore)));
+  const suppliedHealthScore = Math.min(100, Math.max(0, Math.round(parsed.healthScore)));
+  const scorePillar = (
+    value: unknown,
+    field: string,
+    maxScore: number,
+  ) => {
+    if (!isRecord(value)) return invalid(`scoreBreakdown.${field}`);
+    if (typeof value.score !== 'number' || !Number.isFinite(value.score) || value.score < 0 || value.score > maxScore) {
+      return invalid(`scoreBreakdown.${field}.score`);
+    }
+    const evidenceLevel = requiredString(value.evidenceLevel, `scoreBreakdown.${field}.evidenceLevel`);
+    if (!['sufficient', 'limited', 'insufficient'].includes(evidenceLevel)) {
+      return invalid(`scoreBreakdown.${field}.evidenceLevel`);
+    }
+    return {
+      score: Math.round(value.score),
+      evidenceLevel: evidenceLevel as 'sufficient' | 'limited' | 'insufficient',
+      rationale: requiredString(value.rationale, `scoreBreakdown.${field}.rationale`),
+    };
+  };
+  const scoreBreakdown = parsed.scoreBreakdown === undefined
+    ? undefined
+    : (() => {
+        if (!isRecord(parsed.scoreBreakdown)) return invalid('scoreBreakdown');
+        return {
+          clinicalData: scorePillar(parsed.scoreBreakdown.clinicalData, 'clinicalData', 40),
+          diseaseBurden: scorePillar(parsed.scoreBreakdown.diseaseBurden, 'diseaseBurden', 35),
+          trajectoryAndPrevention: scorePillar(
+            parsed.scoreBreakdown.trajectoryAndPrevention,
+            'trajectoryAndPrevention',
+            25,
+          ),
+        };
+      })();
+  const healthScore = scoreBreakdown
+    ? scoreBreakdown.clinicalData.score +
+      scoreBreakdown.diseaseBurden.score +
+      scoreBreakdown.trajectoryAndPrevention.score
+    : suppliedHealthScore;
+  const getRiskLevel = (score: number) =>
+    score >= 80 ? 'low' as const :
+      score >= 60 ? 'moderate' as const :
+        score >= 40 ? 'high' as const : 'very_high' as const;
+  if (
+    parsed.riskLevel !== undefined &&
+    (typeof parsed.riskLevel !== 'string' ||
+      !['low', 'moderate', 'high', 'very_high'].includes(parsed.riskLevel))
+  ) {
+    return invalid('riskLevel');
+  }
+  const riskLevel = getRiskLevel(healthScore);
   const overallAssessment = requiredString(parsed.overallAssessment, 'overallAssessment');
 
   const crossCorrelations = requiredObjectArray(parsed.crossCorrelations, 'crossCorrelations')
@@ -575,9 +696,33 @@ export function normalizeComprehensiveAnalysisPayload(
 
   const roadmap = {
     criticalAlerts,
+    ...(optionalStringArray(roadmapRaw.shortTermActions, 'roadmap.shortTermActions')
+      ? { shortTermActions: optionalStringArray(roadmapRaw.shortTermActions, 'roadmap.shortTermActions') }
+      : {}),
+    ...(optionalStringArray(roadmapRaw.routineFollowUps, 'roadmap.routineFollowUps')
+      ? { routineFollowUps: optionalStringArray(roadmapRaw.routineFollowUps, 'roadmap.routineFollowUps') }
+      : {}),
     specialistReferrals,
     timeBoundPlan,
   };
+  const medicationReview = parsed.medicationReview === undefined
+    ? undefined
+    : (() => {
+        if (!isRecord(parsed.medicationReview)) return invalid('medicationReview');
+        const status = requiredString(parsed.medicationReview.status, 'medicationReview.status');
+        if (!['tracked_active', 'latest_prescription_only', 'not_recorded'].includes(status)) {
+          return invalid('medicationReview.status');
+        }
+        return {
+          status: status as 'tracked_active' | 'latest_prescription_only' | 'not_recorded',
+          regimen: requiredStringArray(parsed.medicationReview.regimen, 'medicationReview.regimen'),
+          notes: requiredStringArray(parsed.medicationReview.notes, 'medicationReview.notes'),
+        };
+      })();
+  const followUpQuestions = optionalStringArray(parsed.followUpQuestions, 'followUpQuestions');
+  if (followUpQuestions && (followUpQuestions.length < 2 || followUpQuestions.length > 3)) {
+    return invalid('followUpQuestions');
+  }
 
   const todayStr = new Date().toISOString().slice(0, 10);
   const specialistConsultationList = Array.from(new Set(roadmap.specialistReferrals.map((s) => s.specialty).filter(Boolean)));
@@ -610,10 +755,14 @@ export function normalizeComprehensiveAnalysisPayload(
     result: {
       analyzedAt: analysisNow,
       healthScore,
+      riskLevel,
+      ...(scoreBreakdown ? { scoreBreakdown } : {}),
       overallAssessment,
       crossCorrelations,
       velocityTrends,
       chronicSurveillance,
+      ...(medicationReview ? { medicationReview } : {}),
+      ...(followUpQuestions ? { followUpQuestions } : {}),
       roadmap,
     },
     aiAnalysis: aiAnalysisBlock,

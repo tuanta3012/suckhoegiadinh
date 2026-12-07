@@ -4,6 +4,7 @@ import { createHealthProfile } from './healthProfile';
 import {
   buildComprehensiveAnalysisPrompt,
   buildSummarizePrompt,
+  COMPREHENSIVE_ANALYSIS_RESPONSE_SCHEMA,
   createHealthAssistantPrompt,
   normalizeComprehensiveAnalysisPayload,
 } from './healthAiPrompts';
@@ -56,8 +57,82 @@ describe('health AI prompt and response contracts', () => {
 
   it('distinguishes urgent alerts from routine pending items in the four-layer prompt', () => {
     const prompt = buildComprehensiveAnalysisPrompt(member.name, member, createHealthProfile(member));
-    expect(prompt).toContain('Chỉ đưa vào "criticalAlerts" khi dữ kiện cho thấy cần xử trí khẩn/cấp thiết');
+    expect(prompt).toContain('criticalAlerts (chỉ nguy cơ cần xử trí khẩn/cấp thiết dựa trên dữ kiện)');
     expect(prompt).not.toContain('BẮT BUỘC đưa toàn bộ hạng mục');
+  });
+
+  it('derives the total score and risk band from the weighted pillars and normalizes new response fields', () => {
+    const normalized = normalizeComprehensiveAnalysisPayload({
+      ...validAnalysis,
+      healthScore: 25,
+      riskLevel: 'very_high',
+      scoreBreakdown: {
+        clinicalData: { score: 34, evidenceLevel: 'sufficient', rationale: 'Ít chỉ số lệch.' },
+        diseaseBurden: { score: 29, evidenceLevel: 'limited', rationale: 'Một tình trạng đang theo dõi.' },
+        trajectoryAndPrevention: { score: 18, evidenceLevel: 'limited', rationale: 'Thiếu một số mốc.' },
+      },
+      medicationReview: {
+        status: 'tracked_active',
+        regimen: ['Losartan 50mg · 1 lần/ngày · bắt đầu theo đơn 01/12'],
+        notes: ['Đối chiếu thành phần với đơn gốc.'],
+      },
+      followUpQuestions: ['Có triệu chứng mới nào không?', 'Đã dùng thuốc theo lịch nào?'],
+      roadmap: {
+        ...validAnalysis.roadmap,
+        shortTermActions: ['Đối chiếu lại đơn thuốc gần nhất.'],
+        routineFollowUps: ['Cập nhật số đo tại nhà nếu có.'],
+      },
+    }, member.name);
+
+    expect(normalized.result.healthScore).toBe(81);
+    expect(normalized.result.riskLevel).toBe('low');
+    expect(normalized.result.scoreBreakdown?.clinicalData.score).toBe(34);
+    expect(normalized.result.medicationReview).toEqual({
+      status: 'tracked_active',
+      regimen: ['Losartan 50mg · 1 lần/ngày · bắt đầu theo đơn 01/12'],
+      notes: ['Đối chiếu thành phần với đơn gốc.'],
+    });
+    expect(normalized.result.followUpQuestions).toHaveLength(2);
+    expect(normalized.result.roadmap.shortTermActions).toEqual(['Đối chiếu lại đơn thuốc gần nhất.']);
+    expect(normalized.result.roadmap.routineFollowUps).toEqual(['Cập nhật số đo tại nhà nếu có.']);
+  });
+
+  it('keeps new fields optional when reading legacy analysis results', () => {
+    const normalized = normalizeComprehensiveAnalysisPayload(validAnalysis, member.name);
+
+    expect(normalized.result.riskLevel).toBe('low');
+    expect(normalized.result.scoreBreakdown).toBeUndefined();
+    expect(normalized.result.medicationReview).toBeUndefined();
+    expect(normalized.result.followUpQuestions).toBeUndefined();
+  });
+
+  it.each([
+    [39, 'very_high'],
+    [40, 'high'],
+    [59, 'high'],
+    [60, 'moderate'],
+    [79, 'moderate'],
+    [80, 'low'],
+  ] as const)('maps score %i to its documented risk band', (score, expectedRisk) => {
+    const normalized = normalizeComprehensiveAnalysisPayload({
+      ...validAnalysis,
+      healthScore: score,
+      riskLevel: 'low',
+    }, member.name);
+
+    expect(normalized.result.riskLevel).toBe(expectedRisk);
+  });
+
+  it('declares the new scoring and follow-up output contract in the model schema and prompt', () => {
+    const prompt = buildComprehensiveAnalysisPrompt(member.name, member, createHealthProfile(member));
+
+    expect(COMPREHENSIVE_ANALYSIS_RESPONSE_SCHEMA.required).toContain('scoreBreakdown');
+    expect(COMPREHENSIVE_ANALYSIS_RESPONSE_SCHEMA.required).toContain('medicationReview');
+    expect(prompt).toContain('clinicalData tối đa 40 điểm');
+    expect(prompt).toContain('trajectoryAndPrevention tối đa 25 điểm');
+    expect(prompt).toContain('Không thưởng điểm tối đa khi thiếu dữ liệu');
+    expect(prompt).toContain('actualUseConfirmedToday');
+    expect(prompt).toContain('Tạo 2–3 câu hỏi ngắn');
   });
 
   it('omits internal UUIDs and sourceFileIds from recentTimeline in assistant prompt context', () => {
