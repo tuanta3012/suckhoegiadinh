@@ -156,6 +156,13 @@ describe('health AI prompt and response contracts', () => {
     expect(prompt).toContain('Tối đa 3 câu');
   });
 
+  it('keeps boilerplate healthScore disclaimers out of the visible overall assessment', () => {
+    const prompt = buildComprehensiveAnalysisPrompt(member.name, member, createHealthProfile(member));
+
+    expect(prompt).toContain('không nhắc lại điểm hay disclaimer về thang điểm trong overallAssessment');
+    expect(prompt).not.toContain('KHÔNG phải thang điểm y khoa được thẩm định');
+  });
+
   it('omits internal UUIDs and sourceFileIds from recentTimeline in assistant prompt context', () => {
     const profile = createHealthProfile(member);
     profile.timeline = [
