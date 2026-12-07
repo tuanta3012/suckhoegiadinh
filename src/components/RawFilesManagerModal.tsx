@@ -15,6 +15,7 @@ import {
   PlayCircle,
   RefreshCw,
   ScanText,
+  ShieldCheck,
   StopCircle,
   Trash2,
   X,
@@ -63,6 +64,7 @@ interface RawFilesManagerModalProps {
     absorbedContribution?: NonNullable<HealthSource['sourceContributions']>[number],
   ) => Promise<void>;
   onRelocateSource?: (source: HealthSource, fromMemberId: string, toMemberId: string) => Promise<void>;
+  onReconcileOrphans?: (scopedMember?: FamilyMember) => Promise<void>;
   showToast: (message: string, type?: 'success' | 'error' | 'info') => void;
 }
 
@@ -119,6 +121,7 @@ export function RawFilesManagerModal({
   onDeleteSource,
   onDismissMergedEntry,
   onRelocateSource,
+  onReconcileOrphans,
   showToast,
 }: RawFilesManagerModalProps) {
   const [processingId, setProcessingId] = useState<string | null>(null);
@@ -663,6 +666,26 @@ export function RawFilesManagerModal({
                 }
               >
                 <ScanText className="w-4 h-4" />
+              </button>
+            )}
+            {onReconcileOrphans && (
+              <button
+                type="button"
+                onClick={() => void onReconcileOrphans(activeScopedMember)}
+                disabled={isBatchBusy || processingId !== null}
+                className="h-9 w-9 flex items-center justify-center rounded-xl bg-teal-500/15 border border-teal-500/30 hover:bg-teal-500/25 text-teal-300 hover:text-teal-200 transition-colors disabled:opacity-40 disabled:pointer-events-none active:scale-95"
+                title={
+                  activeScopedMember
+                    ? `Quét & khôi phục tệp Drive của ${activeScopedMember.name}`
+                    : 'Quét & khôi phục toàn bộ tệp Drive'
+                }
+                aria-label={
+                  activeScopedMember
+                    ? `Quét & khôi phục tệp Drive của ${activeScopedMember.name}`
+                    : 'Quét & khôi phục toàn bộ tệp Drive'
+                }
+              >
+                <ShieldCheck className="w-4 h-4" />
               </button>
             )}
             <button

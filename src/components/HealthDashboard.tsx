@@ -222,7 +222,6 @@ import { parseAssistantMessageBlocks, sanitizeAssistantResponseText } from '../u
 import { DigitizationProgressTrackerModal, type TrackerStep } from './DigitizationProgressTrackerModal';
 import { getPdfPageCount } from '../utils/pdfPageBatches';
 import { RawFilesManagerModal } from './RawFilesManagerModal';
-import { WorkspaceAuditModal } from './WorkspaceAuditModal';
 import { GoogleCalendarSyncModal } from './GoogleCalendarSyncModal';
 import {
   computeFileFingerprint,
@@ -10427,6 +10426,23 @@ export function HealthDashboard({
                       <div className="font-bold text-slate-800">{driveActionLabel}</div>
                     </div>
                   </button>
+                  {/* Rà soát không gian & khôi phục tệp Drive */}
+                  {hasRemoteWorkspace && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowSettingsDropdown(false);
+                        setShowWorkspaceAuditModal(true);
+                      }}
+                      className="w-full flex items-center gap-2.5 p-2 rounded-xl hover:bg-emerald-50 text-slate-700 hover:text-emerald-900 transition-colors text-left text-xs font-semibold"
+                    >
+                      <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+                      <div className="flex-1 min-w-0">
+                        <div className="font-bold text-slate-800">Rà soát không gian</div>
+                        <div className="text-[10px] text-slate-500 font-normal">Khôi phục tệp Drive & dọn trùng lặp</div>
+                      </div>
+                    </button>
+                  )}
                   {/* 2. Xóa dữ liệu */}
                   <button
                     type="button"
@@ -13444,18 +13460,40 @@ export function HealthDashboard({
         onDeleteSource={handleDeleteSource}
         onDismissMergedEntry={handleDismissMergedEntry}
         onRelocateSource={handleRelocateSource}
-        showToast={showToast}
-      />
-      <WorkspaceAuditModal
-        isOpen={showWorkspaceAuditModal}
-        workspace={workspace}
-        profiles={profiles}
-        userEmail={userEmail}
-        onClose={() => setShowWorkspaceAuditModal(false)}
-        onFactoryReset={handleFactoryReset}
-        onCleanupComplete={async () => {
-          if (workspaceRef.current) {
-            await reloadProfiles(workspaceRef.current, { skipCalendarSync: true });
+        onReconcileOrphans={async (scopedMember) => {
+          const activeWs = workspaceRef.current;
+          if (!activeWs || activeWs.rootFolderId === 'local_offline_workspace' || !driveAuthorized) {
+            showToast('Chỉ hỗ trợ quét và khôi phục khi đã kết nối Google Drive.', 'info');
+            return;
+          }
+          try {
+            showToast(
+              scopedMember
+                ? `Đang quét và khôi phục tài liệu Drive cho ${scopedMember.name}...`
+                : 'Đang quét và khôi phục toàn bộ tài liệu Drive...',
+              'info',
+            );
+            const result = await reconcileOrphanRawFilesForWorkspace(
+              activeWs,
+              profilesRef.current,
+              scopedMember?.id,
+            );
+            if (result.recoveredCount > 0) {
+              const mergedProfiles = {
+                ...profilesRef.current,
+                ...result.updatedProfiles,
+              };
+              profilesRef.current = mergedProfiles;
+              setProfiles(mergedProfiles);
+              for (const [memberId, prof] of Object.entries(result.updatedProfiles)) {
+                await saveHealthProfile(members.find((m) => m.id === memberId)?.profileFileId || '', prof).catch(() => {});
+              }
+              showToast(`Đã khôi phục thành công ${result.recoveredCount} tệp từ Google Drive vào danh sách!`, 'success');
+            } else {
+              showToast('Không có tệp nào mới cần khôi phục từ Drive.', 'info');
+            }
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : 'Không thể khôi phục tệp từ Drive.', 'error');
           }
         }}
         showToast={showToast}

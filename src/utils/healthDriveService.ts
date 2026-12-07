@@ -2646,6 +2646,7 @@ function collectTrackedSourceIdsForProfile(profile: HealthProfile): Set<string> 
 export async function reconcileOrphanRawFilesForWorkspace(
   workspace: HealthDriveWorkspace,
   profiles: Record<string, HealthProfile>,
+  targetMemberId?: string,
 ): Promise<OrphanRawFileReconciliationResult> {
   if (workspace.rootFolderId === LOCAL_WORKSPACE_ID) {
     return {
@@ -2663,7 +2664,11 @@ export async function reconcileOrphanRawFilesForWorkspace(
   const deduplicatedFileIds: string[] = [];
   const errors: string[] = [];
 
-  for (const member of workspace.family.members) {
+  const membersToScan = targetMemberId
+    ? workspace.family.members.filter((m) => m.id === targetMemberId)
+    : workspace.family.members;
+
+  for (const member of membersToScan) {
     if (
       !member.driveFolderId ||
       member.driveFolderId.startsWith('local_') ||
