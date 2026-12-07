@@ -94,6 +94,9 @@ export function AiDeepAnalysisCard({
   error,
   onDismissError,
 }: AiDeepAnalysisCardProps) {
+  const [isScoreBreakdownOpen, setIsScoreBreakdownOpen] = React.useState(false);
+  const scoreBreakdownId = React.useId();
+
   if (!analysis && !aiAnalysis) {
     return (
       <div className="rounded-2xl border border-emerald-200/80 bg-white p-3.5 sm:p-5 shadow-2xs space-y-3">
@@ -196,6 +199,8 @@ export function AiDeepAnalysisCard({
   const roadmap = analysis?.roadmap;
   const medicationReview = analysis?.medicationReview;
   const followUpQuestions = analysis?.followUpQuestions || [];
+  const hasScoreBreakdown = Boolean(analysis?.scoreBreakdown);
+  const isScoreBreakdownVisible = hasScoreBreakdown && isScoreBreakdownOpen;
   const surgeries = medicalHistory?.surgeries || [];
   const chronicConditions = medicalHistory?.chronicConditions || [];
   const alertKeys = new Set<string>();
@@ -228,22 +233,6 @@ export function AiDeepAnalysisCard({
     next6Months: uniqueAnalysisItems(roadmap?.timeBoundPlan?.next6Months || [], roadmapItemKeys),
     next12Months: uniqueAnalysisItems(roadmap?.timeBoundPlan?.next12Months || [], roadmapItemKeys),
   };
-  const riskLevel = analysis?.riskLevel || (
-    healthScore === undefined ? undefined :
-      healthScore >= 80 ? 'low' :
-        healthScore >= 60 ? 'moderate' :
-          healthScore >= 40 ? 'high' : 'very_high'
-  );
-  const riskLevelLabel = riskLevel === 'low'
-    ? 'Thấp'
-    : riskLevel === 'moderate'
-      ? 'Trung bình'
-      : riskLevel === 'high'
-        ? 'Cao'
-        : riskLevel === 'very_high'
-          ? 'Rất cao'
-          : undefined;
-
   const scoreColor =
     healthScore === undefined ? 'text-slate-500 bg-slate-50 border-slate-200' :
     healthScore >= 80 ? 'text-emerald-600 bg-emerald-50 border-emerald-200' :
@@ -260,11 +249,20 @@ export function AiDeepAnalysisCard({
       {/* Header Banner: Health Score & Model Info */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-2.5 border-b border-slate-100">
         <div className="flex items-center gap-2.5">
-          <div
-            className={`w-11 h-11 rounded-xl border flex items-center justify-center font-black text-sm shadow-2xs shrink-0 ${scoreColor}`}
+          <button
+            type="button"
+            disabled={!analysis?.scoreBreakdown}
+            aria-label={isScoreBreakdownVisible ? 'Ẩn căn cứ điểm số' : 'Xem căn cứ điểm số'}
+            aria-expanded={isScoreBreakdownVisible}
+            aria-controls={hasScoreBreakdown ? scoreBreakdownId : undefined}
+            onClick={() => setIsScoreBreakdownOpen((open) => !open)}
+            title={hasScoreBreakdown
+              ? isScoreBreakdownVisible ? 'Bấm để ẩn căn cứ điểm số' : 'Bấm để xem căn cứ điểm số'
+              : undefined}
+            className={`w-11 h-11 rounded-xl border flex items-center justify-center font-black text-sm shadow-2xs shrink-0 transition-transform active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 disabled:cursor-default disabled:opacity-100 ${scoreColor} ${hasScoreBreakdown ? 'cursor-pointer' : ''}`}
           >
             <span>{healthScore ?? '—'}</span>
-          </div>
+          </button>
           <div className="min-w-0">
             <div className="flex items-center gap-1.5 flex-wrap">
               <h4 className="font-extrabold text-slate-900 text-xs sm:text-sm truncate">
@@ -300,62 +298,58 @@ export function AiDeepAnalysisCard({
         </div>
       </div>
 
-      {riskLevelLabel && (
-        <div className="space-y-2 text-[11px]">
-          <span className="inline-flex rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 font-bold text-slate-700">
-            Mức nguy cơ tham khảo: {riskLevelLabel}
-          </span>
-          {analysis?.scoreBreakdown && (
-            <details className="group w-full min-w-0 rounded-xl border border-slate-200 bg-white">
-              <summary className="cursor-pointer list-none px-3 py-2 font-semibold text-slate-700 hover:bg-slate-50 [&::-webkit-details-marker]:hidden">
-                Căn cứ điểm số · 3 trụ cột
-              </summary>
-              <div
-                onClick={closeAnalysisDetailsFromContent}
-                className="grid gap-2 border-t border-slate-100 p-2.5 lg:grid-cols-3"
-              >
-                {([
-                  ['clinicalData', 'Chỉ số & sinh tồn', 40],
-                  ['diseaseBurden', 'Bệnh lý & tổn thương', 35],
-                  ['trajectoryAndPrevention', 'Diễn tiến & dự phòng', 25],
-                ] as const).map(([key, label, maxScore]) => {
-                  const pillar = analysis.scoreBreakdown?.[key];
-                  if (!pillar) return null;
-                  const evidenceLabel = pillar.evidenceLevel === 'sufficient'
-                    ? 'Đủ dữ liệu'
-                    : pillar.evidenceLevel === 'limited'
-                      ? 'Dữ liệu hạn chế'
-                      : 'Chưa đủ dữ liệu';
-                  const rationaleItems = pillar.rationale
-                    .split(/\r?\n/)
-                    .map((item) => item.replace(/^\s*(?:[-*•]|\d+[.)])\s*/, '').trim())
-                    .filter(Boolean);
-                  return (
-                    <div key={key} className="min-w-0 rounded-lg border border-slate-200 bg-slate-50 p-3">
-                      <div className="flex items-start justify-between gap-2">
-                        <span className="min-w-0 font-bold text-slate-800">{label}</span>
-                        <span className="shrink-0 font-extrabold text-emerald-800 text-xs">
-                          {pillar.score}/{maxScore}
-                        </span>
-                      </div>
-                      <p className="mt-1 text-[10px] font-semibold text-slate-500">
-                        Độ tin cậy dữ liệu: {evidenceLabel.toLowerCase()}
+      {analysis?.scoreBreakdown && (
+        <section
+          id={scoreBreakdownId}
+          aria-label="Căn cứ điểm số"
+          hidden={!isScoreBreakdownVisible}
+          onClick={() => setIsScoreBreakdownOpen(false)}
+          className="w-full min-w-0 overflow-hidden rounded-xl border border-slate-200 bg-white text-[11px]"
+        >
+          <h5 className="px-3 py-2 font-semibold text-slate-700">
+            Căn cứ điểm số: 3 trụ cột
+          </h5>
+          <div className="grid gap-2 border-t border-slate-100 p-2.5 lg:grid-cols-3">
+            {([
+              ['clinicalData', 'Chỉ số & sinh tồn', 40],
+              ['diseaseBurden', 'Bệnh lý & tổn thương', 35],
+              ['trajectoryAndPrevention', 'Diễn tiến & dự phòng', 25],
+            ] as const).map(([key, label, maxScore]) => {
+              const pillar = analysis.scoreBreakdown?.[key];
+              if (!pillar) return null;
+              const evidenceLabel = pillar.evidenceLevel === 'sufficient'
+                ? 'Đủ dữ liệu'
+                : pillar.evidenceLevel === 'limited'
+                  ? 'Dữ liệu hạn chế'
+                  : 'Chưa đủ dữ liệu';
+              const rationaleItems = pillar.rationale
+                .split(/\r?\n/)
+                .map((item) => item.replace(/^\s*(?:[-*•]|\d+[.)])\s*/, '').trim())
+                .filter(Boolean);
+              return (
+                <div key={key} className="min-w-0 rounded-lg border border-slate-200 bg-slate-50 p-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <span className="min-w-0 font-bold text-slate-800">{label}</span>
+                    <span className="shrink-0 font-extrabold text-emerald-800 text-xs">
+                      {pillar.score}/{maxScore}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-[10px] font-semibold text-slate-500">
+                    Độ tin cậy dữ liệu: {evidenceLabel.toLowerCase()}
+                  </p>
+                  <div className="mt-2 space-y-1.5 text-slate-700">
+                    {rationaleItems.map((item, index) => (
+                      <p key={index} className="flex items-start gap-1.5">
+                        <span aria-hidden="true" className="shrink-0 font-bold text-emerald-700">•</span>
+                        <span className="min-w-0">{item}</span>
                       </p>
-                      <div className="mt-2 space-y-1.5 text-slate-700">
-                        {rationaleItems.map((item, index) => (
-                          <p key={index} className="flex items-start gap-1.5">
-                            <span aria-hidden="true" className="shrink-0 font-bold text-emerald-700">•</span>
-                            <span className="min-w-0">{item}</span>
-                          </p>
-                        ))}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </details>
-          )}
-        </div>
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
       )}
 
       {/* Overall Medical Assessment */}
