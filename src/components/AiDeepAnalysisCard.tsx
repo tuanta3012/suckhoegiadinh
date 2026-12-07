@@ -49,6 +49,25 @@ function AnalysisBullet({
   );
 }
 
+function normalizeAnalysisText(value: string): string {
+  return value
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[đĐ]/g, 'd')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function uniqueAnalysisItems(items: string[], seen = new Set<string>()): string[] {
+  return items.filter((item) => {
+    const key = normalizeAnalysisText(item);
+    if (!key || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
 export function AiDeepAnalysisCard({
   memberName,
   analysis,
@@ -162,10 +181,36 @@ export function AiDeepAnalysisCard({
   const followUpQuestions = analysis?.followUpQuestions || [];
   const surgeries = medicalHistory?.surgeries || [];
   const chronicConditions = medicalHistory?.chronicConditions || [];
-  const criticalCorrelations = crossCorrelations.filter((item) => item.severity === 'critical');
-  const criticalAlerts = Array.from(
-    new Set([...(roadmap?.criticalAlerts || []), ...(aiAnalysis?.criticalAlerts || [])]),
+  const alertKeys = new Set<string>();
+  const criticalAlerts = uniqueAnalysisItems(
+    [...(roadmap?.criticalAlerts || []), ...(aiAnalysis?.criticalAlerts || [])],
+    alertKeys,
   );
+  const seenCriticalFindings = new Set(alertKeys);
+  const criticalCorrelations = crossCorrelations.filter((item) => {
+    if (item.severity !== 'critical') return false;
+    const key = normalizeAnalysisText(item.findings);
+    if (!key || seenCriticalFindings.has(key)) return false;
+    seenCriticalFindings.add(key);
+    return true;
+  });
+  const surveillanceConditionKeys = new Set([
+    ...chronicSurveillance.map((item) => normalizeAnalysisText(item.conditionName)),
+    ...(aiAnalysis?.chronicConditionsTracking || []).map((item) =>
+      normalizeAnalysisText(item.split(':', 1)[0]),
+    ),
+  ]);
+  const uncoveredChronicConditions = chronicConditions.filter(
+    (condition) => !surveillanceConditionKeys.has(normalizeAnalysisText(condition.condition)),
+  );
+  const roadmapItemKeys = new Set<string>();
+  const displayRoutineFollowUps = uniqueAnalysisItems(roadmap?.routineFollowUps || [], roadmapItemKeys);
+  const displayShortTermActions = uniqueAnalysisItems(roadmap?.shortTermActions || [], roadmapItemKeys);
+  const displayTimeBoundPlan = {
+    next3Months: uniqueAnalysisItems(roadmap?.timeBoundPlan?.next3Months || [], roadmapItemKeys),
+    next6Months: uniqueAnalysisItems(roadmap?.timeBoundPlan?.next6Months || [], roadmapItemKeys),
+    next12Months: uniqueAnalysisItems(roadmap?.timeBoundPlan?.next12Months || [], roadmapItemKeys),
+  };
   const riskLevel = analysis?.riskLevel || (
     healthScore === undefined ? undefined :
       healthScore >= 80 ? 'low' :
@@ -251,7 +296,7 @@ export function AiDeepAnalysisCard({
               <summary className="cursor-pointer list-none px-3 py-2 font-semibold text-slate-700 hover:bg-slate-50 [&::-webkit-details-marker]:hidden">
                 Căn cứ điểm số · 3 trụ cột
               </summary>
-              <div className="grid gap-2 border-t border-slate-100 p-2.5 sm:grid-cols-3">
+              <div className="grid gap-2 border-t border-slate-100 p-2.5 lg:grid-cols-3">
                 {([
                   ['clinicalData', 'Chỉ số & sinh tồn', 40],
                   ['diseaseBurden', 'Bệnh lý & tổn thương', 35],
@@ -264,16 +309,29 @@ export function AiDeepAnalysisCard({
                     : pillar.evidenceLevel === 'limited'
                       ? 'Dữ liệu hạn chế'
                       : 'Chưa đủ dữ liệu';
+                  const rationaleItems = pillar.rationale
+                    .split(/\r?\n/)
+                    .map((item) => item.replace(/^\s*(?:[-*•]|\d+[.)])\s*/, '').trim())
+                    .filter(Boolean);
                   return (
-                    <div key={key} className="rounded-lg border border-slate-200 bg-slate-50 p-2.5">
+                    <div key={key} className="min-w-0 rounded-lg border border-slate-200 bg-slate-50 p-3">
                       <div className="flex items-start justify-between gap-2">
-                        <span className="font-bold text-slate-800">{label}</span>
-                        <span className="shrink-0 font-extrabold text-emerald-800">
+                        <span className="min-w-0 font-bold text-slate-800">{label}</span>
+                        <span className="shrink-0 font-extrabold text-emerald-800 text-xs">
                           {pillar.score}/{maxScore}
                         </span>
                       </div>
-                      <p className="mt-1 text-[10px] font-semibold text-slate-500">{evidenceLabel}</p>
-                      <p className="mt-1 text-slate-700">{pillar.rationale}</p>
+                      <p className="mt-1 text-[10px] font-semibold text-slate-500">
+                        Độ tin cậy dữ liệu: {evidenceLabel.toLowerCase()}
+                      </p>
+                      <div className="mt-2 space-y-1.5 text-slate-700">
+                        {rationaleItems.map((item, index) => (
+                          <p key={index} className="flex items-start gap-1.5">
+                            <span aria-hidden="true" className="shrink-0 font-bold text-emerald-700">•</span>
+                            <span className="min-w-0">{item}</span>
+                          </p>
+                        ))}
+                      </div>
                     </div>
                   );
                 })}
@@ -447,25 +505,27 @@ export function AiDeepAnalysisCard({
       )}
 
       {/* LAYER 3: Chronic Disease Surveillance */}
-      {(chronicSurveillance.length > 0 || chronicConditions.length > 0 || surgeries.length > 0) && (
+      {(chronicSurveillance.length > 0 || uncoveredChronicConditions.length > 0 || surgeries.length > 0) && (
         <details className="group rounded-xl border border-slate-200/90 bg-white shadow-2xs overflow-hidden">
           <summary className="flex cursor-pointer list-none items-center gap-2 p-3 sm:px-4 sm:py-3 text-xs font-extrabold text-slate-900 hover:bg-slate-50 transition-colors [&::-webkit-details-marker]:hidden">
             <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
-            <span className="min-w-0 flex-1 truncate">Lớp 3 · Theo dõi bệnh mạn tính ({chronicSurveillance.length})</span>
+            <span className="min-w-0 flex-1 truncate">
+              Lớp 3 · Theo dõi bệnh lý{chronicSurveillance.length > 0 ? ` (${chronicSurveillance.length})` : ''}
+            </span>
             <span className="ml-auto text-[10px] font-semibold text-slate-500 group-open:hidden shrink-0">Xem</span>
             <span className="ml-auto hidden text-[10px] font-semibold text-slate-500 group-open:inline shrink-0">Thu gọn</span>
           </summary>
           <div className="space-y-3 border-t border-slate-100 p-2.5 sm:p-4 bg-slate-50/30">
 
           {/* Display surgeries / fixed baseline conditions if available */}
-          {(surgeries.length > 0 || chronicConditions.length > 0) && (
+          {(surgeries.length > 0 || uncoveredChronicConditions.length > 0) && (
             <div className="flex flex-wrap gap-1.5 text-xs">
               {surgeries.map((s, i) => (
                 <span key={i} className="px-2.5 py-1 rounded-lg bg-purple-50 border border-purple-200 text-purple-900 font-medium">
                   ✂️ Phẫu thuật: <strong>{s.procedure}</strong> ({s.year || 'Đã ghi nhận'})
                 </span>
               ))}
-              {chronicConditions.map((c, i) => (
+              {uncoveredChronicConditions.map((c, i) => (
                 <span key={i} className="px-2.5 py-1 rounded-lg bg-teal-50 border border-teal-200 text-teal-900 font-medium">
                   🩺 Mạn/nang: <strong>{c.condition}</strong>
                 </span>
@@ -510,19 +570,19 @@ export function AiDeepAnalysisCard({
           </summary>
           <div className="space-y-3 border-t border-slate-100 p-2.5 sm:p-4 bg-slate-50/30">
 
-          {roadmap.shortTermActions && roadmap.shortTermActions.length > 0 && (
+          {displayShortTermActions.length > 0 && (
             <div className="rounded-xl border border-amber-200 bg-amber-50/80 p-3 text-xs space-y-1.5">
               <span className="font-bold text-amber-950">Lưu ý ngắn hạn</span>
-              {roadmap.shortTermActions.map((action, index) => (
+              {displayShortTermActions.map((action, index) => (
                 <AnalysisBullet key={index} label="Việc cần làm">{action}</AnalysisBullet>
               ))}
             </div>
           )}
 
-          {roadmap.routineFollowUps && roadmap.routineFollowUps.length > 0 && (
+          {displayRoutineFollowUps.length > 0 && (
             <div className="rounded-xl border border-slate-200 bg-white p-3 text-xs space-y-1.5">
               <span className="font-bold text-slate-900">Theo dõi và đối chiếu định kỳ</span>
-              {roadmap.routineFollowUps.map((followUp, index) => (
+              {displayRoutineFollowUps.map((followUp, index) => (
                 <AnalysisBullet key={index} label="Theo dõi">{followUp}</AnalysisBullet>
               ))}
             </div>
@@ -563,42 +623,42 @@ export function AiDeepAnalysisCard({
           {/* Time Bound Plan */}
           {roadmap.timeBoundPlan && (
             <div className="grid gap-2.5 sm:grid-cols-3 text-xs">
-              {roadmap.timeBoundPlan.next3Months && roadmap.timeBoundPlan.next3Months.length > 0 && (
+              {displayTimeBoundPlan.next3Months.length > 0 && (
                 <div className="p-3 rounded-xl bg-emerald-50/90 border border-emerald-200 space-y-1 shadow-2xs">
                   <span className="font-bold text-emerald-900 flex items-center gap-1">
                     <Clock className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                     <span>Lộ trình 3 tháng tới:</span>
                   </span>
                   <div className="space-y-1 text-emerald-950 leading-relaxed">
-                    {roadmap.timeBoundPlan.next3Months.map((act, i) => (
+                    {displayTimeBoundPlan.next3Months.map((act, i) => (
                       <AnalysisBullet key={i} label="Kế hoạch">{act}</AnalysisBullet>
                     ))}
                   </div>
                 </div>
               )}
 
-              {roadmap.timeBoundPlan.next6Months && roadmap.timeBoundPlan.next6Months.length > 0 && (
+              {displayTimeBoundPlan.next6Months.length > 0 && (
                 <div className="p-3 rounded-xl bg-blue-50/90 border border-blue-200 space-y-1 shadow-2xs">
                   <span className="font-bold text-blue-900 flex items-center gap-1">
                     <Calendar className="w-3.5 h-3.5 text-blue-600 shrink-0" />
                     <span>Lộ trình 6 tháng tới:</span>
                   </span>
                   <div className="space-y-1 text-blue-950 leading-relaxed">
-                    {roadmap.timeBoundPlan.next6Months.map((act, i) => (
+                    {displayTimeBoundPlan.next6Months.map((act, i) => (
                       <AnalysisBullet key={i} label="Kế hoạch">{act}</AnalysisBullet>
                     ))}
                   </div>
                 </div>
               )}
 
-              {roadmap.timeBoundPlan.next12Months && roadmap.timeBoundPlan.next12Months.length > 0 && (
+              {displayTimeBoundPlan.next12Months.length > 0 && (
                 <div className="p-3 rounded-xl bg-purple-50/90 border border-purple-200 space-y-1 shadow-2xs">
                   <span className="font-bold text-purple-900 flex items-center gap-1">
                     <HeartPulse className="w-3.5 h-3.5 text-purple-600 shrink-0" />
                     <span>Tái khám 12 tháng:</span>
                   </span>
                   <div className="space-y-1 text-purple-950 leading-relaxed">
-                    {roadmap.timeBoundPlan.next12Months.map((act, i) => (
+                    {displayTimeBoundPlan.next12Months.map((act, i) => (
                       <AnalysisBullet key={i} label="Kế hoạch">{act}</AnalysisBullet>
                     ))}
                   </div>
@@ -611,7 +671,7 @@ export function AiDeepAnalysisCard({
       )}
 
       {/* SCHEMA V2 AI ANALYSIS BLOCK (Action Roadmap & Critical Alerts) */}
-      {aiAnalysis && (
+      {aiAnalysis && !analysis && (
         <details className="group rounded-xl border border-slate-200/90 bg-white shadow-2xs overflow-hidden">
           <summary className="flex cursor-pointer list-none items-center gap-2 p-3 sm:px-4 sm:py-3 text-xs font-extrabold text-slate-900 hover:bg-slate-50 transition-colors [&::-webkit-details-marker]:hidden">
             <Compass className="w-4 h-4 text-emerald-600 shrink-0" />

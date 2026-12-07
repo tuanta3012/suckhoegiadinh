@@ -57,7 +57,7 @@ describe('health AI prompt and response contracts', () => {
 
   it('distinguishes urgent alerts from routine pending items in the four-layer prompt', () => {
     const prompt = buildComprehensiveAnalysisPrompt(member.name, member, createHealthProfile(member));
-    expect(prompt).toContain('criticalAlerts (chỉ nguy cơ cần xử trí khẩn/cấp thiết dựa trên dữ kiện)');
+    expect(prompt).toContain('criticalAlerts chỉ nguy cơ cấp thiết có căn cứ');
     expect(prompt).not.toContain('BẮT BUỘC đưa toàn bộ hạng mục');
   });
 
@@ -130,9 +130,30 @@ describe('health AI prompt and response contracts', () => {
     expect(COMPREHENSIVE_ANALYSIS_RESPONSE_SCHEMA.required).toContain('medicationReview');
     expect(prompt).toContain('clinicalData tối đa 40 điểm');
     expect(prompt).toContain('trajectoryAndPrevention tối đa 25 điểm');
-    expect(prompt).toContain('Không thưởng điểm tối đa khi thiếu dữ liệu');
+    expect(prompt).toContain('30–34/40');
+    expect(prompt).toContain('32–34/35');
+    expect(prompt).toContain('17–21/25');
+    expect(prompt).toContain('tối đa 14/35');
+    expect(prompt).toContain('gánh nặng cộng dồn');
+    expect(prompt).toContain('hướng tới 22–25/25');
+    expect(prompt).toContain('không trừ hai lần cho cùng một mục chờ');
+    expect(prompt).toContain('min(24, 79 - clinicalData.score - trajectoryAndPrevention.score)');
+    expect(prompt).toContain('rationale là 1 gạch ý ngắn');
+    expect(prompt).toContain('không kéo tổng điểm xuống dưới 75/100');
+    expect(prompt).toContain('hoặc vì tuổi trẻ');
+    expect(prompt).toContain('Không thưởng điểm tối đa cho trụ cột chưa đủ bằng chứng');
     expect(prompt).toContain('actualUseConfirmedToday');
     expect(prompt).toContain('Tạo 2–3 câu hỏi ngắn');
+  });
+
+  it('assigns each clinical detail and appointment to one concise report section', () => {
+    const prompt = buildComprehensiveAnalysisPrompt(member.name, member, createHealthProfile(member));
+
+    expect(prompt).toContain('Mỗi dữ kiện/nhận định chỉ có một mục trình bày chính');
+    expect(prompt).toContain('overallAssessment là kết luận tổng quát');
+    expect(prompt).toContain('mỗi mốc hẹn chỉ ghi một lần tại đây');
+    expect(prompt).toContain('mục không có ngày ghi sau cùng, không tự đặt ngày');
+    expect(prompt).toContain('Tối đa 3 câu');
   });
 
   it('omits internal UUIDs and sourceFileIds from recentTimeline in assistant prompt context', () => {
