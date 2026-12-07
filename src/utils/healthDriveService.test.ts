@@ -1171,11 +1171,20 @@ describe('resolveSingleFamilyManifestFile', () => {
         return new Response('Not found', { status: 404 });
       });
 
-      const result = await reconcileOrphanRawFilesForWorkspace(workspace, {
-        'member-1': existingProfile,
-      });
+      const onProgress = vi.fn();
+      const result = await reconcileOrphanRawFilesForWorkspace(
+        workspace,
+        { 'member-1': existingProfile },
+        undefined,
+        onProgress,
+      );
 
       expect(result.recoveredCount).toBe(1);
+      expect(onProgress).toHaveBeenCalledWith({
+        memberName: 'Anh Tuấn',
+        currentMember: 1,
+        totalMembers: 1,
+      });
       expect(result.details).toEqual([
         {
           memberId: 'member-1',

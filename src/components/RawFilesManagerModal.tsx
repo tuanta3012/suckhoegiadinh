@@ -21,7 +21,12 @@ import {
   X,
 } from 'lucide-react';
 import type { FamilyMember, HealthProfile, HealthSource } from '../types';
-import { downloadDriveFile, type HealthDriveWorkspace } from '../utils/healthDriveService';
+import {
+  downloadDriveFile,
+  type HealthDriveWorkspace,
+  type OrphanRawFileReconciliationProgress,
+  type OrphanRawFileReconciliationResult,
+} from '../utils/healthDriveService';
 import { fileFromLocalSource } from '../utils/localSyncOutbox';
 import { formatDateVN } from '../utils/formatters';
 import type { OcrRecoveryJob } from '../utils/ocrRecoveryStorage';
@@ -64,7 +69,10 @@ interface RawFilesManagerModalProps {
     absorbedContribution?: NonNullable<HealthSource['sourceContributions']>[number],
   ) => Promise<void>;
   onRelocateSource?: (source: HealthSource, fromMemberId: string, toMemberId: string) => Promise<void>;
-  onReconcileOrphans?: (scopedMember?: FamilyMember) => Promise<void>;
+  onReconcileOrphans?: (
+    scopedMember?: FamilyMember,
+    onProgress?: (progress: OrphanRawFileReconciliationProgress) => void,
+  ) => Promise<OrphanRawFileReconciliationResult | null>;
   showToast: (message: string, type?: 'success' | 'error' | 'info') => void;
 }
 
@@ -134,6 +142,10 @@ export function RawFilesManagerModal({
   const [deletePromptEntry, setDeletePromptEntry] = useState<ManagedRawEntry | null>(null);
   const [relocatingSourceInfo, setRelocatingSourceInfo] = useState<{ member: FamilyMember; source: HealthSource } | null>(null);
   const [targetMemberIdForMove, setTargetMemberIdForMove] = useState<string>('');
+  const [isReconciling, setIsReconciling] = useState(false);
+  const [reconcileProgress, setReconcileProgress] = useState<OrphanRawFileReconciliationProgress | null>(null);
+  const [reconcileResult, setReconcileResult] = useState<OrphanRawFileReconciliationResult | null>(null);
+  const [reconcileError, setReconcileError] = useState('');
 
   useEffect(() => {
     if (isOpen) {
@@ -611,6 +623,28 @@ export function RawFilesManagerModal({
     }
   }
 
+  async function handleReconcileOrphans() {
+    if (!onReconcileOrphans || isReconciling || isBatchBusy || processingId !== null) return;
+    setIsReconciling(true);
+    setReconcileProgress(null);
+    setReconcileResult(null);
+    setReconcileError('');
+    try {
+      const result = await onReconcileOrphans(activeScopedMember, setReconcileProgress);
+      if (!result) {
+        setReconcileError('Không thể hoàn tất đối chiếu. Hãy xem thông báo để biết thêm chi tiết.');
+        return;
+      }
+      setReconcileResult(result);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Không thể khôi phục tệp từ Drive.';
+      setReconcileError(message);
+      showToast(message, 'error');
+    } finally {
+      setIsReconciling(false);
+    }
+  }
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 backdrop-blur-xs p-2.5 sm:p-4 overflow-y-auto animate-in fade-in duration-150"
@@ -644,7 +678,7 @@ export function RawFilesManagerModal({
               <button
                 type="button"
                 onClick={() => {
-                  if (ocrTargetEntries.length === 0 || isBatchBusy || processingId !== null) return;
+                  if (ocrTargetEntries.length === 0 || isBatchBusy || processingId !== null || isReconciling) return;
                   const targetItems = ocrTargetEntries.map((entry) => ({
                     member: entry.member,
                     source: entry.source,
@@ -652,7 +686,7 @@ export function RawFilesManagerModal({
                   onClose();
                   void onRunOcrForAllSources(targetItems, activeScopedMember);
                 }}
-                disabled={isBatchBusy || processingId !== null || ocrTargetEntries.length === 0}
+                disabled={isBatchBusy || processingId !== null || isReconciling || ocrTargetEntries.length === 0}
                 className="h-9 w-9 flex items-center justify-center rounded-xl bg-emerald-500/15 border border-emerald-500/30 hover:bg-emerald-500/25 text-emerald-300 hover:text-emerald-200 transition-colors disabled:opacity-40 disabled:pointer-events-none active:scale-95"
                 title={
                   activeScopedMember
@@ -671,21 +705,28 @@ export function RawFilesManagerModal({
             {onReconcileOrphans && (
               <button
                 type="button"
-                onClick={() => void onReconcileOrphans(activeScopedMember)}
-                disabled={isBatchBusy || processingId !== null}
+                onClick={() => void handleReconcileOrphans()}
+                disabled={isBatchBusy || processingId !== null || isReconciling}
                 className="h-9 w-9 flex items-center justify-center rounded-xl bg-teal-500/15 border border-teal-500/30 hover:bg-teal-500/25 text-teal-300 hover:text-teal-200 transition-colors disabled:opacity-40 disabled:pointer-events-none active:scale-95"
                 title={
-                  activeScopedMember
-                    ? `Quét & khôi phục tệp Drive của ${activeScopedMember.name}`
-                    : 'Quét & khôi phục toàn bộ tệp Drive'
+                  isReconciling
+                    ? 'Đang quét và khôi phục tệp Drive'
+                    : activeScopedMember
+                      ? `Quét & khôi phục tệp Drive của ${activeScopedMember.name}`
+                      : 'Quét & khôi phục toàn bộ tệp Drive'
                 }
                 aria-label={
-                  activeScopedMember
-                    ? `Quét & khôi phục tệp Drive của ${activeScopedMember.name}`
-                    : 'Quét & khôi phục toàn bộ tệp Drive'
+                  isReconciling
+                    ? 'Đang quét và khôi phục tệp Drive'
+                    : activeScopedMember
+                      ? `Quét & khôi phục tệp Drive của ${activeScopedMember.name}`
+                      : 'Quét & khôi phục toàn bộ tệp Drive'
                 }
+                aria-busy={isReconciling}
               >
-                <ShieldCheck className="w-4 h-4" />
+                {isReconciling
+                  ? <LoaderCircle className="w-4 h-4 animate-spin" />
+                  : <ShieldCheck className="w-4 h-4" />}
               </button>
             )}
             <button
@@ -698,6 +739,70 @@ export function RawFilesManagerModal({
             </button>
           </div>
         </div>
+
+        {(isReconciling || reconcileResult || reconcileError) && (
+          <div
+            className={`mx-3 mt-2.5 rounded-xl border px-3 py-2.5 text-xs ${
+              reconcileError || (reconcileResult && reconcileResult.errors.length > 0)
+                ? 'border-amber-300 bg-amber-50 text-amber-950'
+                : isReconciling
+                  ? 'border-teal-200 bg-teal-50 text-teal-950'
+                  : 'border-emerald-200 bg-emerald-50 text-emerald-950'
+            }`}
+            role="status"
+            aria-live="polite"
+          >
+            {isReconciling ? (
+              <div className="flex items-center gap-2">
+                <LoaderCircle className="w-4 h-4 shrink-0 animate-spin" />
+                <span>
+                  {reconcileProgress
+                    ? `Đang kiểm tra Drive của ${reconcileProgress.memberName} (${reconcileProgress.currentMember}/${reconcileProgress.totalMembers})...`
+                    : 'Đang chuẩn bị quét thư mục Drive...'}
+                </span>
+              </div>
+            ) : reconcileError ? (
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" />
+                <span>{reconcileError}</span>
+              </div>
+            ) : reconcileResult ? (
+              <div className="space-y-1.5">
+                <div className="flex items-start gap-2 font-semibold">
+                  {reconcileResult.errors.length > 0
+                    ? <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" />
+                    : <CheckCircle2 className="w-4 h-4 mt-0.5 shrink-0" />}
+                  <span>
+                    Đối chiếu hoàn tất: khôi phục {reconcileResult.recoveredCount} tệp, dọn {reconcileResult.deduplicatedCount} bản trùng.
+                    {reconcileResult.recoveredCount === 0 && reconcileResult.deduplicatedCount === 0
+                      ? ' Không có thay đổi cần thực hiện.'
+                      : ''}
+                  </span>
+                </div>
+                {reconcileResult.details.length > 0 && (
+                  <ul className="list-disc pl-8">
+                    {reconcileResult.details.slice(0, 5).map((detail) => (
+                      <li key={detail.fileId}>{detail.fileName} — {detail.memberName}</li>
+                    ))}
+                    {reconcileResult.details.length > 5 && (
+                      <li>Còn {reconcileResult.details.length - 5} tệp khác.</li>
+                    )}
+                  </ul>
+                )}
+                {reconcileResult.errors.length > 0 && (
+                  <ul className="list-disc pl-8">
+                    {reconcileResult.errors.slice(0, 3).map((error, index) => (
+                      <li key={`${index}-${error}`}>{error}</li>
+                    ))}
+                    {reconcileResult.errors.length > 3 && (
+                      <li>Còn {reconcileResult.errors.length - 3} lỗi khác.</li>
+                    )}
+                  </ul>
+                )}
+              </div>
+            ) : null}
+          </div>
+        )}
 
         {/* Member & Status Filter Bar */}
         <div className="px-3 py-2.5 bg-slate-50 border-b border-slate-200/80 space-y-2 shrink-0">

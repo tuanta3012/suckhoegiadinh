@@ -13460,41 +13460,42 @@ export function HealthDashboard({
         onDeleteSource={handleDeleteSource}
         onDismissMergedEntry={handleDismissMergedEntry}
         onRelocateSource={handleRelocateSource}
-        onReconcileOrphans={async (scopedMember) => {
+        onReconcileOrphans={async (scopedMember, onProgress) => {
           const activeWs = workspaceRef.current;
           if (!activeWs || activeWs.rootFolderId === 'local_offline_workspace' || !driveAuthorized) {
-            showToast('Chỉ hỗ trợ quét và khôi phục khi đã kết nối Google Drive.', 'info');
-            return;
+            throw new Error('Chỉ hỗ trợ quét và khôi phục khi đã kết nối Google Drive.');
           }
-          try {
+          showToast(
+            scopedMember
+              ? `Đang quét và khôi phục tài liệu Drive cho ${scopedMember.name}...`
+              : 'Đang quét và khôi phục toàn bộ tài liệu Drive...',
+            'info',
+          );
+          const result = await reconcileOrphanRawFilesForWorkspace(
+            activeWs,
+            profilesRef.current,
+            scopedMember?.id,
+            onProgress,
+          );
+          if (Object.keys(result.updatedProfiles).length > 0) {
+            const mergedProfiles = {
+              ...profilesRef.current,
+              ...result.updatedProfiles,
+            };
+            profilesRef.current = mergedProfiles;
+            setProfiles(mergedProfiles);
+          }
+          if (result.errors.length > 0) {
+            showToast(`Đối chiếu xong nhưng có ${result.errors.length} lỗi: ${result.errors[0]}`, 'error');
+          } else if (result.recoveredCount > 0 || result.deduplicatedCount > 0) {
             showToast(
-              scopedMember
-                ? `Đang quét và khôi phục tài liệu Drive cho ${scopedMember.name}...`
-                : 'Đang quét và khôi phục toàn bộ tài liệu Drive...',
-              'info',
+              `Hoàn tất: khôi phục ${result.recoveredCount} tệp, dọn ${result.deduplicatedCount} bản trùng.`,
+              'success',
             );
-            const result = await reconcileOrphanRawFilesForWorkspace(
-              activeWs,
-              profilesRef.current,
-              scopedMember?.id,
-            );
-            if (result.recoveredCount > 0) {
-              const mergedProfiles = {
-                ...profilesRef.current,
-                ...result.updatedProfiles,
-              };
-              profilesRef.current = mergedProfiles;
-              setProfiles(mergedProfiles);
-              for (const [memberId, prof] of Object.entries(result.updatedProfiles)) {
-                await saveHealthProfile(members.find((m) => m.id === memberId)?.profileFileId || '', prof).catch(() => {});
-              }
-              showToast(`Đã khôi phục thành công ${result.recoveredCount} tệp từ Google Drive vào danh sách!`, 'success');
-            } else {
-              showToast('Không có tệp nào mới cần khôi phục từ Drive.', 'info');
-            }
-          } catch (err) {
-            showToast(err instanceof Error ? err.message : 'Không thể khôi phục tệp từ Drive.', 'error');
+          } else {
+            showToast('Không có tệp mới cần khôi phục từ Drive.', 'info');
           }
+          return result;
         }}
         showToast={showToast}
       />

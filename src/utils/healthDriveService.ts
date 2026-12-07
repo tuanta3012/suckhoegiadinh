@@ -2619,6 +2619,12 @@ export interface OrphanRawFileReconciliationResult {
   details: OrphanRawFileDetail[];
 }
 
+export interface OrphanRawFileReconciliationProgress {
+  memberName: string;
+  currentMember: number;
+  totalMembers: number;
+}
+
 function collectTrackedSourceIdsForProfile(profile: HealthProfile): Set<string> {
   const tracked = new Set<string>();
   for (const source of profile.sources || []) {
@@ -2647,6 +2653,7 @@ export async function reconcileOrphanRawFilesForWorkspace(
   workspace: HealthDriveWorkspace,
   profiles: Record<string, HealthProfile>,
   targetMemberId?: string,
+  onProgress?: (progress: OrphanRawFileReconciliationProgress) => void,
 ): Promise<OrphanRawFileReconciliationResult> {
   if (workspace.rootFolderId === LOCAL_WORKSPACE_ID) {
     return {
@@ -2668,7 +2675,12 @@ export async function reconcileOrphanRawFilesForWorkspace(
     ? workspace.family.members.filter((m) => m.id === targetMemberId)
     : workspace.family.members;
 
-  for (const member of membersToScan) {
+  for (const [memberIndex, member] of membersToScan.entries()) {
+    onProgress?.({
+      memberName: member.name,
+      currentMember: memberIndex + 1,
+      totalMembers: membersToScan.length,
+    });
     if (
       !member.driveFolderId ||
       member.driveFolderId.startsWith('local_') ||
