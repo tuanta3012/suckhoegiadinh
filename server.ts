@@ -51,6 +51,7 @@ import { digitizationLogger } from './src/utils/digitizationLogger.ts';
 import { redactPublicServerLogs } from './src/utils/publicServerLogs.ts';
 import { parseRobustJson } from './src/utils/healthRecordService.ts';
 import {
+  createMedicalSearchQuery,
   normalizeHealthAssistantHistory,
   type HealthAssistantHistoryMessage,
 } from './src/utils/healthAssistantContext.ts';
@@ -59,6 +60,7 @@ import {
   DEFAULT_GEMINI_LIVE_VOICE_NAME,
   GEMINI_LIVE_VOICE_MODEL,
   HEALTH_VOICE_TOOL_DECLARATIONS,
+  resolveValidatedLiveVoiceName,
 } from './src/utils/healthVoiceAssistant.ts';
 import { resolveFirebaseRequestIdentity } from './src/utils/serverGeminiAuth.ts';
 
@@ -862,6 +864,15 @@ async function startServer() {
         });
 
         try {
+          const medicalSearchQuery = createMedicalSearchQuery(
+            currentQuestion,
+            memberName,
+            extraMemberNames,
+            history,
+          );
+          if (medicalSearchQuery) {
+            writeSse(res, { type: 'progress', message: 'Đang tra cứu nguồn y khoa uy tín...' });
+          }
           const research = await researchHealthQuestionWithPool(
             currentQuestion,
             memberName,
@@ -1161,52 +1172,57 @@ async function startServer() {
     );
     const candidateProjects = available.length > 0 ? available : coolingDown.slice(0, 1);
     let lastConnectError: unknown = unavailableReason ? new Error(unavailableReason) : undefined;
+    const handshakeDeadlineAt = Date.now() + 22_000;
+    let resolvedVoiceName: string = DEFAULT_GEMINI_LIVE_VOICE_NAME;
+    if (candidateProjects.length > 0) {
+      resolvedVoiceName = await resolveValidatedLiveVoiceName(
+        getLiveGeminiClient(candidateProjects[0].apiKey),
+        DEFAULT_GEMINI_LIVE_VOICE_NAME,
+      );
+    }
 
-    for (const project of candidateProjects) {
-      if (clientWs.readyState !== WebSocket.OPEN) {
-        cleanup();
-        return;
-      }
-      try {
-        const liveAi = getLiveGeminiClient(project.apiKey);
-        liveSession = await new Promise<Awaited<ReturnType<GoogleGenAI['live']['connect']>>>((resolve, reject) => {
-          let settled = false;
-          let setupCompleted = false;
-          let createdSession: Awaited<ReturnType<GoogleGenAI['live']['connect']>> | null = null;
-          const handshakeTimeout = setTimeout(() => {
-            if (!settled) {
-              settled = true;
-              try {
-                createdSession?.close();
-              } catch {}
-              reject(new Error('Kết nối Gemini Live vượt quá thời gian chờ thiết lập.'));
-            }
-          }, 7_000);
+    const attemptConnectWithVoice = async (
+      liveAi: GoogleGenAI,
+      voiceName: string,
+      attemptTimeoutMs: number,
+    ) => new Promise<Awaited<ReturnType<GoogleGenAI['live']['connect']>>>((resolve, reject) => {
+      let settled = false;
+      let setupCompleted = false;
+      let createdSession: Awaited<ReturnType<GoogleGenAI['live']['connect']>> | null = null;
+      const handshakeTimeout = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          try {
+            createdSession?.close();
+          } catch {}
+          reject(new Error('Kết nối Gemini Live vượt quá thời gian chờ thiết lập.'));
+        }
+      }, attemptTimeoutMs);
 
-          liveAi.live.connect({
-            model: GEMINI_LIVE_VOICE_MODEL,
-            config: {
-              responseModalities: [Modality.AUDIO],
-              inputAudioTranscription: {},
-              outputAudioTranscription: {},
-              speechConfig: {
-                voiceConfig: {
-                  prebuiltVoiceConfig: { voiceName: DEFAULT_GEMINI_LIVE_VOICE_NAME },
-                },
-              },
-              tools: [{ functionDeclarations: HEALTH_VOICE_TOOL_DECLARATIONS }],
-              systemInstruction: sessionConfig.systemInstruction,
+      liveAi.live.connect({
+        model: GEMINI_LIVE_VOICE_MODEL,
+        config: {
+          responseModalities: [Modality.AUDIO],
+          inputAudioTranscription: {},
+          outputAudioTranscription: {},
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName },
             },
-            callbacks: {
-              onmessage: (message: LiveServerMessage) => {
-                if (message.setupComplete && !setupCompleted) {
-                  setupCompleted = true;
-                  if (!settled && createdSession) {
-                    settled = true;
-                    clearTimeout(handshakeTimeout);
-                    resolve(createdSession);
-                  }
-                }
+          },
+          tools: [{ functionDeclarations: HEALTH_VOICE_TOOL_DECLARATIONS }],
+          systemInstruction: sessionConfig.systemInstruction,
+        },
+        callbacks: {
+          onmessage: (message: LiveServerMessage) => {
+            if (message.setupComplete && !setupCompleted) {
+              setupCompleted = true;
+              if (!settled && createdSession) {
+                settled = true;
+                clearTimeout(handshakeTimeout);
+                resolve(createdSession);
+              }
+            }
                 const content = message.serverContent;
                 if (content?.inputTranscription?.text) {
                   sendWsJson(clientWs, {
@@ -1365,9 +1381,51 @@ async function startServer() {
                 reject(err);
               }
             });
-        });
+    });
+
+    for (const project of candidateProjects) {
+      if (clientWs.readyState !== WebSocket.OPEN) {
+        cleanup();
+        return;
+      }
+      const remainingBudgetMs = handshakeDeadlineAt - Date.now();
+      if (remainingBudgetMs <= 500) break;
+      const attemptTimeoutMs = Math.min(5_500, remainingBudgetMs);
+      const liveAi = getLiveGeminiClient(project.apiKey);
+      try {
+        liveSession = await attemptConnectWithVoice(liveAi, resolvedVoiceName, attemptTimeoutMs);
         break;
       } catch (err) {
+        const errMessage = err instanceof Error ? err.message : String(err ?? '');
+        if (
+          resolvedVoiceName !== 'Charon' &&
+          /(?:voice|prebuiltVoiceConfig|speechConfig|INVALID_ARGUMENT)/i.test(errMessage)
+        ) {
+          const fallbackRemainingMs = handshakeDeadlineAt - Date.now();
+          if (fallbackRemainingMs > 500) {
+            try {
+              resolvedVoiceName = 'Charon';
+              liveSession = await attemptConnectWithVoice(
+                liveAi,
+                resolvedVoiceName,
+                Math.min(5_500, fallbackRemainingMs),
+              );
+              break;
+            } catch (fallbackErr) {
+              lastConnectError = fallbackErr;
+              const details = recordLiveProjectFailure(requestContext.scheduler, project.id, fallbackErr);
+              digitizationLogger.log(
+                'info',
+                'gemini_live_connect_attempt',
+                `Thử kết nối Gemini Live với ${project.id} chưa thành công (${details.status || 'live'}): ${details.message}`,
+                { projectId: project.id, status: details.status },
+                undefined,
+                'server',
+              );
+              continue;
+            }
+          }
+        }
         lastConnectError = err;
         const details = recordLiveProjectFailure(requestContext.scheduler, project.id, err);
         digitizationLogger.log(
@@ -1407,6 +1465,7 @@ async function startServer() {
     sendWsJson(clientWs, {
       type: 'ready',
       model: GEMINI_LIVE_VOICE_MODEL,
+      voiceName: resolvedVoiceName,
       transport: 'proxy',
     });
 

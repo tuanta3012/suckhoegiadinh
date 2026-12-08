@@ -1128,4 +1128,68 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
     expect(resLite.result.modelUsed).toBe('gemini-3.5-flash-lite');
     expect(generateContentMock.mock.calls[3][1].model).toBe('gemini-3.5-flash-lite');
   });
+
+  it('forwards progress events, retries transient pre-chunk 503 gateway errors, and strips split technical IDs mid-stream', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(false);
+    vi.stubEnv('VITE_BACKEND_URL', 'https://api.example.com');
+    globalThis.fetch = vi.fn()
+      .mockResolvedValueOnce(new Response('Service Unavailable', { status: 503 }))
+      .mockResolvedValueOnce(
+        sseResponse([
+          { type: 'progress', message: 'Đang tra cứu nguồn y khoa uy tín...' },
+          { text: 'Kết quả [' },
+          { text: 'f25b3622-b83c-4290-85d6-6e07917afb53]' },
+          { text: ' ổn định.' },
+          { type: 'done' },
+        ]),
+      );
+
+    const chunks: string[] = [];
+    const progressMessages: string[] = [];
+    const result = await streamHealthAssistant(
+      'Vitamin D bao nhiêu là đủ?',
+      member,
+      profile,
+      (chunk) => chunks.push(chunk),
+      [],
+      undefined,
+      [],
+      'balanced',
+      [],
+      { onProgress: (msg) => progressMessages.push(msg) },
+    );
+
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+    expect(progressMessages).toEqual(['Đang tra cứu nguồn y khoa uy tín...']);
+    expect(chunks.join('')).toBe('Kết quả ổn định.');
+    expect(result.answer).toBe('Kết quả ổn định.');
+  });
+
+  it('aborts streamHealthAssistant cleanly when AbortSignal triggers without APK direct fallback', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    vi.stubEnv('VITE_BACKEND_URL', 'https://api.example.com');
+    vi.stubEnv('VITE_APP_MODE', 'apk');
+    const controller = new AbortController();
+    globalThis.fetch = vi.fn().mockImplementation(async () => {
+      controller.abort();
+      throw new DOMException('Aborted', 'AbortError');
+    });
+
+    await expect(
+      streamHealthAssistant(
+        'Câu hỏi',
+        member,
+        profile,
+        () => {},
+        [],
+        undefined,
+        [],
+        'balanced',
+        [],
+        { signal: controller.signal },
+      ),
+    ).rejects.toThrow();
+
+    expect(generateContentStreamMock).not.toHaveBeenCalled();
+  });
 });

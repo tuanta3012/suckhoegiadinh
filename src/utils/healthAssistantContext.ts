@@ -385,7 +385,7 @@ export function isPersonalHealthHistoryQuery(
   const normalized = normalizeVietnamese(question);
   if (!normalized) return false;
 
-  // Strictly personal history / record lookup patterns (visits, dates, clinics, active prescriptions, lab files)
+  // Strictly personal history / record lookup patterns (visits, dates, clinics, active prescriptions, lab & imaging files)
   const strictlyPersonalRecordPatterns = [
     /lan gan nhat/,
     /moi nhat/,
@@ -414,8 +414,8 @@ export function isPersonalHealthHistoryQuery(
     /da duoc ke/,
     /(?:toi|minh)\s+dang\s+uong/,
     /ket qua xet nghiem/,
-    /ket qua.{0,30}(?:sinh thiet|mo benh hoc|giai phau benh)/,
-    /(?:sinh thiet|mo benh hoc|giai phau benh).{0,30}(?:cua toi|cua minh|ho so)/,
+    /ket qua.{0,35}(?:sieu am|x[\s-]?quang|chup\s*ct|ct\s*scanner|mri|cong huong tu|noi soi|dien tim|ecg|sinh thiet|mo benh hoc|giai phau benh|tiem chung)/,
+    /(?:sieu am|x[\s-]?quang|noi soi|dien tim|sinh thiet|mo benh hoc|giai phau benh|tiem chung).{0,35}(?:cua toi|cua minh|ho so|gan nhat|moi nhat)/,
     /ket qua kham/,
     /tai lieu goc/,
     /file goc/,
@@ -438,9 +438,18 @@ export function isPersonalHealthHistoryQuery(
     return true;
   }
 
-  // Advisory, pharmacological, diet, reference-range, and general clinical knowledge questions
-  // should trigger medical search grounding rather than being treated as closed record lookups.
-  const generalMedicalAdvicePatterns = [
+  const pseudoMembers = extraMemberNames
+    .map((name, index) => ({ id: String(index), name }))
+    .filter((entry) => entry.name.trim().length > 0);
+  const mentionsFamilyMember = pseudoMembers.some(
+    (entry) => matchMemberPhraseInText(question, entry).score > 0,
+  );
+  const mentionsPersonalRecordSubject =
+    mentionsFamilyMember || isSelfReferenceQuery(normalized);
+
+  // Explicit general medical advice, pharmacology, nutrition, or clinical education questions
+  // always trigger medical search grounding rather than being treated as closed record lookups.
+  const explicitGeneralMedicalAdvicePatterns = [
     /nen an/,
     /kieng/,
     /xu tri/,
@@ -466,34 +475,36 @@ export function isPersonalHealthHistoryQuery(
     /muc an toan/,
     /bao nhieu la (?:thieu|du|cao|thap|binh thuong)/,
     /co nguy hiem khong/,
-    /co sao khong/,
     /nen lam gi/,
     /can lam gi/,
     /uong gi/,
   ];
-  if (generalMedicalAdvicePatterns.some((pattern) => pattern.test(normalized))) {
+  if (explicitGeneralMedicalAdvicePatterns.some((pattern) => pattern.test(normalized))) {
+    return false;
+  }
+
+  // Phrases like "có sao không" indicate general medical advice unless anchored to a named member's / self's specific record/result
+  const hasAmbiguousAdvisoryPhrase = /co sao khong/.test(normalized);
+  const personalDiagnosticRecordCue =
+    /(?:ket qua|xet nghiem|sieu am|x[\s-]?quang|noi soi|dien tim|mri|chup\s*ct|sinh thiet|mo benh hoc|chi so|huyet ap|duong huyet|benh an|ho so)/.test(
+      normalized,
+    );
+  if (hasAmbiguousAdvisoryPhrase && !(mentionsPersonalRecordSubject && personalDiagnosticRecordCue)) {
     return false;
   }
 
   // First-person self-record queries that did not match advisory/medication guidance
   const selfRecordPatterns = [
-    /(?:chi so|ket qua|huyet ap|duong huyet|nhom mau|tiem chung|sieu am)\s+cua\s+(?:toi|minh)/,
-    /(?:cua toi|cua minh)\s+(?:la bao nhieu|the nao|ra sao|la gi|on khong|cao khong|thap khong|binh thuong khong)/,
+    /(?:chi so|ket qua|huyet ap|duong huyet|nhom mau|tiem chung|sieu am|noi soi|x[\s-]?quang)\s+cua\s+(?:toi|minh)/,
+    /(?:cua toi|cua minh)\s+(?:la bao nhieu|the nao|ra sao|la gi|on khong|co sao khong|cao khong|thap khong|binh thuong khong)/,
     /^(?:toi|minh)\s+(?:dang|bi|co)\b/,
   ];
   if (selfRecordPatterns.some((pattern) => pattern.test(normalized))) {
     return true;
   }
 
-  const pseudoMembers = extraMemberNames
-    .map((name, index) => ({ id: String(index), name }))
-    .filter((entry) => entry.name.trim().length > 0);
-  const mentionsFamilyMember = pseudoMembers.some(
-    (entry) => matchMemberPhraseInText(question, entry).score > 0,
-  );
-
   // When a specific family member is named AND the question asks about their measurements,
-  // blood type, status, results, medications, or visits, treat it as a personal health record query.
+  // blood type, status, imaging/lab results, medications, or visits, treat it as a personal health record query.
   const personalMeasurementOrRecordPatterns = [
     /bao nhieu/,
     /nhom mau/,
@@ -512,6 +523,14 @@ export function isPersonalHealthHistoryQuery(
     /acid uric/,
     /tuyen giap/,
     /xet nghiem/,
+    /sieu am/,
+    /x[\s-]?quang/,
+    /noi soi/,
+    /dien tim/,
+    /\bmri\b/,
+    /sinh thiet/,
+    /tiem chung/,
+    /chan doan/,
     /ket qua/,
     /thuoc/,
     /kham/,
@@ -523,6 +542,7 @@ export function isPersonalHealthHistoryQuery(
     /thap khong/,
     /binh thuong khong/,
     /on khong/,
+    /co sao khong/,
     /hien tai/,
     /gan day/,
   ];
@@ -555,8 +575,14 @@ function sanitizeMedicalSearchText(rawText: string, aliasesToStrip: string[]): s
     .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, ' ')
     .replace(/\b(?:https?:\/\/|www\.)\S+/gi, ' ')
     .replace(/\b(?:tôi|mình|em|anh|chị|ông|bà|bố|mẹ|con|của tôi|của mình|bệnh nhân|thành viên)\b/gi, ' ')
-    .replace(/\d+/g, ' ')
-    .replace(/[^\p{L}\p{M}\s-]/gu, ' ')
+    // Strip dates (dd/mm/yyyy, dd-mm-yyyy, yyyy-mm-dd), BP ratios (150/90), and personal dose/age strings (500mg, 35t)
+    .replace(/\b\d{1,4}\s*[/-]\s*\d{1,4}(?:\s*[/-]\s*\d{1,4})?\b/g, ' ')
+    .replace(/\b\d+(?:[.,]\d+)?\s*(?:mg|mcg|ug|g|kg|ml|l|iu|ui|tuoi|tuổi|t|nam|năm|thang|tháng|ngay|ngày|gio|giờ|phut|phút|mmhg|bpm|mmol|ng)\b/giu, ' ')
+    // Strip standalone digits (lab readings, ages, IDs, phones) while keeping letter-bound clinical tokens (HbA1c, B12, D3, COVID-19, CA-125, Omega-3)
+    .replace(/(?<![\p{L}\d])(?<!\p{L}-)\d+(?![\p{L}\d])/gu, ' ')
+    .replace(/\b\d+(?=\p{L})/gu, ' ')
+    .replace(/[^\p{L}\p{M}\p{N}\s-]/gu, ' ')
+    .replace(/(?<!\p{L})-|-(?![\p{L}\d])/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }

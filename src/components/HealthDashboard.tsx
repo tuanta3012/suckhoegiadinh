@@ -37,18 +37,21 @@ import {
   Pill,
   Plus,
   RefreshCw,
+  RotateCcw,
   Scale,
   Search,
   Send,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Square,
   Stethoscope,
   Trash2,
   Type,
   User,
   UserPlus,
   Users,
+  VolumeX,
   ChevronRight,
   X,
   Zap,
@@ -204,7 +207,6 @@ import {
   findReferencedFamilyMembers,
   type HealthAssistantCitation,
 } from '../utils/healthAssistantContext';
-import { buildAssistantOverviewContext } from '../utils/healthAssistantOverview';
 import {
   startLiveVoiceSession,
   type LiveVoiceSessionController,
@@ -1078,7 +1080,26 @@ export function HealthDashboard({
 
   const chatScrollRef = useRef<HTMLDivElement>(null);
   const chatRequestIdRef = useRef(0);
+  const chatAbortControllerRef = useRef<AbortController | null>(null);
   const voiceControllerRef = useRef<LiveVoiceSessionController | null>(null);
+
+  function handleStopChat() {
+    const activeController = chatAbortControllerRef.current;
+    if (!activeController) return;
+    activeController.abort();
+    chatAbortControllerRef.current = null;
+  }
+
+  function handleResetChat() {
+    chatRequestIdRef.current += 1;
+    if (chatAbortControllerRef.current) {
+      chatAbortControllerRef.current.abort();
+      chatAbortControllerRef.current = null;
+    }
+    setChatMessages([]);
+    setIsChatting(false);
+    setChatProgress('');
+  }
   const voiceTurnIdsRef = useRef<{
     userMsgId: string | null;
     assistantMsgId: string | null;
@@ -1114,13 +1135,7 @@ export function HealthDashboard({
 
       return {
         memberName: targetMember.name,
-        profile: compactVoiceProfile(
-          {
-            ...targetProfile,
-            assistantOverview: buildAssistantOverviewContext(targetProfile),
-          },
-          { maxEvents: 4 },
-        ),
+        profile: compactVoiceProfile(targetProfile, { maxEvents: 4 }),
         history: chatMessagesRef.current.slice(-10).map(({ role, text }) => ({ role, text })),
         familyContexts: otherMemberContexts,
         detailLevel: detailOverride ?? assistantDetailLevelRef.current,
@@ -1265,6 +1280,8 @@ export function HealthDashboard({
 
   useEffect(() => {
     return () => {
+      chatAbortControllerRef.current?.abort();
+      chatAbortControllerRef.current = null;
       voiceControllerRef.current?.close();
       voiceControllerRef.current = null;
     };
@@ -1585,9 +1602,12 @@ export function HealthDashboard({
       setVoiceAudioLevel(0);
       setVoiceNotice('');
       chatRequestIdRef.current += 1;
+      chatAbortControllerRef.current?.abort();
+      chatAbortControllerRef.current = null;
       setChatMessages([]);
       setChatInput('');
       setIsChatting(false);
+      setChatProgress('');
       setSelectedMetric('');
       setTimelineFilter('all');
       setExpandedMetricEventIds({});
@@ -1604,9 +1624,12 @@ export function HealthDashboard({
       setVoiceAudioLevel(0);
       setVoiceNotice('');
       chatRequestIdRef.current += 1;
+      chatAbortControllerRef.current?.abort();
+      chatAbortControllerRef.current = null;
       setChatMessages([]);
       setChatInput('');
       setIsChatting(false);
+      setChatProgress('');
       setSelectedMetric('');
       setTimelineFilter('all');
       setExpandedMetricEventIds({});
@@ -1632,6 +1655,8 @@ export function HealthDashboard({
     setVoiceAudioLevel(0);
     setVoiceNotice('');
     chatRequestIdRef.current += 1;
+    chatAbortControllerRef.current?.abort();
+    chatAbortControllerRef.current = null;
     const nextOfflineState = loadNativeOfflineState(userEmail);
     setWorkspace(nextOfflineState.workspace);
     shouldRefreshCachedWorkspaceRef.current =
@@ -1650,6 +1675,7 @@ export function HealthDashboard({
     setIsCreatingSubjectMember(false);
     setChatMessages([]);
     setIsChatting(false);
+    setChatProgress('');
     setOcrRecoveryJobs([]);
     setEditingMember(null);
     setEditingTimelineEvent(null);
@@ -9528,6 +9554,9 @@ export function HealthDashboard({
     event.preventDefault();
     if (!selectedMember || !selectedProfile || !chatInput.trim()) return;
     const question = chatInput.trim();
+    chatAbortControllerRef.current?.abort();
+    const chatAbortController = new AbortController();
+    chatAbortControllerRef.current = chatAbortController;
     const requestId = ++chatRequestIdRef.current;
     const assistantMsgId = `assistant_${requestId}_${Date.now()}`;
     const requestMemberId = selectedMember.id;
@@ -9589,7 +9618,7 @@ export function HealthDashboard({
             try {
               const remote = await loadHealthProfile(targetMember.profileFileId);
               targetProfile = parseHealthProfile(remote, targetMember);
-              if (isCurrentRequest()) {
+              if (isCurrentRequest() && !chatAbortController.signal.aborted) {
                 profilesRef.current = { ...profilesRef.current, [targetMember.id]: targetProfile };
                 setProfiles((prev) => ({ ...prev, [targetMember.id]: targetProfile! }));
               }
@@ -9606,7 +9635,7 @@ export function HealthDashboard({
           };
         }),
       );
-      if (!isCurrentRequest()) return;
+      if (!isCurrentRequest() || chatAbortController.signal.aborted) return;
 
       const preparedProfiles = await prepareHealthAssistantProfiles(
         question,
@@ -9620,6 +9649,7 @@ export function HealthDashboard({
         {
           canReadDriveSources: driveAuthorized && isOnline,
           localSourceOwnerKey: offlineOwnerKey || 'apk-local-device',
+          signal: chatAbortController.signal,
           onProgress: ({ memberName, fileName, current, total }) => {
             if (!isCurrentRequest()) return;
             setChatProgress(
@@ -9628,10 +9658,32 @@ export function HealthDashboard({
           },
         },
       );
-      if (!isCurrentRequest()) return;
+      if (!isCurrentRequest() || chatAbortController.signal.aborted) return;
+
       const preparedProfileByMemberId = new Map(
         preparedProfiles.entries.map((entry) => [entry.member.id, entry.profile]),
       );
+      if (preparedProfiles.entries.length > 0) {
+        const nextProfiles = { ...profilesRef.current };
+        for (const entry of preparedProfiles.entries) {
+          const latest = nextProfiles[entry.member.id];
+          nextProfiles[entry.member.id] = latest
+            ? { ...latest, sources: entry.profile.sources }
+            : entry.profile;
+        }
+        profilesRef.current = nextProfiles;
+        setProfiles((previous) => {
+          const merged = { ...previous };
+          for (const entry of preparedProfiles.entries) {
+            const existing = merged[entry.member.id];
+            merged[entry.member.id] = existing
+              ? { ...existing, sources: entry.profile.sources }
+              : entry.profile;
+          }
+          return merged;
+        });
+      }
+
       const preparedSelectedProfile =
         preparedProfileByMemberId.get(selectedMember.id) || selectedProfile;
       const preparedFamilyContexts = familyContexts.map((context) => ({
@@ -9666,6 +9718,13 @@ export function HealthDashboard({
         preparedFamilyContexts,
         assistantDetailLevel,
         documentReadNotices,
+        {
+          signal: chatAbortController.signal,
+          onProgress: (progressMessage) => {
+            if (!isCurrentRequest() || !progressMessage) return;
+            setChatProgress(progressMessage);
+          },
+        },
       );
       if (!isCurrentRequest()) return;
       const finalAnswer = answer.trim() || streamedText;
@@ -9682,6 +9741,16 @@ export function HealthDashboard({
       );
     } catch (error) {
       if (!isCurrentRequest()) return;
+      if (isOcrCancelledError(error, chatAbortController.signal)) {
+        digitizationLogger.log('info', 'assistant_chat_cancelled', 'Người dùng đã dừng phản hồi Trợ lý AI.', {
+          memberId: selectedMember.id,
+          streamedLength: streamedText.length,
+        }, chatTimer());
+        if (streamedText.trim()) {
+          upsertAssistantDraft(streamedText, streamedCitations, formatTimeVN(new Date()));
+        }
+        return;
+      }
       const rawErrorText =
         error instanceof Error
           ? error.message
@@ -9709,6 +9778,9 @@ export function HealthDashboard({
         formatTimeVN(new Date()),
       );
     } finally {
+      if (chatAbortControllerRef.current === chatAbortController) {
+        chatAbortControllerRef.current = null;
+      }
       if (isCurrentRequest()) {
         setIsChatting(false);
         setChatProgress('');
@@ -9814,6 +9886,7 @@ export function HealthDashboard({
         },
         onOutputTranscript: (fragment) => {
           if (!isCurrentVoiceSession()) return;
+          setVoiceProgress('');
           voiceTurnIdsRef.current.userMsgId = null;
           voiceTranscriptDraftRef.current.user = '';
 
@@ -9861,11 +9934,28 @@ export function HealthDashboard({
         },
         onInterrupted: () => {
           if (!isCurrentVoiceSession()) return;
+          setVoiceProgress('');
           finalizeAssistantTurn();
         },
         onTurnComplete: () => {
           if (!isCurrentVoiceSession()) return;
+          setVoiceProgress('');
           finalizeAssistantTurn();
+        },
+        onInteractionStatus: (status) => {
+          if (!isCurrentVoiceSession()) return;
+          const normalized = status.trim().toLowerCase();
+          if (!normalized || normalized === 'idle' || normalized === 'none' || normalized === 'done') {
+            setVoiceProgress('');
+            return;
+          }
+          if (normalized.includes('search') || normalized.includes('ground')) {
+            setVoiceProgress('Trợ lý đang tra cứu thông tin y khoa...');
+            return;
+          }
+          if (normalized.includes('think') || normalized.includes('reason') || normalized.includes('process')) {
+            setVoiceProgress('Trợ lý đang phân tích câu hỏi...');
+          }
         },
         onLookupProgress: (message) => {
           if (!isCurrentVoiceSession()) return;
@@ -9930,8 +10020,33 @@ export function HealthDashboard({
                 )
               : { entries: [], failures: [] };
             const preparedProfiles = { ...profilesRef.current };
+            const indexedProfilesByMemberId: Record<string, HealthProfile> = {};
             for (const entry of prepared.entries) {
               preparedProfiles[entry.member.id] = entry.profile;
+              indexedProfilesByMemberId[entry.member.id] = entry.profile;
+            }
+            if (
+              isCurrentVoiceSession() &&
+              Object.keys(indexedProfilesByMemberId).length > 0
+            ) {
+              const nextProfiles = { ...profilesRef.current };
+              for (const [memberId, updatedProfile] of Object.entries(indexedProfilesByMemberId)) {
+                const latest = nextProfiles[memberId];
+                nextProfiles[memberId] = latest
+                  ? { ...latest, sources: updatedProfile.sources }
+                  : updatedProfile;
+              }
+              profilesRef.current = nextProfiles;
+              setProfiles((previous) => {
+                const merged = { ...previous };
+                for (const [memberId, updatedProfile] of Object.entries(indexedProfilesByMemberId)) {
+                  const existing = merged[memberId];
+                  merged[memberId] = existing
+                    ? { ...existing, sources: updatedProfile.sources }
+                    : updatedProfile;
+                }
+                return merged;
+              });
             }
             const lookup = executeFamilyHealthLookup({
               members: familyMembers,
@@ -12284,10 +12399,10 @@ export function HealthDashboard({
               <div className={`flex h-full min-h-0 w-full flex-col ${tabSlideClass}`}>
                 <section className="flex min-h-0 flex-1 flex-col overflow-hidden bg-white sm:rounded-2xl sm:border sm:border-slate-200/80 sm:shadow-sm">
                   {/* Toolbar tùy chỉnh mức độ cô đọng */}
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/70 px-4 py-2 sm:px-5">
+                  <div className="flex items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/70 px-3 py-2 sm:px-5">
                     <div className="flex items-center gap-1.5 min-w-0">
                       <Sparkles className="h-4 w-4 text-emerald-600 shrink-0" />
-                      <span className="text-xs font-bold text-slate-800">Trợ lý AI</span>
+                      <span className="truncate text-xs font-bold text-slate-800">Trợ lý AI</span>
                       {selectedMember?.name && (
                         <span className="hidden sm:inline-block truncate max-w-[140px] rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">
                           {selectedMember.name}
@@ -12295,7 +12410,19 @@ export function HealthDashboard({
                       )}
                     </div>
 
-                    <div className="flex items-center">
+                    <div className="flex shrink-0 items-center gap-2">
+                      {chatMessages.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={handleResetChat}
+                          title="Bắt đầu cuộc hội thoại mới"
+                          aria-label="Bắt đầu cuộc hội thoại mới"
+                          className="flex h-11 items-center gap-1.5 whitespace-nowrap rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 shadow-2xs transition hover:border-emerald-300 hover:bg-emerald-50 hover:text-emerald-800 active:scale-95"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5 shrink-0" />
+                          <span>Mới</span>
+                        </button>
+                      )}
                       <div
                         role="group"
                         aria-label="Mức độ chi tiết câu trả lời"
@@ -12304,7 +12431,7 @@ export function HealthDashboard({
                         <button
                           type="button"
                           onClick={() => handleDetailLevelChange('concise')}
-                          className={`flex h-8 w-9 items-center justify-center rounded-lg transition active:scale-95 ${
+                          className={`flex h-10 w-10 items-center justify-center rounded-lg transition active:scale-95 ${
                             assistantDetailLevel === 'concise'
                               ? 'bg-white text-emerald-700 shadow-xs'
                               : 'text-slate-500 hover:text-slate-800'
@@ -12318,7 +12445,7 @@ export function HealthDashboard({
                         <button
                           type="button"
                           onClick={() => handleDetailLevelChange('balanced')}
-                          className={`flex h-8 w-9 items-center justify-center rounded-lg transition active:scale-95 ${
+                          className={`flex h-10 w-10 items-center justify-center rounded-lg transition active:scale-95 ${
                             assistantDetailLevel === 'balanced'
                               ? 'bg-white text-emerald-700 shadow-xs'
                               : 'text-slate-500 hover:text-slate-800'
@@ -12332,7 +12459,7 @@ export function HealthDashboard({
                         <button
                           type="button"
                           onClick={() => handleDetailLevelChange('detailed')}
-                          className={`flex h-8 w-9 items-center justify-center rounded-lg transition active:scale-95 ${
+                          className={`flex h-10 w-10 items-center justify-center rounded-lg transition active:scale-95 ${
                             assistantDetailLevel === 'detailed'
                               ? 'bg-white text-emerald-700 shadow-xs'
                               : 'text-slate-500 hover:text-slate-800'
@@ -12452,26 +12579,44 @@ export function HealthDashboard({
                       role="status"
                       className="flex shrink-0 items-start gap-2 border-t border-amber-200 bg-amber-50/90 px-3 py-2 text-xs text-amber-900 sm:px-5"
                     >
-                      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
-                      <div className="min-w-0 flex-1 leading-relaxed">
+                      <AlertTriangle className="mt-2.5 h-4 w-4 shrink-0 text-amber-600" />
+                      <div className="min-w-0 flex-1 py-1.5 leading-relaxed">
                         <span>{voiceNotice}</span>
-                        {canManageAiResources && isUpstreamQuotaOrTransientNotice(voiceNotice) && (
-                          <button
-                            type="button"
-                            onClick={() => setShowAiResourcesModal(true)}
-                            className="ml-2 inline-flex items-center font-bold text-amber-800 underline underline-offset-2 hover:text-amber-950"
-                          >
-                            Mở Tài nguyên AI
-                          </button>
-                        )}
+                        <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                          {(voiceState === 'idle' || voiceState === 'error') &&
+                            !isChatting &&
+                            selectedMember &&
+                            selectedProfile && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setVoiceNotice('');
+                                  void startVoiceConversation();
+                                }}
+                                className="inline-flex min-h-11 items-center gap-1.5 whitespace-nowrap rounded-lg border border-amber-300 bg-white px-3 text-xs font-bold text-amber-900 transition hover:bg-amber-100 active:scale-95"
+                              >
+                                <RefreshCw className="h-3.5 w-3.5 shrink-0" />
+                                <span>Thử kết nối lại</span>
+                              </button>
+                            )}
+                          {canManageAiResources && isUpstreamQuotaOrTransientNotice(voiceNotice) && (
+                            <button
+                              type="button"
+                              onClick={() => setShowAiResourcesModal(true)}
+                              className="inline-flex min-h-11 items-center whitespace-nowrap px-1 font-bold text-amber-800 underline underline-offset-2 hover:text-amber-950"
+                            >
+                              Mở Tài nguyên AI
+                            </button>
+                          )}
+                        </div>
                       </div>
                       <button
                         type="button"
                         onClick={() => setVoiceNotice('')}
                         aria-label="Đóng thông báo thoại"
-                        className="rounded-lg p-1 text-amber-700 hover:bg-amber-100"
+                        className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-amber-700 hover:bg-amber-100 active:scale-95"
                       >
-                        <X className="h-3.5 w-3.5" />
+                        <X className="h-4 w-4" />
                       </button>
                     </div>
                   )}
@@ -12516,18 +12661,30 @@ export function HealthDashboard({
                       >
                         <AudioLines className="h-5 w-5" />
                       </button>
-                      <button
-                        type="submit"
-                        aria-label="Gửi câu hỏi"
-                        disabled={isChatting || !chatInput.trim()}
-                        className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl transition active:scale-95 disabled:cursor-not-allowed disabled:opacity-40 ${
-                          chatInput.trim()
-                            ? 'bg-emerald-600 text-white shadow-sm hover:bg-emerald-700'
-                            : 'border border-slate-200 bg-slate-100 text-slate-400'
-                        }`}
-                      >
-                        <Send className="h-4 w-4" />
-                      </button>
+                      {isChatting ? (
+                        <button
+                          type="button"
+                          onClick={handleStopChat}
+                          aria-label="Dừng trả lời"
+                          title="Dừng trả lời"
+                          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-rose-600 text-white shadow-sm transition hover:bg-rose-700 active:scale-95"
+                        >
+                          <Square className="h-4 w-4 fill-current" />
+                        </button>
+                      ) : (
+                        <button
+                          type="submit"
+                          aria-label="Gửi câu hỏi"
+                          disabled={!chatInput.trim()}
+                          className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl transition active:scale-95 disabled:cursor-not-allowed disabled:opacity-40 ${
+                            chatInput.trim()
+                              ? 'bg-emerald-600 text-white shadow-sm hover:bg-emerald-700'
+                              : 'border border-slate-200 bg-slate-100 text-slate-400'
+                          }`}
+                        >
+                          <Send className="h-4 w-4" />
+                        </button>
+                      )}
                     </form>
                   ) : (
                     <div
@@ -12629,6 +12786,17 @@ export function HealthDashboard({
                       </div>
 
                       <div className="flex shrink-0 items-center gap-1.5">
+                        {voiceState === 'speaking' && (
+                          <button
+                            type="button"
+                            onClick={() => voiceControllerRef.current?.interruptPlayback()}
+                            aria-label="Ngắt tiếng AI"
+                            title="Ngắt tiếng AI ngay"
+                            className="flex h-11 w-11 items-center justify-center rounded-xl border border-amber-300 bg-amber-50 text-amber-700 transition hover:bg-amber-100 active:scale-95"
+                          >
+                            <VolumeX className="h-4 w-4" />
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={handleToggleVoiceMute}

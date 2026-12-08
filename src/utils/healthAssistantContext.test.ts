@@ -226,4 +226,34 @@ describe('health assistant context', () => {
     ]);
     expect(unapprovedRedirect).toEqual({ citations: [], trusted: false });
   });
+
+  it('classifies personal imaging and ultrasound result checks as personal records rather than web searches', () => {
+    expect(
+      isPersonalHealthHistoryQuery('Kết quả siêu âm tuyến giáp của An có sao không?', ['Trương Minh An']),
+    ).toBe(true);
+    expect(
+      createMedicalSearchQuery('Kết quả siêu âm tuyến giáp của An có sao không?', 'Trương Minh An'),
+    ).toBe('');
+    expect(
+      isPersonalHealthHistoryQuery('Nội soi dạ dày của tôi gần nhất ra kết quả gì?'),
+    ).toBe(true);
+    expect(
+      isPersonalHealthHistoryQuery('Siêu âm tuyến giáp bình thường kích thước bao nhiêu?'),
+    ).toBe(false);
+  });
+
+  it('preserves alphanumeric clinical markers like HbA1c, B12, D3, and COVID-19 while stripping personal numbers', () => {
+    const query = createMedicalSearchQuery(
+      'Nguyễn An có HbA1c và thiếu Vitamin B12, D3 sau COVID-19 thì nên ăn gì, tránh gì, ngày 27/11/2026?',
+      'Nguyễn An',
+    );
+
+    expect(query).toContain('HbA1c');
+    expect(query).toContain('B12');
+    expect(query).toContain('D3');
+    expect(query).toContain('COVID-19');
+    expect(query).not.toContain('Nguyễn An');
+    expect(query).not.toContain('27');
+    expect(query).not.toContain('2026');
+  });
 });

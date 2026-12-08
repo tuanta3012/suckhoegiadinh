@@ -17,6 +17,7 @@ import {
   DEFAULT_GEMINI_LIVE_VOICE_NAME,
   GEMINI_LIVE_VOICE_MODEL,
   HEALTH_VOICE_TOOL_DECLARATIONS,
+  resolveValidatedLiveVoiceName,
   type VoiceConnectionState,
   type VoiceMicMode,
   type VoiceSessionContextPayload,
@@ -126,6 +127,7 @@ export interface LiveVoiceSessionCallbacks {
   onCitations: (citations: HealthAssistantCitation[]) => void;
   onInterrupted: () => void;
   onTurnComplete: () => void;
+  onInteractionStatus?: (status: string) => void;
   onAudioLevel?: (level: number) => void;
   onLookupProgress?: (message: string | null, periodic?: boolean) => void;
   onLookupFamilyDetails: (
@@ -350,6 +352,9 @@ export async function startLiveVoiceSession(
     if (closed) return;
     const float32 = base64Pcm16ToFloat32(base64Pcm);
     if (float32.length === 0) return;
+    if (outputAudioCtx.state === 'suspended') {
+      void outputAudioCtx.resume().catch(() => {});
+    }
 
     const rms = computeAudioRms(float32);
     isAiSpeaking = true;
@@ -532,7 +537,7 @@ export async function startLiveVoiceSession(
           } catch {}
           reject(new Error('Kết nối WebSocket thoại bị quá thời gian chờ.'));
         }
-      }, 25_000);
+      }, 30_000);
 
       socket.onmessage = (event) => {
         let msg: Record<string, unknown>;
@@ -564,6 +569,8 @@ export async function startLiveVoiceSession(
           callbacks.onInterrupted();
         } else if (msg.type === 'turn_complete') {
           callbacks.onTurnComplete();
+        } else if (msg.type === 'interaction_status' && typeof msg.status === 'string') {
+          callbacks.onInteractionStatus?.(msg.status);
         } else if (msg.type === 'tool_request' && typeof msg.id === 'string' && typeof msg.name === 'string') {
           const args = (msg.args && typeof msg.args === 'object' ? msg.args : {}) as {
             memberQuery?: string;
@@ -655,6 +662,14 @@ export async function startLiveVoiceSession(
     const extraMemberNames = callbacks.context.familyContexts.map((ctx) => ctx.memberName);
     let lastError: unknown = unavailableReason ? new Error(unavailableReason) : undefined;
 
+    let resolvedVoiceName: string = DEFAULT_GEMINI_LIVE_VOICE_NAME;
+    if (candidateProjects.length > 0) {
+      resolvedVoiceName = await resolveValidatedLiveVoiceName(
+        new GoogleGenAI({ apiKey: candidateProjects[0].apiKey, apiVersion: 'v1beta' }),
+        DEFAULT_GEMINI_LIVE_VOICE_NAME,
+      );
+    }
+
     for (const project of candidateProjects) {
       if (closed) return;
       try {
@@ -685,7 +700,7 @@ export async function startLiveVoiceSession(
               outputAudioTranscription: {},
               speechConfig: {
                 voiceConfig: {
-                  prebuiltVoiceConfig: { voiceName: DEFAULT_GEMINI_LIVE_VOICE_NAME },
+                  prebuiltVoiceConfig: { voiceName: resolvedVoiceName },
                 },
               },
               tools: [{ functionDeclarations: HEALTH_VOICE_TOOL_DECLARATIONS }],
@@ -720,6 +735,9 @@ export async function startLiveVoiceSession(
                 }
                 if (content?.turnComplete) {
                   callbacks.onTurnComplete();
+                }
+                if (content?.interactionStatus) {
+                  callbacks.onInteractionStatus?.(String(content.interactionStatus));
                 }
 
                 for (const call of message.toolCall?.functionCalls ?? []) {

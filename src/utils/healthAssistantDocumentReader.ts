@@ -36,7 +36,11 @@ async function readSourceForAssistant(
   member: HealthAssistantProfileInput['member'],
   source: HealthSource,
   localSourceOwnerKey?: string,
+  signal?: AbortSignal,
 ) {
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError');
+  }
   const cacheKey = getSourceCacheKey(source, localSourceOwnerKey);
   const cached = await healthAssistantDocumentCache.get(cacheKey);
   if (cached) return cached;
@@ -49,7 +53,10 @@ async function readSourceForAssistant(
           type: source.mimeType || blob.type || 'application/octet-stream',
         });
       })();
-  const result = await extractHealthEventWithProgress(file, member, undefined, { isAutoDetect: false });
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError');
+  }
+  const result = await extractHealthEventWithProgress(file, member, undefined, { isAutoDetect: false, signal });
   const ocrResult: CachedHealthAssistantOcr = {
     contentIndexPages: result.contentIndexPages,
     contentIndexComplete: result.contentIndexComplete,
@@ -66,6 +73,7 @@ export async function prepareHealthAssistantProfiles(
   options: {
     canReadDriveSources: boolean;
     localSourceOwnerKey?: string;
+    signal?: AbortSignal;
     onProgress?: (progress: {
       memberName: string;
       fileName: string;
@@ -74,6 +82,9 @@ export async function prepareHealthAssistantProfiles(
     }) => void;
   },
 ): Promise<PreparedHealthAssistantProfiles> {
+  if (options.signal?.aborted) {
+    throw options.signal.reason instanceof Error ? options.signal.reason : new DOMException('Aborted', 'AbortError');
+  }
   if (!isExplicitOriginalDocumentRequest(question)) {
     return { entries: [...entries], failures: [] };
   }
@@ -96,6 +107,7 @@ export async function prepareHealthAssistantProfiles(
   const failures: HealthAssistantDocumentReadFailure[] = [];
 
   await Promise.all(candidates.map(async ({ member, source }, index) => {
+    if (options.signal?.aborted) return;
     options.onProgress?.({
       memberName: member.name,
       fileName: source.fileName,
@@ -112,7 +124,7 @@ export async function prepareHealthAssistantProfiles(
     }
 
     try {
-      const result = await readSourceForAssistant(member, source, options.localSourceOwnerKey);
+      const result = await readSourceForAssistant(member, source, options.localSourceOwnerKey, options.signal);
       if (result.contentIndexPages.length === 0) {
         failures.push({
           memberName: member.name,
@@ -143,6 +155,9 @@ export async function prepareHealthAssistantProfiles(
         profile: { ...entry.profile, sources },
       });
     } catch (error) {
+      if (options.signal?.aborted) {
+        throw error;
+      }
       failures.push({
         memberName: member.name,
         fileName: source.fileName,
@@ -150,6 +165,10 @@ export async function prepareHealthAssistantProfiles(
       });
     }
   }));
+
+  if (options.signal?.aborted) {
+    throw options.signal.reason instanceof Error ? options.signal.reason : new DOMException('Aborted', 'AbortError');
+  }
 
   return {
     entries: entries.map((entry) => preparedEntries.get(entry.member.id) || entry),

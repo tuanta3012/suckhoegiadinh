@@ -65,6 +65,18 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function textMatchesToken(normalizedHaystack: string, token: string): boolean {
+  if (!token || !normalizedHaystack) return false;
+  if (token.length === 1) {
+    return new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(token)}(?:$|[^a-z0-9])`).test(normalizedHaystack);
+  }
+  return normalizedHaystack.includes(token);
+}
+
 function queryTokens(question: string): string[] {
   const normalizedQuestion = normalizeVietnamese(question);
   const tokens = new Set(
@@ -72,6 +84,21 @@ function queryTokens(question: string): string[] {
       .split(/[^\p{L}\p{N}]+/u)
       .filter((token) => token.length > 1 && !STOP_WORDS.has(token)),
   );
+  // Extract single-character clinical markers (blood types A/B/O, Vitamin C/D/E, Potassium K, Hepatitis A/B/C)
+  const rawUpperMatches = question.matchAll(/(?<![\p{L}\p{N}])([ABCDEKO])(?![\p{L}\p{N}])/gu);
+  for (const match of rawUpperMatches) {
+    const code = match[1].toLowerCase();
+    tokens.add(code);
+    if (code === 'k') tokens.add('kali');
+  }
+  const contextualSingleChars = normalizedQuestion.matchAll(
+    /\b(?:nhom mau|mau|vitamin|viem gan|chi so|xet nghiem|kali|loai|tuyp|type)\s+([abcdeko])\b/g,
+  );
+  for (const match of contextualSingleChars) {
+    const code = match[1];
+    tokens.add(code);
+    if (code === 'k') tokens.add('kali');
+  }
   for (const { phrase, synonyms } of CLINICAL_TERM_SYNONYMS) {
     if (!new RegExp(`(?:^|\\s)${phrase}(?:\\s|$)`).test(normalizedQuestion)) continue;
     for (const synonym of synonyms) {
@@ -264,20 +291,17 @@ function buildSearchDocuments(
 
 function scoreDocument(document: SearchDocument, normalizedQuestion: string, tokens: string[]): number {
   if (tokens.length === 0) return 0;
-  const matches = tokens.filter((token) => document.normalizedText.includes(token));
+  const matches = tokens.filter((token) => textMatchesToken(document.normalizedText, token));
   if (matches.length === 0) return 0;
 
   const coverage = matches.length / tokens.length;
   const exactPhrase = normalizeVietnamese(document.text).includes(normalizedQuestion);
-  const titleMatches = tokens.filter((token) =>
-    normalizeVietnamese(document.sourceTitle).includes(token),
-  ).length;
-  const eventTitleMatches = tokens.filter((token) =>
-    normalizeVietnamese(document.eventTitle || '').includes(token),
-  ).length;
-  const fieldMatches = tokens.filter((token) =>
-    normalizeVietnamese(document.field || '').includes(token),
-  ).length;
+  const normalizedTitle = normalizeVietnamese(document.sourceTitle);
+  const normalizedEventTitle = normalizeVietnamese(document.eventTitle || '');
+  const normalizedField = normalizeVietnamese(document.field || '');
+  const titleMatches = tokens.filter((token) => textMatchesToken(normalizedTitle, token)).length;
+  const eventTitleMatches = tokens.filter((token) => textMatchesToken(normalizedEventTitle, token)).length;
+  const fieldMatches = tokens.filter((token) => textMatchesToken(normalizedField, token)).length;
   const completenessBoost = document.completeness === 'complete' ? 1 : 0;
   return coverage * 12 + matches.length * 2 + titleMatches * 8 + eventTitleMatches * 3 +
     fieldMatches + (exactPhrase ? 8 : 0) + completenessBoost;
@@ -403,7 +427,7 @@ export function sanitizeHealthEventForAssistant(
 
 function queryMatchesText(tokens: string[], value: unknown): boolean {
   const normalized = normalizeVietnamese(String(value || ''));
-  return tokens.some((token) => normalized.includes(token));
+  return tokens.some((token) => textMatchesToken(normalized, token));
 }
 
 function summarizeHealthEventForVoice(event: HealthEvent, question: string): Record<string, unknown> {
@@ -432,7 +456,7 @@ function summarizeHealthEventForVoice(event: HealthEvent, question: string): Rec
     queryMatchesText(tokens, diagnosis),
   );
   const diagnoses = (diagnosisMatches.length > 0 ? diagnosisMatches : event.diagnoses || []).slice(0, 4);
-  const medicationTopic = /(?:thuoc|don|lieu|uong|phac do)/.test(normalizeVietnamese(question));
+  const medicationTopic = /(?:thuoc|don|lieu|uong|phac do)/.test(normalizedQuestion);
   const medicationMatches = medicationTopic
     ? (event.medications || []).filter((medication) =>
         queryMatchesText(tokens, `${medication.name} ${medication.dosage || ''}`),
@@ -440,14 +464,45 @@ function summarizeHealthEventForVoice(event: HealthEvent, question: string): Rec
     : [];
   const medications = (medicationMatches.length > 0
     ? medicationMatches
-    : medicationTopic ? event.medications || [] : []
-  ).slice(0, 4);
+    : event.medications || []
+  ).slice(0, medicationTopic ? 4 : 3);
 
-  return {
+  const imagingMatches = (event.imagingResults || []).filter((img) =>
+    queryMatchesText(tokens, `${img.modality} ${img.findings} ${img.conclusion}`),
+  );
+  const imagingResults = (imagingMatches.length > 0 ? imagingMatches : event.imagingResults || []).slice(0, 3);
+
+  const vaccinationMatches = (event.vaccinations || []).filter((vac) =>
+    queryMatchesText(tokens, `${vac.vaccineName} ${vac.targetDisease || ''}`),
+  );
+  const vaccinations = (vaccinationMatches.length > 0 ? vaccinationMatches : event.vaccinations || []).slice(0, 3);
+
+  const sanitizedExtracted = event.extractedData && isRecord(event.extractedData)
+    ? Object.entries(event.extractedData)
+        .sort(([keyA, valA], [keyB, valB]) => {
+          const matchA = queryMatchesText(tokens, `${keyA} ${JSON.stringify(valA)}`) ? 1 : 0;
+          const matchB = queryMatchesText(tokens, `${keyB} ${JSON.stringify(valB)}`) ? 1 : 0;
+          return matchB - matchA;
+        })
+        .slice(0, 4)
+        .reduce<Record<string, unknown>>((acc, [key, value]) => {
+          const sanitized = sanitizeAssistantValue(value);
+          if (sanitized !== undefined) acc[key.slice(0, 80)] = sanitized;
+          return acc;
+        }, {})
+    : undefined;
+
+  const hasVitals = event.vitals && Object.values(event.vitals).some((v) => v !== null && v !== undefined && v !== '');
+  const hasPhysicalExam =
+    event.physicalExam && Object.values(event.physicalExam).some((v) => v !== null && v !== undefined && v !== '');
+
+  const summary: Record<string, unknown> = {
     ...(event.title ? { title: event.title.slice(0, 120) } : {}),
     ...(event.documentIssuedDate || event.date
       ? { date: (event.documentIssuedDate || event.date).slice(0, 40) }
       : {}),
+    ...(event.facility ? { facility: event.facility.slice(0, 100) } : {}),
+    ...(event.doctorName ? { doctorName: event.doctorName.slice(0, 80) } : {}),
     ...(event.sourceFileName ? { sourceFileName: event.sourceFileName.slice(0, 160) } : {}),
     ...(diagnoses.length > 0 ? { diagnoses: diagnoses.map((item) => item.slice(0, 140)) } : {}),
     ...(metrics.length > 0
@@ -474,11 +529,59 @@ function summarizeHealthEventForVoice(event: HealthEvent, question: string): Rec
           })),
         }
       : {}),
+    ...(imagingResults.length > 0
+      ? {
+          imagingResults: imagingResults.map((img) => ({
+            modality: img.modality.slice(0, 80),
+            findings: img.findings.replace(/\s+/g, ' ').slice(0, 200),
+            conclusion: img.conclusion.replace(/\s+/g, ' ').slice(0, 200),
+          })),
+        }
+      : {}),
+    ...(vaccinations.length > 0
+      ? {
+          vaccinations: vaccinations.map((vac) => ({
+            vaccineName: vac.vaccineName.slice(0, 100),
+            ...(vac.targetDisease ? { targetDisease: vac.targetDisease.slice(0, 80) } : {}),
+            ...(vac.doseNumber !== undefined ? { doseNumber: vac.doseNumber } : {}),
+            administeredDate: vac.administeredDate.slice(0, 40),
+            ...(vac.nextDoseDate ? { nextDoseDate: vac.nextDoseDate.slice(0, 40) } : {}),
+          })),
+        }
+      : {}),
+    ...(event.hospitalization
+      ? {
+          hospitalization: {
+            ...(event.hospitalization.admissionDate ? { admissionDate: event.hospitalization.admissionDate.slice(0, 40) } : {}),
+            ...(event.hospitalization.dischargeDate ? { dischargeDate: event.hospitalization.dischargeDate.slice(0, 40) } : {}),
+            ...(event.hospitalization.department ? { department: event.hospitalization.department.slice(0, 80) } : {}),
+            ...(event.hospitalization.treatmentSummary
+              ? { treatmentSummary: event.hospitalization.treatmentSummary.replace(/\s+/g, ' ').slice(0, 200) }
+              : {}),
+            ...(event.hospitalization.surgicalNotes
+              ? { surgicalNotes: event.hospitalization.surgicalNotes.replace(/\s+/g, ' ').slice(0, 160) }
+              : {}),
+          },
+        }
+      : {}),
+    ...(hasVitals ? { vitals: sanitizeAssistantValue(event.vitals) } : {}),
+    ...(hasPhysicalExam ? { physicalExam: sanitizeAssistantValue(event.physicalExam) } : {}),
+    ...(sanitizedExtracted && Object.keys(sanitizedExtracted).length > 0 ? { extractedData: sanitizedExtracted } : {}),
     ...(event.nextFollowUp ? { nextFollowUp: event.nextFollowUp.slice(0, 60) } : {}),
-    ...(event.advice && /(?:dan do|loi khuyen|can lam gi|nen lam gi|tai kham)/.test(normalizeVietnamese(question))
-      ? { advice: event.advice.replace(/\s+/g, ' ').slice(0, 240) }
+    ...(event.expectedResultDate ? { expectedResultDate: event.expectedResultDate.slice(0, 60) } : {}),
+    ...(event.advice ? { advice: event.advice.replace(/\s+/g, ' ').slice(0, 220) } : {}),
+    ...(event.recommendations?.length
+      ? { recommendations: event.recommendations.slice(0, 3).map((rec) => rec.replace(/\s+/g, ' ').slice(0, 120)) }
       : {}),
   };
+
+  // Bound serialized Voice event size to keep WebSocket tool payloads fast
+  const maxVoiceChars = 2_400;
+  for (const field of ['recommendations', 'physicalExam', 'vitals', 'advice', 'extractedData'] as const) {
+    if (JSON.stringify(summary).length <= maxVoiceChars) break;
+    delete summary[field];
+  }
+  return summary;
 }
 
 export function retrieveAssistantMatchedEvents(

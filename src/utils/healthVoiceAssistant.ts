@@ -1,4 +1,4 @@
-import { Behavior, Type, type FunctionDeclaration } from '@google/genai';
+import { Behavior, Type, type FunctionDeclaration, type GoogleGenAI } from '@google/genai';
 import type { FamilyMember, HealthProfile } from '../types';
 import { sanitizeAssistantResponseText } from './assistantMessageFormatting';
 import { normalizeVietnamese } from './formatters';
@@ -14,6 +14,9 @@ import {
 } from './healthAssistantContext';
 import { buildCurrentHealthSnapshot } from './healthCurrentSnapshot';
 import { buildAssistantOverviewContext } from './healthAssistantOverview';
+import { buildDailyMedicationSchedule } from './medicationReminderService';
+import { calculateCycleMetrics, formatToIsoDate } from './menstrualCycleService';
+import { parseFollowUpDate } from './followUpReminders';
 import {
   retrieveAssistantMatchedEvents,
   retrieveHealthAssistantEvidence,
@@ -22,6 +25,107 @@ import {
 
 export const GEMINI_LIVE_VOICE_MODEL = 'gemini-4-live' as const;
 export const DEFAULT_GEMINI_LIVE_VOICE_NAME = 'Pegasus' as const;
+const LIVE_VOICE_FALLBACK_ORDER = ['Charon', 'Orus', 'Fenrir', 'Puck', 'Iapetus'] as const;
+const LIVE_VOICE_CACHE_TTL_MS = 30 * 60_000;
+
+interface CachedLiveVoiceResolution {
+  preferredVoice: string;
+  resolvedVoice: string;
+  validatedAt: number;
+}
+
+let cachedLiveVoiceResolution: CachedLiveVoiceResolution | null = null;
+let pendingVoiceValidationPromise: Promise<string> | null = null;
+
+export function resetValidatedLiveVoiceCache(): void {
+  cachedLiveVoiceResolution = null;
+  pendingVoiceValidationPromise = null;
+}
+
+export async function resolveValidatedLiveVoiceName(
+  aiClient: Pick<GoogleGenAI, 'voices'> | undefined | null,
+  preferredVoice: string = DEFAULT_GEMINI_LIVE_VOICE_NAME,
+  timeoutMs = 2_000,
+): Promise<string> {
+  const now = Date.now();
+  if (
+    cachedLiveVoiceResolution &&
+    cachedLiveVoiceResolution.preferredVoice === preferredVoice &&
+    now - cachedLiveVoiceResolution.validatedAt < LIVE_VOICE_CACHE_TTL_MS
+  ) {
+    return cachedLiveVoiceResolution.resolvedVoice;
+  }
+
+  if (!aiClient?.voices || typeof aiClient.voices.list !== 'function') {
+    return preferredVoice;
+  }
+
+  if (pendingVoiceValidationPromise) {
+    return pendingVoiceValidationPromise;
+  }
+
+  pendingVoiceValidationPromise = (async () => {
+    try {
+      const response = await Promise.race([
+        aiClient.voices.list({ type: ['prebuilt'], page_size: 200 }),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+      ]);
+      const voices = response?.voices;
+      if (!Array.isArray(voices) || voices.length === 0) {
+        return preferredVoice;
+      }
+
+      const preferredLower = preferredVoice.trim().toLowerCase();
+      const matchedPreferred = voices.find((voice) => {
+        const id = voice.id?.trim();
+        const displayName = voice.display_name?.trim();
+        return (
+          id?.toLowerCase() === preferredLower ||
+          displayName?.toLowerCase() === preferredLower
+        );
+      });
+
+      let resolvedVoice: string;
+      if (matchedPreferred) {
+        resolvedVoice = matchedPreferred.id?.trim() || matchedPreferred.display_name?.trim() || preferredVoice;
+      } else {
+        const byLower = new Map<string, string>();
+        for (const voice of voices) {
+          const id = voice.id?.trim();
+          const displayName = voice.display_name?.trim();
+          const value = id || displayName;
+          if (!value) continue;
+          if (id) byLower.set(id.toLowerCase(), value);
+          if (displayName) byLower.set(displayName.toLowerCase(), value);
+        }
+
+        const priorityMatch = LIVE_VOICE_FALLBACK_ORDER.map((name) => byLower.get(name.toLowerCase())).find(Boolean);
+        const maleMatch = voices.find((v) => v.gender?.toLowerCase() === 'male');
+        resolvedVoice =
+          priorityMatch ||
+          maleMatch?.id?.trim() ||
+          maleMatch?.display_name?.trim() ||
+          voices[0]?.id?.trim() ||
+          voices[0]?.display_name?.trim() ||
+          'Charon';
+        console.warn(`[Voice Live] Giọng "${preferredVoice}" không có trong danh mục prebuilt, chuyển sang "${resolvedVoice}".`);
+      }
+
+      cachedLiveVoiceResolution = {
+        preferredVoice,
+        resolvedVoice,
+        validatedAt: Date.now(),
+      };
+      return resolvedVoice;
+    } catch {
+      return preferredVoice;
+    } finally {
+      pendingVoiceValidationPromise = null;
+    }
+  })();
+
+  return pendingVoiceValidationPromise;
+}
 
 export type VoiceMicMode = 'hands_free' | 'push_to_talk';
 export type VoiceConnectionState = 'idle' | 'connecting' | 'listening' | 'speaking' | 'muted' | 'error';
@@ -81,6 +185,167 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
 }
 
+function compactVoiceOverview(
+  overviewRaw: unknown,
+  summaryOnly = false,
+): Record<string, unknown> | undefined {
+  if (!isRecord(overviewRaw)) return undefined;
+  const result: Record<string, unknown> = {};
+
+  if (isRecord(overviewRaw.medicationSchedule)) {
+    const med = overviewRaw.medicationSchedule;
+    const totalDoses = typeof med.totalDoses === 'number' ? med.totalDoses : 0;
+    const takenDoses = typeof med.takenDoses === 'number' ? med.takenDoses : 0;
+    const slots = Array.isArray(med.doses)
+      ? med.doses
+          .slice(0, summaryOnly ? 2 : 4)
+          .map((slot) => {
+            if (!isRecord(slot)) return null;
+            const slotDoses = Array.isArray(slot.doses)
+              ? slot.doses.slice(0, summaryOnly ? 2 : 4).map((d) =>
+                  isRecord(d)
+                    ? {
+                        name: typeof d.name === 'string' ? d.name.slice(0, 60) : '',
+                        ...(typeof d.amount === 'string' ? { amount: d.amount.slice(0, 30) } : {}),
+                        taken: Boolean(d.taken),
+                      }
+                    : null,
+                ).filter(Boolean)
+              : [];
+            return {
+              slot: typeof slot.slot === 'string' ? slot.slot.slice(0, 30) : '',
+              ...(typeof slot.time === 'string' ? { time: slot.time.slice(0, 12) } : {}),
+              doses: slotDoses,
+            };
+          })
+          .filter(Boolean)
+      : [];
+    if (totalDoses > 0 || slots.length > 0) {
+      result.todayMedication = {
+        ...(typeof med.date === 'string' ? { date: med.date.slice(0, 20) } : {}),
+        takenDoses,
+        totalDoses,
+        ...(slots.length > 0 && !summaryOnly ? { slots } : {}),
+      };
+    }
+  }
+
+  if (isRecord(overviewRaw.followUps)) {
+    const nextFollowUp =
+      typeof overviewRaw.followUps.nextFollowUp === 'string'
+        ? overviewRaw.followUps.nextFollowUp.slice(0, 40)
+        : undefined;
+    const appointments = Array.isArray(overviewRaw.followUps.appointments)
+      ? overviewRaw.followUps.appointments.slice(0, summaryOnly ? 1 : 2).map((apt) =>
+          isRecord(apt)
+            ? {
+                ...(typeof apt.followUp === 'string' ? { followUp: apt.followUp.slice(0, 40) } : {}),
+                ...(typeof apt.eventTitle === 'string' ? { eventTitle: apt.eventTitle.slice(0, 60) } : {}),
+              }
+            : null,
+        ).filter(Boolean)
+      : [];
+    if (nextFollowUp || appointments.length > 0) {
+      result.followUps = {
+        ...(nextFollowUp ? { nextFollowUp } : {}),
+        ...(appointments.length > 0 && !summaryOnly ? { appointments } : {}),
+      };
+    }
+  }
+
+  if (isRecord(overviewRaw.menstrualCycle)) {
+    const cycle = overviewRaw.menstrualCycle;
+    result.menstrualCycle = {
+      ...(typeof cycle.assessment === 'string' ? { assessment: cycle.assessment.slice(0, 80) } : {}),
+      ...(typeof cycle.averageCycleLengthDays === 'number'
+        ? { averageCycleLengthDays: cycle.averageCycleLengthDays }
+        : {}),
+      ...(typeof cycle.regularityStatus === 'string'
+        ? { regularityStatus: cycle.regularityStatus.slice(0, 30) }
+        : {}),
+    };
+  }
+
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
+function buildCompactVoiceOverviewFromProfile(
+  profile: HealthProfile,
+  summaryOnly = false,
+): Record<string, unknown> | undefined {
+  const todayIso = formatToIsoDate(new Date());
+  const todayTime = Date.parse(`${todayIso}T00:00:00`);
+  const result: Record<string, unknown> = {};
+
+  const schedule = buildDailyMedicationSchedule(profile, { todayIso });
+  const slots = schedule.slots
+    .filter((slot) => slot.doses.length > 0)
+    .slice(0, summaryOnly ? 2 : 4)
+    .map((slot) => ({
+      slot: slot.label.slice(0, 30),
+      ...(slot.time ? { time: slot.time.slice(0, 12) } : {}),
+      doses: slot.doses.slice(0, summaryOnly ? 2 : 4).map((dose) => ({
+        name: (dose.name || '').slice(0, 60),
+        ...(dose.dosePerIntake ? { amount: dose.dosePerIntake.slice(0, 30) } : {}),
+        taken: Boolean(dose.taken),
+      })),
+    }));
+  if (schedule.totalDoses > 0 || slots.length > 0) {
+    result.todayMedication = {
+      date: schedule.dateIso.slice(0, 20),
+      takenDoses: schedule.takenDoses,
+      totalDoses: schedule.totalDoses,
+      ...(slots.length > 0 && !summaryOnly ? { slots } : {}),
+    };
+  }
+
+  const eligibleFollowUps = (profile.timeline || [])
+    .filter((event) => typeof event.nextFollowUp === 'string' && event.nextFollowUp.trim())
+    .map((event) => {
+      const parsedDate = parseFollowUpDate(event.nextFollowUp || '');
+      const date = parsedDate ? formatToIsoDate(parsedDate) : undefined;
+      return {
+        date,
+        eventTitle: event.title,
+        followUp: event.nextFollowUp?.trim(),
+      };
+    })
+    .filter((item) => {
+      if (!item.date) return false;
+      return Date.parse(`${item.date}T00:00:00`) >= todayTime - 14 * 24 * 60 * 60 * 1000;
+    })
+    .sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+  if (eligibleFollowUps.length > 0) {
+    const nextFollowUp = eligibleFollowUps[0]?.followUp?.slice(0, 40);
+    const appointments = eligibleFollowUps.slice(0, summaryOnly ? 1 : 2).map((apt) => ({
+      ...(apt.followUp ? { followUp: apt.followUp.slice(0, 40) } : {}),
+      ...(apt.eventTitle ? { eventTitle: apt.eventTitle.slice(0, 60) } : {}),
+    }));
+    result.followUps = {
+      ...(nextFollowUp ? { nextFollowUp } : {}),
+      ...(appointments.length > 0 && !summaryOnly ? { appointments } : {}),
+    };
+  }
+
+  const cycles = profile.cycles || [];
+  if (cycles.length > 0) {
+    const metrics = calculateCycleMetrics(cycles, profile.cycleSettings, todayIso);
+    result.menstrualCycle = {
+      ...(metrics.healthAssessmentLabel
+        ? { assessment: metrics.healthAssessmentLabel.slice(0, 80) }
+        : {}),
+      ...(typeof metrics.averageCycleLength === 'number'
+        ? { averageCycleLengthDays: metrics.averageCycleLength }
+        : {}),
+      ...(metrics.regularityStatus
+        ? { regularityStatus: String(metrics.regularityStatus).slice(0, 30) }
+        : {}),
+    };
+  }
+
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
 export function compactVoiceProfile(
   profile: unknown,
   options: { maxEvents?: number; summaryOnly?: boolean } = {},
@@ -99,7 +364,32 @@ export function compactVoiceProfile(
           recentDiagnoses: [],
           notableMetrics: [],
         };
-  if (!options.summaryOnly) return { currentHealthSnapshot: snapshot };
+  const buildOverviewSummary = (summaryOnly: boolean) =>
+    isRecord(profileRecord.assistantOverview)
+      ? compactVoiceOverview(profileRecord.assistantOverview, summaryOnly)
+      : isHealthProfile(profile)
+        ? buildCompactVoiceOverviewFromProfile(profile, summaryOnly)
+        : undefined;
+  const overviewSummary = buildOverviewSummary(Boolean(options.summaryOnly));
+
+  if (!options.summaryOnly) {
+    const fullPayload = {
+      currentHealthSnapshot: snapshot,
+      ...(overviewSummary ? { voiceOverview: overviewSummary } : {}),
+    };
+    if (JSON.stringify(fullPayload).length <= 4_000) {
+      return fullPayload;
+    }
+    const slimOverview = buildOverviewSummary(true);
+    const slimPayload = {
+      currentHealthSnapshot: snapshot,
+      ...(slimOverview ? { voiceOverview: slimOverview } : {}),
+    };
+    return JSON.stringify(slimPayload).length <= 4_000
+      ? slimPayload
+      : { currentHealthSnapshot: snapshot };
+  }
+
   const compactSnapshot = isRecord(snapshot) ? { ...snapshot } : {};
   if (Array.isArray(compactSnapshot.trackedConditions)) {
     compactSnapshot.trackedConditions = compactSnapshot.trackedConditions.slice(0, 3);
@@ -110,7 +400,13 @@ export function compactVoiceProfile(
   if (Array.isArray(compactSnapshot.notableMetrics)) {
     compactSnapshot.notableMetrics = compactSnapshot.notableMetrics.slice(0, 3);
   }
-  return { currentHealthSnapshot: compactSnapshot };
+  const compactResult = {
+    currentHealthSnapshot: compactSnapshot,
+    ...(overviewSummary ? { voiceOverview: overviewSummary } : {}),
+  };
+  return JSON.stringify(compactResult).length <= 4_000
+    ? compactResult
+    : { currentHealthSnapshot: compactSnapshot };
 }
 
 function isHealthProfile(value: unknown): value is HealthProfile {

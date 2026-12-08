@@ -443,4 +443,88 @@ describe('healthAssistantRetrieval', () => {
 
     expect(candidates.map((item) => item.source.driveFileId)).toEqual(['merged-file']);
   });
+
+  it('matches single-character clinical tokens cleanly without false positives across unrelated text', () => {
+    const entry = makeProfile('m1', 'Trương Minh An');
+    entry.profile.summary.bloodType = 'O';
+    entry.profile.timeline = [
+      {
+        id: 'event-k',
+        sourceFileId: 'lab-k',
+        sourceFileName: 'dien-giai-do.pdf',
+        type: 'test_result',
+        title: 'Xét nghiệm điện giải đồ',
+        date: '2026-11-27',
+        diagnoses: [],
+        medications: [],
+        metrics: [{ name: 'K', value: 4.1, unit: 'mmol/L', status: 'normal' }],
+        recordedAt: '2026-11-27T08:00:00.000Z',
+      },
+      {
+        id: 'event-other',
+        sourceFileId: 'other-file',
+        sourceFileName: 'kham-tong-quat.pdf',
+        type: 'medical_report',
+        title: 'Khám tổng quát',
+        date: '2026-11-20',
+        diagnoses: ['Khỏe mạnh'],
+        medications: [],
+        metrics: [{ name: 'Glucose', value: 5.0, unit: 'mmol/L', status: 'normal' }],
+        recordedAt: '2026-11-20T08:00:00.000Z',
+      },
+    ];
+
+    const voiceK = retrieveAssistantMatchedEvents('Chỉ số K của An bao nhiêu?', [entry], 'voice');
+    expect(voiceK[0].metrics).toEqual([expect.objectContaining({ name: 'K', value: 4.1 })]);
+
+    const evidenceO = retrieveHealthAssistantEvidence('Nhóm máu O của An', [entry]);
+    expect(evidenceO.some((item) => item.excerpt === 'O')).toBe(true);
+  });
+
+  it('retains imaging results, vaccinations, hospitalization, vitals, and pathology extractedData in voice lookup summaries', () => {
+    const entry = makeProfile('m1', 'Vũ Thị Tú Anh');
+    entry.profile.timeline = [
+      {
+        id: 'event-img',
+        sourceFileId: 'img-1',
+        sourceFileName: 'sieu-am-tuyen-giap.pdf',
+        type: 'imaging',
+        title: 'Siêu âm tuyến giáp và nội trú',
+        date: '2026-11-28',
+        facility: 'Bệnh viện Bạch Mai',
+        diagnoses: ['Nhân tuyến giáp'],
+        medications: [{ name: 'Levothyroxine', dosage: '50 mcg' }],
+        metrics: [],
+        imagingResults: [
+          {
+            modality: 'Siêu âm',
+            findings: 'Thùy phải có nhân giảm âm 6mm',
+            conclusion: 'TIRADS 3',
+          },
+        ],
+        vaccinations: [
+          { vaccineName: 'Cúm mùa Vaxigrip', administeredDate: '2026-10-01' },
+        ],
+        hospitalization: {
+          department: 'Nội tiết',
+          treatmentSummary: 'Theo dõi nội khoa ổn định',
+        },
+        vitals: { bloodPressure: '120/80', heightCm: 160, weightKg: 54 },
+        extractedData: { 'Giải phẫu bệnh': 'Tổn thương lành tính' },
+        advice: 'Tái khám sau 6 tháng',
+        recordedAt: '2026-11-28T08:00:00.000Z',
+      },
+    ];
+
+    const voiceSummary = retrieveAssistantMatchedEvents('Siêu âm tuyến giáp thế nào?', [entry], 'voice');
+    expect(voiceSummary).toHaveLength(1);
+    expect(voiceSummary[0]).toMatchObject({
+      facility: 'Bệnh viện Bạch Mai',
+      imagingResults: [expect.objectContaining({ modality: 'Siêu âm', conclusion: 'TIRADS 3' })],
+      vaccinations: [expect.objectContaining({ vaccineName: 'Cúm mùa Vaxigrip' })],
+      hospitalization: expect.objectContaining({ department: 'Nội tiết' }),
+      medications: [expect.objectContaining({ name: 'Levothyroxine' })],
+      advice: 'Tái khám sau 6 tháng',
+    });
+  });
 });

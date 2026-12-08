@@ -51,6 +51,7 @@ import { getOrCreateSharedGeminiRequestContext } from './geminiRequestContext';
 import { runUnifiedHealthDocumentOcr } from './healthDocumentOcrRunner';
 import { buildAssistantOverviewContext } from './healthAssistantOverview';
 import {
+  createMedicalSearchQuery,
   isApprovedMedicalCitationUrl,
   normalizeHealthAssistantHistory,
   type HealthAssistantCitation,
@@ -1315,6 +1316,7 @@ async function callGeminiStream(
   onChunk: (chunk: string) => void,
   onSources?: (citations: HealthAssistantCitation[]) => void,
   requestId = createApiRequestId(),
+  options: { signal?: AbortSignal; onProgress?: (message: string) => void } = {},
 ): Promise<{ answer: string; citations: HealthAssistantCitation[] }> {
   const requestStartedAt = Date.now();
   digitizationLogger.log('info', 'api_request_start', 'Bắt đầu request Gemini dạng stream.', {
@@ -1324,70 +1326,94 @@ async function callGeminiStream(
   const clientGeminiKeys = await getSharedGeminiKeysForRequest();
   const url = buildApiUrl(`/api/gemini/${endpoint}`);
 
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    'X-Request-Id': requestId,
-  };
-
-  try {
-    const token = await getFirebaseIdToken().catch(() => null);
-    if (token) {
-      headers['Authorization'] = `Bearer ${token}`;
+  const maxRetries = 2;
+  let response: Response | undefined;
+  for (let attempt = 0; attempt < maxRetries; attempt++) {
+    if (options.signal?.aborted) {
+      throw options.signal.reason instanceof Error ? options.signal.reason : new DOMException('Aborted', 'AbortError');
     }
-  } catch (e) {
-    console.warn('[Gemini Service] Could not attach auth token for stream:', e);
-  }
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'X-Request-Id': requestId,
+    };
 
-  let response: Response;
-  try {
-    response = await fetch(url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ ...body, stream: true, clientGeminiKeys }),
-    });
-  } catch (error) {
-    const errInfo = getRawErrorDetails(error);
-    digitizationLogger.log('error', 'api_request_failed', `Không kết nối được Gemini gateway cho stream (${endpoint}): ${errInfo.errorMessage}`, {
-      requestId,
-      endpoint,
-      errorName: errInfo.errorName,
-      errorMessage: errInfo.errorMessage,
-      durationMs: Date.now() - requestStartedAt,
-    }, Date.now() - requestStartedAt);
-    throw error;
-  }
-
-  if (!response.ok) {
-    const status = response.status;
-    if (canFallbackOnMissingGatewayRoute() && (status === 404 || isHtmlGatewayResponse(response))) {
-      await response.text().catch(() => '');
-      throw new BackendGatewayError(
-        `Không tìm thấy route Gemini backend cho stream (HTTP ${status}).`,
-        status,
-        { isMissingGatewayRoute: true },
-      );
+    try {
+      const token = await getFirebaseIdToken().catch(() => null);
+      if (token) {
+        headers['Authorization'] = `Bearer ${token}`;
+      }
+    } catch (e) {
+      console.warn('[Gemini Service] Could not attach auth token for stream:', e);
     }
-    const isTransientOrRateLimit = status === 429 || status === 502 || status === 503 || status === 504;
-    digitizationLogger.log(
-      isTransientOrRateLimit ? 'warn' : 'error',
-      'api_response_error',
-      `Gemini gateway trả lỗi cho stream (${endpoint}, HTTP ${status}).`,
-      {
+
+    try {
+      response = await fetch(url, {
+        method: 'POST',
+        headers,
+        signal: options.signal,
+        body: JSON.stringify({ ...body, stream: true, clientGeminiKeys }),
+      });
+    } catch (error) {
+      if (options.signal?.aborted) {
+        throw error;
+      }
+      if (isUnreachableBackendError(error) && attempt < maxRetries - 1 && !canFallbackOnMissingGatewayRoute()) {
+        await sleep((attempt + 1) * 1200);
+        continue;
+      }
+      const errInfo = getRawErrorDetails(error);
+      digitizationLogger.log('error', 'api_request_failed', `Không kết nối được Gemini gateway cho stream (${endpoint}): ${errInfo.errorMessage}`, {
         requestId,
         endpoint,
-        status,
+        errorName: errInfo.errorName,
+        errorMessage: errInfo.errorMessage,
         durationMs: Date.now() - requestStartedAt,
-      },
-      Date.now() - requestStartedAt,
-    );
-    if (status === 502 || status === 503 || status === 504) {
-      const textBody = await response.text().catch(() => '');
-      throw new BackendGatewayError(
-        textBody.trim() || `Server Gemini (${endpoint}) gặp sự cố tạm thời (HTTP ${status}).`,
-        status,
-      );
+      }, Date.now() - requestStartedAt);
+      throw error;
     }
-    await readApiJson<never>(response, `Server Gemini (${endpoint})`);
+
+    if (!response.ok) {
+      const status = response.status;
+      if (canFallbackOnMissingGatewayRoute() && (status === 404 || isHtmlGatewayResponse(response))) {
+        await response.text().catch(() => '');
+        throw new BackendGatewayError(
+          `Không tìm thấy route Gemini backend cho stream (HTTP ${status}).`,
+          status,
+          { isMissingGatewayRoute: true },
+        );
+      }
+      if ((status === 502 || status === 503 || status === 504) && attempt < maxRetries - 1) {
+        await response.text().catch(() => '');
+        await sleep((attempt + 1) * 1500);
+        continue;
+      }
+      const isTransientOrRateLimit = status === 429 || status === 502 || status === 503 || status === 504;
+      digitizationLogger.log(
+        isTransientOrRateLimit ? 'warn' : 'error',
+        'api_response_error',
+        `Gemini gateway trả lỗi cho stream (${endpoint}, HTTP ${status}).`,
+        {
+          requestId,
+          endpoint,
+          status,
+          durationMs: Date.now() - requestStartedAt,
+        },
+        Date.now() - requestStartedAt,
+      );
+      if (status === 502 || status === 503 || status === 504) {
+        const textBody = await response.text().catch(() => '');
+        throw new BackendGatewayError(
+          textBody.trim() || `Server Gemini (${endpoint}) gặp sự cố tạm thời (HTTP ${status}).`,
+          status,
+        );
+      }
+      await readApiJson<never>(response, `Server Gemini (${endpoint})`);
+    }
+    break;
+  }
+
+  if (!response) {
+    throw new Error(`Không nhận được phản hồi từ server Gemini (${endpoint}).`);
   }
 
   if (!response.headers.get('content-type')?.toLowerCase().includes('text/event-stream')) {
@@ -1413,6 +1439,10 @@ async function callGeminiStream(
 
   try {
     while (true) {
+      if (options.signal?.aborted) {
+        await reader.cancel().catch(() => {});
+        throw options.signal.reason instanceof Error ? options.signal.reason : new DOMException('Aborted', 'AbortError');
+      }
       const { done, value } = await reader.read();
       if (done) break;
 
@@ -1439,6 +1469,9 @@ async function callGeminiStream(
           if (event.type === 'error') {
             throw new Error(typeof event.error === 'string' ? event.error : 'Lỗi xử lý từ server AI.');
           }
+          if (event.type === 'progress' && typeof event.message === 'string') {
+            options.onProgress?.(event.message);
+          }
           if (typeof event.text === 'string') {
             onChunk(event.text);
             fullText += event.text;
@@ -1456,6 +1489,9 @@ async function callGeminiStream(
       }
     }
   } catch (streamError) {
+    if (options.signal?.aborted) {
+      throw streamError;
+    }
     const errInfo = getRawErrorDetails(streamError);
     digitizationLogger.log('error', 'api_stream_read_error', `Lỗi đọc luồng Gemini (${endpoint}): ${errInfo.errorMessage}`, {
       requestId,
@@ -1479,6 +1515,44 @@ async function callGeminiStream(
   return { answer: fullText, citations };
 }
 
+function createIncrementalSafeChunkEmitter(onChunk: (chunk: string) => void) {
+  let rawAccumulated = '';
+  let emittedClean = '';
+
+  const hasPendingTechIdPrefix = (text: string): boolean =>
+    /(?:[ \t]*(?:\[[^\]]{0,64}|\((?:[ \t]*(?:id|source|sourceFileId|ref|event|file)[ \t]*[:=][ \t]*)?[^\)]{0,64}|(?:event|evt|member|local|source|drive|profile)_[a-z0-9_-]{0,40}|[0-9a-f]{8}(?:\s*-\s*[0-9a-f]{0,4}){0,4}))$/i.test(
+      text,
+    );
+
+  const pushChunk = (rawChunk: string) => {
+    if (!rawChunk) return;
+    rawAccumulated += rawChunk;
+    if (hasPendingTechIdPrefix(rawAccumulated)) return;
+    const nextClean = sanitizeAssistantResponseText(rawAccumulated);
+    if (nextClean.startsWith(emittedClean) && nextClean.length > emittedClean.length) {
+      const delta = nextClean.slice(emittedClean.length);
+      emittedClean = nextClean;
+      onChunk(delta);
+    }
+  };
+
+  const flush = (): string => {
+    const finalClean = sanitizeAssistantResponseText(rawAccumulated);
+    if (finalClean.startsWith(emittedClean) && finalClean.length > emittedClean.length) {
+      const delta = finalClean.slice(emittedClean.length);
+      emittedClean = finalClean;
+      onChunk(delta);
+    }
+    return finalClean;
+  };
+
+  return {
+    pushChunk,
+    flush,
+    hasEmitted: () => emittedClean.length > 0 || rawAccumulated.length > 0,
+  };
+}
+
 export async function streamHealthAssistant(
   question: string,
   member: FamilyMember,
@@ -1489,7 +1563,11 @@ export async function streamHealthAssistant(
   familyContexts: AssistantFamilyMemberContext[] = [],
   detailLevel: AssistantDetailLevel = 'balanced',
   documentReadNotices: string[] = [],
+  options: { signal?: AbortSignal; onProgress?: (message: string) => void } = {},
 ): Promise<{ answer: string; citations: HealthAssistantCitation[] }> {
+  if (options.signal?.aborted) {
+    throw options.signal.reason instanceof Error ? options.signal.reason : new DOMException('Aborted', 'AbortError');
+  }
   const requestId = createApiRequestId();
   const retrievalQuestion = [
     ...history.slice(-4).map((message) => message.text),
@@ -1504,11 +1582,7 @@ export async function streamHealthAssistant(
       documentReadNotices.filter((notice) => notice.startsWith(`${ctx.member.name}:`)),
     ),
   }));
-  let emittedChunks = false;
-  const emitChunk = (chunk: string) => {
-    if (chunk) emittedChunks = true;
-    onChunk(chunk);
-  };
+  const proxyEmitter = createIncrementalSafeChunkEmitter(onChunk);
 
   try {
     const streamResult = await callGeminiStream(
@@ -1521,16 +1595,21 @@ export async function streamHealthAssistant(
         ...(compactedFamilyContexts.length > 0 ? { familyContexts: compactedFamilyContexts } : {}),
         detailLevel,
       },
-      emitChunk,
+      proxyEmitter.pushChunk,
       onSources,
       requestId,
+      options,
     );
+    const flushedAnswer = proxyEmitter.flush();
     return {
       ...streamResult,
-      answer: sanitizeAssistantResponseText(streamResult.answer),
+      answer: flushedAnswer || sanitizeAssistantResponseText(streamResult.answer),
     };
   } catch (error) {
-    if (emittedChunks) {
+    if (options.signal?.aborted || isRequestCancelledError(error, options.signal)) {
+      throw error;
+    }
+    if (proxyEmitter.hasEmitted()) {
       const cleaned = cleanErrorMessage(getRawErrorDetails(error).errorMessage);
       throw new Error(cleaned, { cause: error });
     }
@@ -1566,10 +1645,15 @@ export async function streamHealthAssistant(
       });
       const normalizedHistory = normalizeHealthAssistantHistory(history);
       const promptFamilyContexts = toPromptFamilyContexts(compactedFamilyContexts);
+      const extraMemberNames = promptFamilyContexts.map((ctx) => ctx.memberName);
+      if (createMedicalSearchQuery(question, member.name, extraMemberNames, normalizedHistory)) {
+        options.onProgress?.('Đang tra cứu nguồn y khoa uy tín...');
+      }
       const research = await researchHealthQuestionWithPool(question, member.name, {
         requestContext,
         requestId,
-        extraMemberNames: promptFamilyContexts.map((ctx) => ctx.memberName),
+        signal: options.signal,
+        extraMemberNames,
         history: normalizedHistory,
       });
       onSources?.(research.citations);
@@ -1583,7 +1667,7 @@ export async function streamHealthAssistant(
         detailLevel,
       );
 
-      let directEmittedChunks = false;
+      const directEmitter = createIncrementalSafeChunkEmitter(onChunk);
       try {
         const { text } = await executeGeminiStreamWithPool({
           task: 'assistant',
@@ -1592,14 +1676,16 @@ export async function streamHealthAssistant(
           clientGeminiKeys,
           requestContext,
           requestId,
+          signal: options.signal,
           maxPoolPasses: 1,
-        }, (chunk) => {
-          if (chunk) directEmittedChunks = true;
-          onChunk(chunk);
-        });
-        return { answer: sanitizeAssistantResponseText(text), citations: research.citations };
+        }, directEmitter.pushChunk);
+        const flushedDirect = directEmitter.flush();
+        return { answer: flushedDirect || sanitizeAssistantResponseText(text), citations: research.citations };
       } catch (directStreamError) {
-        if (directEmittedChunks) throw directStreamError;
+        if (options.signal?.aborted || isRequestCancelledError(directStreamError, options.signal)) {
+          throw directStreamError;
+        }
+        if (directEmitter.hasEmitted()) throw directStreamError;
         const streamErrInfo = getRawErrorDetails(directStreamError);
         digitizationLogger.log('warn', 'api_direct_non_stream_fallback', `Stream trực tiếp trên thiết bị lỗi (${streamErrInfo.errorMessage}); thử gọi non-stream.`, {
           requestId,
@@ -1613,6 +1699,7 @@ export async function streamHealthAssistant(
           clientGeminiKeys,
           requestContext,
           requestId,
+          signal: options.signal,
         });
         const cleanedText = sanitizeAssistantResponseText(text);
         if (cleanedText) onChunk(cleanedText);

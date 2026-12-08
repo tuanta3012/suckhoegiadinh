@@ -201,4 +201,22 @@ describe('healthAssistantDocumentReader', () => {
 
     expect(result.failures[0]?.message).toBe('Drive permission denied');
   });
+
+  it('forwards AbortSignal to document OCR and rejects cleanly when cancelled', async () => {
+    const controller = new AbortController();
+    downloadDriveFileMock.mockResolvedValue(new Blob(['pdf bytes'], { type: 'application/pdf' }));
+    extractHealthEventWithProgressMock.mockImplementation(async (_file, _member, _cb, opts) => {
+      expect(opts?.signal).toBe(controller.signal);
+      controller.abort();
+      throw new DOMException('Aborted', 'AbortError');
+    });
+
+    await expect(
+      prepareHealthAssistantProfiles(
+        'Đọc nội dung file kết quả mô bệnh học dạ dày, có ung thư không?',
+        [{ member, profile: makeProfile() }],
+        { canReadDriveSources: true, signal: controller.signal },
+      ),
+    ).rejects.toThrow();
+  });
 });

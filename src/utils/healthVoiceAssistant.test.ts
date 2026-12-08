@@ -1,5 +1,5 @@
 import { Behavior } from '@google/genai';
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FamilyMember, HealthProfile } from '../types';
 import {
   buildHealthVoiceSystemInstruction,
@@ -9,6 +9,8 @@ import {
   GEMINI_LIVE_VOICE_MODEL,
   HEALTH_VOICE_TOOL_DECLARATIONS,
   mergeVoiceTranscriptFragment,
+  resetValidatedLiveVoiceCache,
+  resolveValidatedLiveVoiceName,
   sanitizeVoiceTranscriptText,
 } from './healthVoiceAssistant';
 
@@ -318,5 +320,49 @@ describe('healthVoiceAssistant', () => {
     });
 
     expect(instruction.length).toBeLessThan(28_000);
+  });
+
+  it('includes today medication schedule and follow-up overview inside the 4K voice context budget', () => {
+    const profileWithSchedule: HealthProfile = {
+      ...sampleProfiles.m1,
+      timeline: [
+        {
+          ...sampleProfiles.m1.timeline[0],
+          nextFollowUp: '2026-12-20',
+        },
+      ],
+    };
+    const compact = compactVoiceProfile(profileWithSchedule);
+    const serialized = JSON.stringify(compact);
+    expect(compact).toHaveProperty('voiceOverview');
+    expect(serialized).toContain('2026-12-20');
+    expect(serialized.length).toBeLessThanOrEqual(4_000);
+  });
+
+  it('validates Pegasus against prebuilt voices catalog and caches fallback cleanly', async () => {
+    resetValidatedLiveVoiceCache();
+    const listMock = vi.fn().mockResolvedValue({
+      voices: [
+        { id: 'Pegasus', display_name: 'Pegasus', gender: 'male' },
+        { id: 'Charon', display_name: 'Charon', gender: 'male' },
+      ],
+    });
+    const resolvedPegasus = await resolveValidatedLiveVoiceName({ voices: { list: listMock } } as never);
+    expect(resolvedPegasus).toBe('Pegasus');
+    // Cached hit avoids duplicate RPC
+    expect(await resolveValidatedLiveVoiceName({ voices: { list: listMock } } as never)).toBe('Pegasus');
+    expect(listMock).toHaveBeenCalledTimes(1);
+
+    resetValidatedLiveVoiceCache();
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const fallbackListMock = vi.fn().mockResolvedValue({
+      voices: [
+        { id: 'Aoede', display_name: 'Aoede', gender: 'female' },
+        { id: 'Charon', display_name: 'Charon', gender: 'male' },
+      ],
+    });
+    const fallbackVoice = await resolveValidatedLiveVoiceName({ voices: { list: fallbackListMock } } as never);
+    expect(fallbackVoice).toBe('Charon');
+    warnSpy.mockRestore();
   });
 });
