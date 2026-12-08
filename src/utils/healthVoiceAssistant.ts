@@ -12,6 +12,7 @@ import {
   type HealthAssistantHistoryMessage,
 } from './healthAssistantContext';
 import { buildAssistantOverviewContext } from './healthAssistantOverview';
+import { retrieveHealthAssistantEvidence } from './healthAssistantRetrieval';
 
 export const GEMINI_LIVE_VOICE_MODEL = 'gemini-4-live' as const;
 export const DEFAULT_GEMINI_LIVE_VOICE_NAME = 'Pegasus' as const;
@@ -49,7 +50,7 @@ export const HEALTH_VOICE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
   {
     name: 'lookupFamilyHealthDetails',
     description:
-      'Truy xuất sâu hồ sơ sức khỏe, lịch sử khám cũ, đơn thuốc chi tiết, xét nghiệm, chẩn đoán hình ảnh, tiêm chủng hoặc tóm tắt của chính thành viên hiện tại hay một thành viên khác trong gia đình.',
+      'Tìm trên toàn bộ dữ liệu JSON và OCR các tài liệu gốc của thành viên hiện tại hoặc thành viên gia đình được hỏi. Dùng công cụ này khi cần chi tiết hồ sơ, trường JSON ít gặp, kết quả xét nghiệm đầy đủ, tài liệu gắn với sự kiện, hoặc dữ liệu không có trong phần tóm tắt đang nạp.',
     behavior: Behavior.NON_BLOCKING,
     parameters: {
       type: Type.OBJECT,
@@ -62,9 +63,10 @@ export const HEALTH_VOICE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
         topic: {
           type: Type.STRING,
           description:
-            'Từ khóa chủ đề cần tìm trong hồ sơ (ví dụ: huyết áp, dạ dày, đơn thuốc, siêu âm, tiêm chủng, tái khám).',
+            'Câu hỏi hoặc mô tả cụ thể cần tra cứu trong hồ sơ và OCR tài liệu, ví dụ: kết luận mô bệnh học ngày 2/12, thuốc tiểu đường đang dùng, hoặc huyết áp cao nhất.',
         },
       },
+      required: ['topic'],
     },
   },
 ];
@@ -261,7 +263,7 @@ export function buildHealthVoiceSystemInstruction(payload: VoiceSessionContextPa
     concise:
       'Mức CÔ ĐỌNG (đang bật): Trả lời súc tích bằng giọng nói tự nhiên trong khoảng 2–4 câu (20–35 giây), đi thẳng vào trọng tâm và hành động cần làm.',
     balanced:
-      'Mức CÂN BẰNG (đang bật): Giải thích rõ ràng, đủ ý chính và hướng xử trí thực tế trong khoảng 4–6 câu (~40–60 giây).',
+      'Mức CÂN BẰNG (đang bật): Trả lời thẳng câu hỏi, nêu bằng chứng liên quan và hướng xử trí nếu cần trong khoảng 3–5 câu (~30–45 giây), không thêm cảnh báo chung dài dòng.',
     detailed:
       'Mức CHI TIẾT (đang bật): Phân tích sâu về cơ chế, hoạt chất, mức liều tham khảo, tương tác thuốc, dinh dưỡng và mốc theo dõi; trình bày theo từng ý dễ nghe.',
   };
@@ -304,7 +306,7 @@ CHẾ ĐỘ ĐỐI THOẠI GIỌNG NÓI 2 CHIỀU (GEMINI LIVE):
   + Giải đáp toàn bộ câu hỏi về hồ sơ thành viên đang xem, hỏi chéo thành viên gia đình, giải thích xét nghiệm, chẩn đoán hình ảnh, đơn thuốc, tiêm chủng, lịch uống thuốc, lịch tái khám và chu kỳ.
   + Hỗ trợ hỏi đáp nối tiếp nhiều lượt: chủ động hỏi lại 1 câu ngắn nếu cần làm rõ triệu chứng, hướng dẫn chuẩn bị danh sách câu hỏi trước khi đi tái khám, giải thích cách uống thuốc/thời điểm dùng/tránh tương tác thực phẩm và tư vấn dinh dưỡng, lối sống, phòng bệnh.
   + Khi câu hỏi liên quan kiến thức y khoa, thuốc, hoạt chất, liều tham khảo hoặc cần đối chiếu tài liệu: hãy gọi công cụ bất đồng bộ lookupMedicalSources để lấy nguồn y khoa đáng tin cậy (trong lúc chờ có thể trả lời ngắn gọn "Để tôi kiểm tra thêm thông tin y khoa giúp bạn...").
-  + Khi cần xem thêm chỉ số xét nghiệm đầy đủ, mốc khám cũ hơn hoặc khi người dùng nhắc tên/hỏi về thành viên khác: BẮT BUỘC gọi công cụ lookupFamilyHealthDetails.
+  + Khi câu hỏi yêu cầu chi tiết cá nhân, kết quả đầy đủ, trường dữ liệu cụ thể, tài liệu gốc, mốc khám cũ hơn hoặc dữ liệu thành viên khác: BẮT BUỘC gọi lookupFamilyHealthDetails trước khi trả lời.
 - ${detailGuidance[payload.detailLevel] || detailGuidance.balanced}
 
 NGỮ CẢNH HỒ SƠ ĐANG CHỌN (${payload.memberName}):
@@ -347,6 +349,7 @@ function eventMatchesTopic(event: HealthEvent, normalizedTopic: string): boolean
     [
       event.title,
       event.date,
+      event.sourceFileName,
       event.facility,
       event.doctorName,
       event.notes,
@@ -357,6 +360,7 @@ function eventMatchesTopic(event: HealthEvent, normalizedTopic: string): boolean
       ...(event.metrics || []).map((m) => `${m.name} ${m.value} ${m.unit || ''}`),
       ...(event.imagingResults || []).map((img) => `${img.modality} ${img.findings} ${img.conclusion}`),
       ...(event.vaccinations || []).map((v) => `${v.vaccineName} ${v.targetDisease || ''}`),
+      JSON.stringify(event.extractedData || {}),
     ]
       .filter(Boolean)
       .join(' '),
@@ -389,6 +393,12 @@ export function executeFamilyHealthLookup(params: {
         return nameNorm.includes(normalizedQuery) || (roleNorm && roleNorm.includes(normalizedQuery));
       });
     }
+    if (!targetMember) {
+      return {
+        found: false,
+        reason: 'Không xác định được thành viên được hỏi. Cần hỏi lại tên hoặc vai trò thay vì dùng hồ sơ của thành viên khác.',
+      };
+    }
   }
 
   if (!targetMember && selectedMemberId) {
@@ -412,12 +422,16 @@ export function executeFamilyHealthLookup(params: {
   const timeline = [...(profile.timeline || [])].sort((a, b) =>
     new Date(a.date || a.recordedAt).getTime() - new Date(b.date || b.recordedAt).getTime(),
   );
+  const evidence = retrieveHealthAssistantEvidence(
+    topic || '',
+    [{ member: targetMember, profile }],
+  );
   const normalizedTopic = normalizeVietnamese(topic || '');
   const matchingEvents = normalizedTopic
     ? timeline.filter((evt) => eventMatchesTopic(evt, normalizedTopic))
     : timeline;
 
-  const selectedEvents = (matchingEvents.length > 0 ? matchingEvents : timeline)
+  const selectedEvents = matchingEvents
     .slice(-6)
     .map((evt) => {
       const clean = stripTechnicalEventFields(evt);
@@ -491,5 +505,6 @@ export function executeFamilyHealthLookup(params: {
     matchedTopicCount: matchingEvents.length,
     totalTimelineEvents: timeline.length,
     events: selectedEvents,
+    evidence,
   };
 }

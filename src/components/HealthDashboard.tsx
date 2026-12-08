@@ -217,6 +217,7 @@ import {
   type VoiceMicMode,
   type VoiceSessionContextPayload,
 } from '../utils/healthVoiceAssistant';
+import { prepareHealthAssistantProfiles } from '../utils/healthAssistantDocumentReader';
 import { parseAssistantMessageLinks } from '../utils/assistantMessageLinks';
 import { parseAssistantMessageBlocks, sanitizeAssistantResponseText } from '../utils/assistantMessageFormatting';
 import { DigitizationProgressTrackerModal, type TrackerStep } from './DigitizationProgressTrackerModal';
@@ -6648,6 +6649,7 @@ export function HealthDashboard({
               originalFileHash,
               hashAlgorithm: 'sha256' as const,
               uploadedAt: options?.uploadedFile?.createdTime || new Date().toISOString(),
+              ocrCompletedAt: canonicalSource.digitizedAt || match.linkedEvent.recordedAt,
               disposition: 'duplicate' as const,
               reason: 'Trùng nội dung đã OCR và lưu trong cùng hồ sơ',
               fileSize: size,
@@ -7866,6 +7868,7 @@ export function HealthDashboard({
         ...(redundant.originalFileHash ? { originalFileHash: redundant.originalFileHash } : {}),
         hashAlgorithm: /^[a-f0-9]{32}$/i.test(redundant.fileHash || '') ? 'md5' as const : 'sha256' as const,
         uploadedAt: redundant.uploadedAt,
+        ocrCompletedAt: redundant.digitizedAt || linkedEvents[0]?.recordedAt,
         disposition,
         reason: mergeReason,
         fileSize: redundant.fileSize,
@@ -9192,19 +9195,21 @@ export function HealthDashboard({
         (duplicateResolution === 'merge' || duplicateResolution === 'replace') && matchedEventId
           ? matchedEventId
           : nextEvent.id;
+      const expectedTotalPages = Math.max(sourceBase.totalPages || 0, draft.totalPages || 0);
+      const isExtractionComplete =
+        draft.processedPages === undefined ||
+        expectedTotalPages === 0 ||
+        draft.processedPages >= expectedTotalPages;
+      const extractionCompletedAt = isExtractionComplete ? new Date().toISOString() : undefined;
       const incomingContributions = (draft.sourceContributions || []).map((item) => ({
         ...item,
+        ...(extractionCompletedAt ? { ocrCompletedAt: extractionCompletedAt } : {}),
         mergedIntoEventId: item.mergedIntoEventId || resolvedTargetEventId,
       }));
       const sourceContributions = mergeHealthSourceContributions(
         sourceBase.sourceContributions,
         incomingContributions,
       ) || [];
-      const expectedTotalPages = Math.max(sourceBase.totalPages || 0, draft.totalPages || 0);
-      const isExtractionComplete =
-        draft.processedPages === undefined ||
-        expectedTotalPages === 0 ||
-        draft.processedPages >= expectedTotalPages;
       const resolvedTotalPages = expectedTotalPages || Math.max(contentIndex.pages.length || 0, 1);
       const resolvedProcessedPages = draft.processedPages === undefined
         ? Math.max(sourceBase.processedPages || 0, sourceBase.totalPages || 0, contentIndex.pages.length || 0, 1)
@@ -9228,7 +9233,7 @@ export function HealthDashboard({
         subjectStatus: undefined,
         relocatedToMemberId: undefined,
         digitizedAt: isExtractionComplete
-          ? sourceBase.digitizedAt || new Date().toISOString()
+          ? sourceBase.digitizedAt || extractionCompletedAt
           : priorSource?.digitizedAt,
         totalPages: resolvedTotalPages,
         processedPages: resolvedProcessedPages,
@@ -9567,6 +9572,7 @@ export function HealthDashboard({
     });
 
     try {
+      const profileLoadNotices: string[] = [];
       const familyContexts: AssistantFamilyMemberContext[] = await Promise.all(
         referencedMembers.map(async (targetMember) => {
           let targetProfile = profilesRef.current[targetMember.id] || profiles[targetMember.id];
@@ -9585,6 +9591,9 @@ export function HealthDashboard({
               }
             } catch (profileErr) {
               console.warn('[Assistant] Could not load referenced member profile:', targetMember.id, profileErr);
+              profileLoadNotices.push(
+                `${targetMember.name}: không tải được hồ sơ thành viên này từ Google Drive.`,
+              );
             }
           }
           return {
@@ -9595,10 +9604,45 @@ export function HealthDashboard({
       );
       if (!isCurrentRequest()) return;
 
+      const retrievalQuestion = [
+        ...history.slice(-4).map((message) => message.text),
+        question,
+      ].join(' ');
+      const preparedProfiles = await prepareHealthAssistantProfiles(
+        retrievalQuestion,
+        [
+          { member: selectedMember, profile: selectedProfile },
+          ...familyContexts.map((context) => ({
+            member: context.member,
+            profile: context.profile,
+          })),
+        ],
+        {
+          canReadDriveSources: driveAuthorized && isOnline,
+          localSourceOwnerKey: offlineOwnerKey || 'apk-local-device',
+        },
+      );
+      if (!isCurrentRequest()) return;
+      const preparedProfileByMemberId = new Map(
+        preparedProfiles.entries.map((entry) => [entry.member.id, entry.profile]),
+      );
+      const preparedSelectedProfile =
+        preparedProfileByMemberId.get(selectedMember.id) || selectedProfile;
+      const preparedFamilyContexts = familyContexts.map((context) => ({
+        ...context,
+        profile: preparedProfileByMemberId.get(context.member.id) || context.profile,
+      }));
+      const documentReadNotices = [
+        ...profileLoadNotices,
+        ...preparedProfiles.failures.map(
+          (failure) => `${failure.memberName}: ${failure.fileName} — ${failure.message}`,
+        ),
+      ];
+
       const { answer, citations } = await streamHealthAssistant(
         question,
         selectedMember,
-        selectedProfile,
+        preparedSelectedProfile,
         (chunk) => {
           if (!isCurrentRequest()) return;
           streamedText += chunk;
@@ -9612,8 +9656,9 @@ export function HealthDashboard({
             upsertAssistantDraft(streamedText, streamedCitations);
           }
         },
-        familyContexts,
+        preparedFamilyContexts,
         assistantDetailLevel,
+        documentReadNotices,
       );
       if (!isCurrentRequest()) return;
       const finalAnswer = answer.trim() || streamedText;
@@ -9810,14 +9855,73 @@ export function HealthDashboard({
           if (!isCurrentVoiceSession()) return;
           finalizeAssistantTurn();
         },
-        onLookupFamilyDetails: (args) =>
-          executeFamilyHealthLookup({
-            members: membersRef.current,
-            profiles: profilesRef.current,
+        onLookupFamilyDetails: async (args) => {
+          const familyMembers = membersRef.current;
+          const requestedMember = args.memberQuery?.trim()
+            ? findReferencedFamilyMembers(args.memberQuery, familyMembers, [])[0]
+            : familyMembers.find((item) => item.id === selectedMemberIdRef.current);
+          if (!requestedMember) {
+            return executeFamilyHealthLookup({
+              members: familyMembers,
+              profiles: profilesRef.current,
+              selectedMemberId: selectedMemberIdRef.current,
+              memberQuery: args.memberQuery,
+              topic: args.topic,
+            });
+          }
+
+          let targetProfile = profilesRef.current[requestedMember.id];
+          if (
+            !targetProfile &&
+            requestedMember.profileFileId &&
+            !isLocalProfileFileId(requestedMember.profileFileId) &&
+            authIdentityRef.current.driveAuthorized
+          ) {
+            try {
+              const remote = await loadHealthProfile(requestedMember.profileFileId);
+              targetProfile = parseHealthProfile(remote, requestedMember);
+              profilesRef.current = { ...profilesRef.current, [requestedMember.id]: targetProfile };
+              setProfiles((previous) => ({ ...previous, [requestedMember.id]: targetProfile! }));
+            } catch (error) {
+              return {
+                found: false,
+                memberName: requestedMember.name,
+                reason: error instanceof Error
+                  ? `Không tải được hồ sơ thành viên từ Google Drive: ${error.message}`
+                  : 'Không tải được hồ sơ thành viên từ Google Drive.',
+              };
+            }
+          }
+          const prepared = targetProfile
+            ? await prepareHealthAssistantProfiles(
+                args.topic || '',
+                [{ member: requestedMember, profile: targetProfile }],
+                {
+                  canReadDriveSources:
+                    authIdentityRef.current.driveAuthorized &&
+                    (typeof navigator === 'undefined' || navigator.onLine),
+                  localSourceOwnerKey: offlineOwnerKey || 'apk-local-device',
+                },
+              )
+            : { entries: [], failures: [] };
+          const preparedProfiles = { ...profilesRef.current };
+          for (const entry of prepared.entries) {
+            preparedProfiles[entry.member.id] = entry.profile;
+          }
+          const lookup = executeFamilyHealthLookup({
+            members: familyMembers,
+            profiles: preparedProfiles,
             selectedMemberId: selectedMemberIdRef.current,
             memberQuery: args.memberQuery,
             topic: args.topic,
-          }),
+          });
+          return {
+            ...lookup,
+            documentReadNotices: prepared.failures.map(
+              (failure) => `${failure.fileName}: ${failure.message}`,
+            ),
+          };
+        },
         onError: (friendlyMessage) => {
           if (!isCurrentVoiceSession()) return;
           const cleaned = cleanErrorMessage(friendlyMessage);

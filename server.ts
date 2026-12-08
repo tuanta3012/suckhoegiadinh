@@ -1297,7 +1297,7 @@ async function startServer() {
                           },
                         ],
                       });
-                    }, 6_000);
+                    }, 30_000);
                     pendingClientToolTimers.set(callId, timeout);
                     sendWsJson(clientWs, {
                       type: 'tool_request',

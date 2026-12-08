@@ -198,6 +198,56 @@ describe('health profile', () => {
     expect(updated.timeline).toEqual(profile.timeline);
   });
 
+  it('keeps manually dismissed contributions removed when merging stale profiles and allows a newer OCR', () => {
+    const contribution = {
+      fileName: 'duplicate.pdf',
+      fileHash: 'c'.repeat(64),
+      hashAlgorithm: 'sha256' as const,
+      uploadedAt: '2026-03-10T08:30:00.000Z',
+      ocrCompletedAt: '2026-03-10T09:00:00.000Z',
+      disposition: 'duplicate' as const,
+    };
+    const canonicalSource = {
+      driveFileId: 'source-main',
+      fileName: 'lab-main.pdf',
+      mimeType: 'application/pdf',
+      uploadedAt: '2026-03-10T08:00:00.000Z',
+      status: 'processed' as const,
+      sourceContributions: [contribution],
+    };
+    const profile = {
+      ...createHealthProfile(member, '2026-03-10T09:00:00.000Z'),
+      sources: [canonicalSource],
+      timeline: [event],
+    };
+    const dismissed = removeHealthSourceContribution(
+      profile,
+      canonicalSource.driveFileId,
+      contribution,
+      '2026-03-10T09:30:00.000Z',
+    );
+
+    const merged = mergeHealthProfiles(profile, dismissed, '2026-03-10T09:31:00.000Z');
+    expect(merged.sources[0].sourceContributions).toBeUndefined();
+    expect(merged.deletedSourceContributions).toEqual([{
+      id: 'source-contribution:hash:sha256:' + 'c'.repeat(64),
+      deletedAt: '2026-03-10T09:30:00.000Z',
+    }]);
+    expect(parseHealthProfile(merged, member).sources[0].sourceContributions).toBeUndefined();
+
+    const newerContribution = {
+      ...contribution,
+      uploadedAt: '2026-03-10T10:00:00.000Z',
+      ocrCompletedAt: '2026-03-10T10:05:00.000Z',
+    };
+    const restored = mergeHealthProfiles(dismissed, {
+      ...profile,
+      sources: [{ ...canonicalSource, sourceContributions: [newerContribution] }],
+    }, '2026-03-10T10:06:00.000Z');
+    expect(restored.sources[0].sourceContributions).toEqual([newerContribution]);
+    expect(restored.deletedSourceContributions).toBeUndefined();
+  });
+
   it('repairs missing event source links from persisted merged-source metadata', () => {
     const canonicalSource = {
       driveFileId: 'source-main',

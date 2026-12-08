@@ -57,6 +57,7 @@ import {
   type HealthAssistantHistoryMessage,
 } from './healthAssistantContext';
 import { sanitizeAssistantResponseText } from './assistantMessageFormatting';
+import { retrieveHealthAssistantEvidence } from './healthAssistantRetrieval';
 
 export type { AssistantDetailLevel };
 
@@ -213,9 +214,15 @@ function toPromptFamilyContexts(
 
 interface AssistantPromptProfile extends HealthProfile {
   assistantOverview: ReturnType<typeof buildAssistantOverviewContext>;
+  assistantRetrievedEvidence: ReturnType<typeof retrieveHealthAssistantEvidence>;
+  assistantDocumentReadNotices: string[];
 }
 
-function compactProfileForAssistant(profile: HealthProfile): AssistantPromptProfile {
+function compactProfileForAssistant(
+  profile: HealthProfile,
+  question: string,
+  documentReadNotices: string[] = [],
+): AssistantPromptProfile {
   const sortedTimeline = Array.isArray(profile?.timeline)
     ? [...profile.timeline].sort(
         (a, b) => new Date(a.date || a.recordedAt).getTime() - new Date(b.date || b.recordedAt).getTime(),
@@ -279,6 +286,11 @@ function compactProfileForAssistant(profile: HealthProfile): AssistantPromptProf
     },
     ...(profile?.cycles && profile.cycles.length > 0 ? { cycles: profile.cycles.slice(0, 4) } : {}),
     assistantOverview: buildAssistantOverviewContext(profile),
+    assistantRetrievedEvidence: retrieveHealthAssistantEvidence(
+      question,
+      [{ member: profile.member, profile }],
+    ),
+    assistantDocumentReadNotices: documentReadNotices,
     createdAt: profile?.createdAt || '',
     updatedAt: profile?.updatedAt || '',
   };
@@ -1184,11 +1196,16 @@ export async function askHealthAssistant(
   history: HealthAssistantHistoryMessage[] = [],
   familyContexts: AssistantFamilyMemberContext[] = [],
   detailLevel: AssistantDetailLevel = 'balanced',
+  documentReadNotices: string[] = [],
 ): Promise<{ answer: string; citations: HealthAssistantCitation[] }> {
-  const compactedProfile = compactProfileForAssistant(profile);
+  const compactedProfile = compactProfileForAssistant(profile, question, documentReadNotices);
   const compactedFamilyContexts = familyContexts.slice(0, 5).map((ctx) => ({
     member: ctx.member,
-    profile: compactProfileForAssistant(ctx.profile),
+    profile: compactProfileForAssistant(
+      ctx.profile,
+      question,
+      documentReadNotices.filter((notice) => notice.startsWith(`${ctx.member.name}:`)),
+    ),
   }));
   const data = await callGemini<{
     success: boolean;
@@ -1402,12 +1419,21 @@ export async function streamHealthAssistant(
   onSources?: (citations: HealthAssistantCitation[]) => void,
   familyContexts: AssistantFamilyMemberContext[] = [],
   detailLevel: AssistantDetailLevel = 'balanced',
+  documentReadNotices: string[] = [],
 ): Promise<{ answer: string; citations: HealthAssistantCitation[] }> {
   const requestId = createApiRequestId();
-  const compactedProfile = compactProfileForAssistant(profile);
+  const retrievalQuestion = [
+    ...history.slice(-4).map((message) => message.text),
+    question,
+  ].join(' ');
+  const compactedProfile = compactProfileForAssistant(profile, retrievalQuestion, documentReadNotices);
   const compactedFamilyContexts = familyContexts.slice(0, 5).map((ctx) => ({
     member: ctx.member,
-    profile: compactProfileForAssistant(ctx.profile),
+    profile: compactProfileForAssistant(
+      ctx.profile,
+      retrievalQuestion,
+      documentReadNotices.filter((notice) => notice.startsWith(`${ctx.member.name}:`)),
+    ),
   }));
   let emittedChunks = false;
   const emitChunk = (chunk: string) => {

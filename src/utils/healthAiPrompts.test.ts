@@ -194,4 +194,38 @@ describe('health AI prompt and response contracts', () => {
     expect(prompt).toContain('Đơn thuốc tiêu hóa');
     expect(prompt).toContain('Esomeprazol');
   });
+
+  it('passes retrieved OCR evidence and concise source-read limitations into chat context', () => {
+    const profile = {
+      ...createHealthProfile(member),
+      assistantRetrievedEvidence: [{
+        memberName: member.name,
+        sourceType: 'document',
+        sourceTitle: 'ket-qua-mo-benh-hoc.pdf',
+        date: '2026-12-02',
+        field: 'Nội dung OCR, trang 1',
+        excerpt: 'U tuyến ống, nghịch sản độ thấp; không thấy ung thư.',
+        completeness: 'complete',
+      }],
+      assistantDocumentReadNotices: ['ket-qua-khac.pdf: OCR không đọc được.'],
+    };
+
+    const prompt = createHealthAssistantPrompt(
+      'Kết quả mô bệnh học nói gì?',
+      member.name,
+      profile,
+      [],
+      { summary: null, citations: [] },
+    );
+    const context = JSON.parse(prompt);
+
+    expect(context.healthProfile.assistantRetrievedEvidence[0]).toMatchObject({
+      sourceTitle: 'ket-qua-mo-benh-hoc.pdf',
+      excerpt: 'U tuyến ống, nghịch sản độ thấp; không thấy ung thư.',
+    });
+    expect(context.healthProfile.assistantDocumentReadNotices).toEqual([
+      'ket-qua-khac.pdf: OCR không đọc được.',
+    ]);
+    expect(context.healthProfile.documentReadInstruction).toContain('Không suy đoán');
+  });
 });

@@ -127,7 +127,9 @@ export interface LiveVoiceSessionCallbacks {
   onInterrupted: () => void;
   onTurnComplete: () => void;
   onAudioLevel?: (level: number) => void;
-  onLookupFamilyDetails: (args: { memberQuery?: string; topic?: string }) => Record<string, unknown>;
+  onLookupFamilyDetails: (
+    args: { memberQuery?: string; topic?: string },
+  ) => Promise<Record<string, unknown>> | Record<string, unknown>;
   onError: (message: string) => void;
   onClosed: () => void;
 }
@@ -477,17 +479,34 @@ export async function startLiveVoiceSession(
             memberQuery?: string;
             topic?: string;
           };
-          const result = callbacks.onLookupFamilyDetails(args);
-          if (socket.readyState === WebSocket.OPEN) {
-            socket.send(
-              JSON.stringify({
-                type: 'tool_result',
-                id: msg.id,
-                name: msg.name,
-                response: result,
-              }),
-            );
-          }
+          void (async () => {
+            try {
+              const result = await callbacks.onLookupFamilyDetails(args);
+              if (socket.readyState === WebSocket.OPEN) {
+                socket.send(
+                  JSON.stringify({
+                    type: 'tool_result',
+                    id: msg.id,
+                    name: msg.name,
+                    response: result,
+                  }),
+                );
+              }
+            } catch (error) {
+              const message = error instanceof Error ? error.message : 'Không thể tra cứu hồ sơ lúc này.';
+              callbacks.onError(message);
+              if (socket.readyState === WebSocket.OPEN) {
+                socket.send(
+                  JSON.stringify({
+                    type: 'tool_result',
+                    id: msg.id,
+                    name: msg.name,
+                    response: { found: false, reason: message },
+                  }),
+                );
+              }
+            }
+          })();
         } else if (msg.type === 'error') {
           sawSessionError = true;
           const rawMsg = typeof msg.message === 'string' ? msg.message : 'Lỗi kết nối thoại Gemini Live.';
@@ -657,19 +676,35 @@ export async function startLiveVoiceSession(
                       }
                     })();
                   } else if (call.name === 'lookupFamilyHealthDetails') {
-                    const result = callbacks.onLookupFamilyDetails({
-                      memberQuery: typeof args.memberQuery === 'string' ? args.memberQuery : undefined,
-                      topic: typeof args.topic === 'string' ? args.topic : undefined,
-                    });
-                    directSession?.sendToolResponse({
-                      functionResponses: [
-                        {
-                          id: call.id,
-                          name: call.name,
-                          response: result,
-                        },
-                      ],
-                    });
+                    void (async () => {
+                      try {
+                        const result = await callbacks.onLookupFamilyDetails({
+                          memberQuery: typeof args.memberQuery === 'string' ? args.memberQuery : undefined,
+                          topic: typeof args.topic === 'string' ? args.topic : undefined,
+                        });
+                        directSession?.sendToolResponse({
+                          functionResponses: [
+                            {
+                              id: call.id,
+                              name: call.name,
+                              response: result,
+                            },
+                          ],
+                        });
+                      } catch (error) {
+                        const message = error instanceof Error ? error.message : 'Không thể tra cứu hồ sơ lúc này.';
+                        callbacks.onError(message);
+                        directSession?.sendToolResponse({
+                          functionResponses: [
+                            {
+                              id: call.id,
+                              name: call.name,
+                              response: { found: false, reason: message },
+                            },
+                          ],
+                        });
+                      }
+                    })();
                   }
                 }
               },

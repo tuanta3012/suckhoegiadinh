@@ -33,7 +33,7 @@ import type { OcrRecoveryJob } from '../utils/ocrRecoveryStorage';
 import { BackPriority, useBackHandler } from '../utils/backNavigation';
 import { isOcrCancelledError } from '../utils/geminiService';
 import {
-  isExpiredDuplicateRawEntry,
+  isExpiredMergedRawEntry,
   resolveRawDocumentEventDate,
   sortRawDocumentsByEventDate,
 } from '../utils/rawDocumentOrdering';
@@ -245,7 +245,16 @@ export function RawFilesManagerModal({
         const isDuplicate =
           source.mergedDisposition === 'duplicate' ||
           (!source.mergedDisposition && Boolean(source.mergedReason?.toLowerCase().includes('trùng')));
-        if (isDuplicate && isExpiredDuplicateRawEntry(source.uploadedAt, clockNow)) continue;
+        const isMergedEntry = Boolean(
+          isDuplicate ||
+          source.mergedDisposition === 'included' ||
+          source.mergedReason?.toLowerCase().includes('nằm trọn') ||
+          source.mergedReason?.toLowerCase().includes('bao hàm'),
+        );
+        if (
+          isMergedEntry &&
+          isExpiredMergedRawEntry(source.digitizedAt || source.uploadedAt, clockNow)
+        ) continue;
         const hasLinkedEvent = linkedSourceIds.has(source.driveFileId);
         const isProcessed = source.status === 'processed' && (hasLinkedEvent || isDeletedRaw);
         const isUnresolved = source.subjectStatus === 'unresolved';
@@ -331,7 +340,11 @@ export function RawFilesManagerModal({
           const isDuplicate =
             contribution.disposition === 'duplicate' ||
             (!contribution.disposition && Boolean(contribution.reason?.toLowerCase().includes('trùng')));
-          if (isDuplicate && isExpiredDuplicateRawEntry(contribution.uploadedAt, clockNow)) {
+          const contributionOcrCompletedAt =
+            contribution.ocrCompletedAt ||
+            canonical.digitizedAt ||
+            contribution.uploadedAt;
+          if (isExpiredMergedRawEntry(contributionOcrCompletedAt, clockNow)) {
             continue;
           }
           const representedSourceId = Boolean(

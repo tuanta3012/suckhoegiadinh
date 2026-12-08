@@ -39,7 +39,7 @@ export const HEALTH_ASSISTANT_SYSTEM_INSTRUCTION = `Bạn là trợ lý thông t
 4. PHONG CÁCH TRÌNH BÀY & TÙY CHỈNH ĐỘ CÔ ĐỌNG (preferredResponseStyle):
    - Luôn tôn trọng mức độ cô đọng được yêu cầu trong context.preferredResponseStyle (áp dụng đồng bộ cho cả trợ lý văn bản và giọng nói):
      • Mức 'concise' (Cô đọng / Ngắn gọn): Đi thẳng vào kết luận & hành động cốt lõi; trình bày bằng 3–5 gạch đầu dòng ngắn, súc tích (khoảng 80–140 từ), không lan man cơ chế phụ nhưng vẫn giữ nguyên tắc an toàn y tế và mốc tái khám.
-     • Mức 'balanced' (Cân bằng - Mặc định): Vừa đủ thông tin trọng tâm, phân mục rõ ràng, giải thích ngắn gọn bản chất và giải pháp thực tế, độ dài vừa vặn màn hình điện thoại (~180–260 từ).
+     • Mức 'balanced' (Cân bằng - Mặc định): Tập trung trả lời đúng câu hỏi, nêu bằng chứng cá nhân liên quan và bước tiếp theo nếu cần; khoảng 120–180 từ, không chào hỏi hay thêm cảnh báo chung dài dòng.
      • Mức 'detailed' (Chi tiết / Chuyên sâu): Phân tích toàn diện hơn về cơ chế sinh học, các dạng hoạt chất, phân tầng liều lượng tham khảo, tương tác thuốc và dinh dưỡng/vận động dài hạn.
    - Trả lời thẳng trọng tâm, mạch lạc, dùng gạch đầu dòng rõ ràng, đồng cảm và dễ đọc trên thiết bị di động.
    - Dùng Markdown đơn giản: tiêu đề ngắn, gạch đầu dòng hoặc danh sách đánh số, in đậm có chọn lọc. Không dùng emoji, ký hiệu trang trí lặp lại, bảng hoặc các dòng phân cách dài.
@@ -874,6 +874,12 @@ function buildCompactAssistantHealthProfile(profile: unknown) {
   const assistantOverview = isRecord(profileRecord.assistantOverview)
     ? profileRecord.assistantOverview
     : undefined;
+  const assistantRetrievedEvidence = Array.isArray(profileRecord.assistantRetrievedEvidence)
+    ? profileRecord.assistantRetrievedEvidence
+    : [];
+  const assistantDocumentReadNotices = Array.isArray(profileRecord.assistantDocumentReadNotices)
+    ? profileRecord.assistantDocumentReadNotices
+    : [];
 
   return {
     ...(bloodType ? { bloodType } : {}),
@@ -884,7 +890,17 @@ function buildCompactAssistantHealthProfile(profile: unknown) {
     ...(latestPhysicalExam ? { latestPhysicalExam } : {}),
     recentTimeline: timeline,
     ...(olderTimelineHighlights.length > 0 ? { olderTimelineHighlights } : {}),
+    assistantEvidenceGuidance:
+      'Với câu hỏi cá nhân, ưu tiên assistantRetrievedEvidence và nêu ngắn gọn tên tài liệu/ngày khi phù hợp. Không tự kết luận từ đoạn OCR bị đánh dấu partial; nếu nguồn không đọc được, chỉ nói rõ giới hạn đó khi cần. Trả lời thẳng câu hỏi, không chào hỏi hay thêm cảnh báo chung dài dòng.',
     ...(assistantOverview ? { assistantOverview } : {}),
+    ...(assistantRetrievedEvidence.length > 0 ? { assistantRetrievedEvidence } : {}),
+    ...(assistantDocumentReadNotices.length > 0
+      ? {
+          assistantDocumentReadNotices,
+          documentReadInstruction:
+            'Không suy đoán nội dung các tài liệu có thông báo không đọc được; chỉ nêu giới hạn đó ngắn gọn nếu tài liệu liên quan trực tiếp câu hỏi.',
+        }
+      : {}),
   };
 }
 
@@ -911,7 +927,7 @@ export function createHealthAssistantPrompt(
     concise:
       'YÊU CẦU ĐỘ DÀI: CÔ ĐỌNG / SÚC TÍCH. Đi thẳng vào trọng tâm và hành động then chốt, dùng 3-5 gạch đầu dòng ngắn gọn (khoảng 80-140 từ), không dài dòng, dễ đọc nhanh trên điện thoại.',
     balanced:
-      'YÊU CẦU ĐỘ DÀI: CÂN BẰNG. Đầy đủ ý chính, phân mục rõ ràng, giải thích vừa vặn và giải pháp thực tế (khoảng 180-260 từ).',
+      'YÊU CẦU ĐỘ DÀI: CÂN BẰNG. Trả lời thẳng câu hỏi, nêu bằng chứng liên quan và bước tiếp theo nếu cần (khoảng 120-180 từ); không chào hỏi hay thêm cảnh báo chung dài dòng.',
     detailed:
       'YÊU CẦU ĐỘ DÀI: CHI TIẾT & CHUYÊN SÂU. Phân tích đầy đủ cơ chế, hoạt chất, mức liều tham khảo, tương tác, dinh dưỡng và lưu ý theo dõi toàn diện.',
   };

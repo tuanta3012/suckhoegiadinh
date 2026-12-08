@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import type { FamilyMember, HealthProfile } from '../types';
 import {
-  DUPLICATE_RAW_ENTRY_RETENTION_MS,
-  isExpiredDuplicateRawEntry,
+  MERGED_RAW_ENTRY_RETENTION_MS,
+  isExpiredMergedRawEntry,
   resolveRawDocumentEventDate,
   sortRawDocumentsByEventDate,
 } from './rawDocumentOrdering';
@@ -89,7 +89,7 @@ describe('raw document ordering', () => {
     ]);
   });
 
-  it('keeps event groups contiguous and expires duplicate rows after three upload-days', () => {
+  it('keeps event groups contiguous and expires merged rows three hours after OCR', () => {
     const now = Date.parse('2026-12-04T00:00:00.000Z');
     const entries = [
       { fileName: 'other.pdf', eventDate: '2026-01-15', groupKey: 'event-b', isErrorOrPending: false, isMergedAway: false },
@@ -102,12 +102,12 @@ describe('raw document ordering', () => {
       'event-b',
       'event-b',
     ]);
-    expect(isExpiredDuplicateRawEntry(
-      new Date(now - DUPLICATE_RAW_ENTRY_RETENTION_MS).toISOString(),
+    expect(isExpiredMergedRawEntry(
+      new Date(now - MERGED_RAW_ENTRY_RETENTION_MS).toISOString(),
       now,
     )).toBe(true);
-    expect(isExpiredDuplicateRawEntry(
-      new Date(now - DUPLICATE_RAW_ENTRY_RETENTION_MS + 1).toISOString(),
+    expect(isExpiredMergedRawEntry(
+      new Date(now - MERGED_RAW_ENTRY_RETENTION_MS + 1).toISOString(),
       now,
     )).toBe(false);
   });

@@ -8,16 +8,16 @@ export interface RawDocumentSortFields {
   fileName: string;
 }
 
-export const DUPLICATE_RAW_ENTRY_RETENTION_MS = 3 * 24 * 60 * 60 * 1000;
+export const MERGED_RAW_ENTRY_RETENTION_MS = 3 * 60 * 60 * 1000;
 
-export function isExpiredDuplicateRawEntry(
-  uploadedAt: string | undefined,
+export function isExpiredMergedRawEntry(
+  ocrCompletedAt: string | undefined,
   now = Date.now(),
 ): boolean {
-  if (!uploadedAt) return false;
-  const uploadedAtMs = Date.parse(uploadedAt);
-  return Number.isFinite(uploadedAtMs) &&
-    now - uploadedAtMs >= DUPLICATE_RAW_ENTRY_RETENTION_MS;
+  if (!ocrCompletedAt) return false;
+  const ocrCompletedAtMs = Date.parse(ocrCompletedAt);
+  return Number.isFinite(ocrCompletedAtMs) &&
+    now - ocrCompletedAtMs >= MERGED_RAW_ENTRY_RETENTION_MS;
 }
 
 export function resolveRawDocumentEventDate(

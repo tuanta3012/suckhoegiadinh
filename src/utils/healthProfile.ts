@@ -337,6 +337,7 @@ function isHealthSource(value: unknown): value is HealthSource {
             (contribution.originalFileHash === undefined || typeof contribution.originalFileHash === 'string') &&
             (contribution.hashAlgorithm === 'sha256' || contribution.hashAlgorithm === 'md5') &&
             typeof contribution.uploadedAt === 'string' &&
+            (contribution.ocrCompletedAt === undefined || typeof contribution.ocrCompletedAt === 'string') &&
             (contribution.disposition === 'included' || contribution.disposition === 'duplicate') &&
             (contribution.reason === undefined || typeof contribution.reason === 'string') &&
             (contribution.fileSize === undefined || (typeof contribution.fileSize === 'number' && Number.isFinite(contribution.fileSize))) &&
@@ -451,13 +452,7 @@ export function mergeHealthSourceContributions(
   if (rawContributions.length === 0) return undefined;
   const uniqueContributions = new Map<string, NonNullable<HealthSource['sourceContributions']>[number]>();
   for (const item of rawContributions) {
-    const sourceId = item.sourceDriveFileId?.trim();
-    const hashKey = item.fileHash?.trim().toLowerCase();
-    const key = sourceId
-      ? `source:${sourceId}`
-      : hashKey
-        ? `hash:${item.hashAlgorithm}:${hashKey}`
-        : `name:${item.fileName.trim().toLowerCase()}:${item.uploadedAt}`;
+    const key = getHealthSourceContributionIdentity(item);
     const existing = uniqueContributions.get(key);
     if (!existing) {
       uniqueContributions.set(key, item);
@@ -469,6 +464,48 @@ export function mergeHealthSourceContributions(
   }
   const merged = [...uniqueContributions.values()];
   return merged.length > 0 ? merged : undefined;
+}
+
+export function getHealthSourceContributionIdentity(
+  contribution: NonNullable<HealthSource['sourceContributions']>[number],
+): string {
+  const sourceId = contribution.sourceDriveFileId?.trim();
+  const hashKey = contribution.fileHash?.trim().toLowerCase();
+  return sourceId
+    ? `source:${sourceId}`
+    : hashKey
+      ? `hash:${contribution.hashAlgorithm}:${hashKey}`
+      : `name:${contribution.fileName.trim().toLowerCase()}:${contribution.uploadedAt}`;
+}
+
+function filterDismissedSourceContributions(
+  sources: HealthSource[],
+  dismissedContributions: HealthDeletionTombstone[],
+): { sources: HealthSource[]; dismissedContributions: HealthDeletionTombstone[] } {
+  const dismissed = new Map(
+    upsertDeletionTombstones(dismissedContributions).map((item) => [item.id, item]),
+  );
+  const filteredSources = sources.map((source) => {
+    if (!source.sourceContributions?.length) return source;
+    const sourceContributions = source.sourceContributions.filter((contribution) => {
+      const id = `source-contribution:${getHealthSourceContributionIdentity(contribution)}`;
+      const tombstone = dismissed.get(id);
+      if (!tombstone) return true;
+      if (isTimestampStrictlyAfter(contribution.ocrCompletedAt || contribution.uploadedAt, tombstone.deletedAt)) {
+        dismissed.delete(id);
+        return true;
+      }
+      return false;
+    });
+    return {
+      ...source,
+      sourceContributions: sourceContributions.length > 0 ? sourceContributions : undefined,
+    };
+  });
+  return {
+    sources: filteredSources,
+    dismissedContributions: [...dismissed.values()],
+  };
 }
 
 export function compareHealthSourceRetention(left: HealthSource, right: HealthSource): number {
@@ -596,6 +633,10 @@ export function mergeHealthProfiles(
   const deletedSourceMap = new Map(
     upsertDeletionTombstones(current.deletedSources, incoming.deletedSources).map((item) => [item.id, item]),
   );
+  const deletedSourceContributions = upsertDeletionTombstones(
+    current.deletedSourceContributions,
+    incoming.deletedSourceContributions,
+  );
   const deletedCycleMap = new Map(
     upsertDeletionTombstones(current.deletedCycles, incoming.deletedCycles).map((item) => [item.id, item]),
   );
@@ -684,8 +725,12 @@ export function mergeHealthProfiles(
   }
 
   const profileMemberId = incoming.member?.id || current.member?.id;
-  const normalizedSourcesResult = normalizeProfileSources(
+  const filteredContributions = filterDismissedSourceContributions(
     [...sources.values()],
+    deletedSourceContributions,
+  );
+  const normalizedSourcesResult = normalizeProfileSources(
+    filteredContributions.sources,
     profileMemberId,
     [...deletedSourceMap.values()],
     now,
@@ -696,6 +741,7 @@ export function mergeHealthProfiles(
   const mergedSources = normalizedSourcesResult.sources;
   const mergedDeletedEvents = upsertDeletionTombstones([...deletedEventMap.values()]);
   const mergedDeletedSources = normalizedSourcesResult.deletedSources;
+  const mergedDeletedSourceContributions = filteredContributions.dismissedContributions;
 
   const changedFromCurrent = didTimelineEventsChange(sanitizedCurrentTimeline, timeline);
   const changedFromIncoming = didTimelineEventsChange(sanitizedIncomingTimeline, timeline);
@@ -908,6 +954,9 @@ export function mergeHealthProfiles(
     sources: mergedSources,
     ...(mergedDeletedEvents.length > 0 ? { deletedEvents: mergedDeletedEvents } : {}),
     ...(mergedDeletedSources.length > 0 ? { deletedSources: mergedDeletedSources } : {}),
+    ...(mergedDeletedSourceContributions.length > 0
+      ? { deletedSourceContributions: mergedDeletedSourceContributions }
+      : {}),
     ...(mergedDeletedCycles.length > 0 ? { deletedCycles: mergedDeletedCycles } : {}),
     summary: {
       ...baseSummary,
@@ -1330,13 +1379,9 @@ export function removeHealthSourceContribution(
   const canonicalSource = profile.sources.find((source) => source.driveFileId === canonicalSourceId);
   if (!canonicalSource) throw new Error('Không tìm thấy tài liệu chính để cập nhật nguồn đã gộp.');
 
+  const identity = getHealthSourceContributionIdentity(contribution);
   const matchesContribution = (item: NonNullable<HealthSource['sourceContributions']>[number]) =>
-    contribution.sourceDriveFileId
-      ? item.sourceDriveFileId === contribution.sourceDriveFileId
-      : item.fileName === contribution.fileName &&
-        item.fileHash === contribution.fileHash &&
-        item.uploadedAt === contribution.uploadedAt &&
-        item.disposition === contribution.disposition;
+    getHealthSourceContributionIdentity(item) === identity;
   const currentContributions = canonicalSource.sourceContributions || [];
   const nextContributions = currentContributions.filter((item) => !matchesContribution(item));
   if (nextContributions.length === currentContributions.length) {
@@ -1345,6 +1390,13 @@ export function removeHealthSourceContribution(
 
   return {
     ...profile,
+    deletedSourceContributions: upsertDeletionTombstones(
+      profile.deletedSourceContributions,
+      [{
+        id: `source-contribution:${identity}`,
+        deletedAt: now,
+      }],
+    ),
     sources: profile.sources.map((source) =>
       source.driveFileId === canonicalSourceId
         ? {
@@ -2563,6 +2615,9 @@ function sanitizeHealthSource(raw: any): HealthSource | null {
               : {}),
             hashAlgorithm: contribution.hashAlgorithm,
             uploadedAt: contribution.uploadedAt,
+            ...(typeof contribution.ocrCompletedAt === 'string'
+              ? { ocrCompletedAt: contribution.ocrCompletedAt }
+              : {}),
             disposition: contribution.disposition,
             ...(typeof contribution.reason === 'string' ? { reason: contribution.reason } : {}),
             ...(typeof contribution.fileSize === 'number' && Number.isFinite(contribution.fileSize)
@@ -3043,6 +3098,9 @@ export function parseHealthProfile(value: unknown, member: FamilyMember): Health
   const rawDeletedSources = upsertDeletionTombstones(
     Array.isArray(data.deletedSources) ? data.deletedSources : undefined,
   );
+  const rawDeletedSourceContributions = upsertDeletionTombstones(
+    Array.isArray(data.deletedSourceContributions) ? data.deletedSourceContributions : undefined,
+  );
   const deletedCycles = upsertDeletionTombstones(
     Array.isArray(data.deletedCycles) ? data.deletedCycles : undefined,
   );
@@ -3050,8 +3108,12 @@ export function parseHealthProfile(value: unknown, member: FamilyMember): Health
   const normalizedMember: FamilyMember = { ...(data.member || member), ...member };
   const reconciledTimeline = reconcileTimelineWithSourceIndexes(timeline, sources, normalizedMember.id);
   const auditedTimeline = auditProfileAnomalies(reconciledTimeline.timeline, normalizedMember);
-  const normalizedSourcesResult = normalizeProfileSources(
+  const filteredContributions = filterDismissedSourceContributions(
     sources,
+    rawDeletedSourceContributions,
+  );
+  const normalizedSourcesResult = normalizeProfileSources(
+    filteredContributions.sources,
     normalizedMember.id,
     rawDeletedSources,
   );
@@ -3075,6 +3137,9 @@ export function parseHealthProfile(value: unknown, member: FamilyMember): Health
     ...(deletedEvents.length > 0 ? { deletedEvents } : {}),
     ...(normalizedSourcesResult.deletedSources.length > 0
       ? { deletedSources: normalizedSourcesResult.deletedSources }
+      : {}),
+    ...(filteredContributions.dismissedContributions.length > 0
+      ? { deletedSourceContributions: filteredContributions.dismissedContributions }
       : {}),
     ...(deletedCycles.length > 0 ? { deletedCycles } : {}),
     summary: data.summary || { latestDiagnoses: [], latestMetrics: {} },
@@ -3242,13 +3307,22 @@ export function mergeDuplicateMemberProfiles(
     primaryProfile.deletedSources,
     duplicateProfile.deletedSources,
   );
-  const normalizedSourcesResult = normalizeProfileSources(
+  const rawDeletedSourceContributions = upsertDeletionTombstones(
+    primaryProfile.deletedSourceContributions,
+    duplicateProfile.deletedSourceContributions,
+  );
+  const filteredContributions = filterDismissedSourceContributions(
     [...sourcesById.values()],
+    rawDeletedSourceContributions,
+  );
+  const normalizedSourcesResult = normalizeProfileSources(
+    filteredContributions.sources,
     mergedMember.id,
     rawDeletedSources,
     now,
   );
   const mergedDeletedSources = normalizedSourcesResult.deletedSources;
+  const mergedDeletedSourceContributions = filteredContributions.dismissedContributions;
 
   const primarySurgeries = primaryProfile.medicalHistory?.surgeries || [];
   const dupSurgeries = duplicateProfile.medicalHistory?.surgeries || [];
@@ -3296,6 +3370,9 @@ export function mergeDuplicateMemberProfiles(
     sources: normalizedSourcesResult.sources,
     ...(mergedDeletedEvents.length > 0 ? { deletedEvents: mergedDeletedEvents } : {}),
     ...(mergedDeletedSources.length > 0 ? { deletedSources: mergedDeletedSources } : {}),
+    ...(mergedDeletedSourceContributions.length > 0
+      ? { deletedSourceContributions: mergedDeletedSourceContributions }
+      : {}),
     summary: summarizeTimeline(
       auditedConsolidatedTimeline,
       primaryProfile.summary.narrative || duplicateProfile.summary.narrative,

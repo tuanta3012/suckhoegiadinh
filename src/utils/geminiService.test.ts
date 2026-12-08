@@ -203,6 +203,48 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
     expect(generateContentStreamMock).toHaveBeenCalledOnce();
   });
 
+  it('sends matching OCR evidence to the assistant chat request', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(false);
+    vi.stubEnv('VITE_BACKEND_URL', 'https://api.example.com');
+    vi.mocked(getSharedGeminiKeysForRequest).mockResolvedValue(['AIzaSy-assistant-evidence-key']);
+    const documentProfile: HealthProfile = {
+      ...profile,
+      timeline: [],
+      sources: [{
+        driveFileId: 'private-drive-id',
+        fileName: 'ket-qua-mo-benh-hoc.pdf',
+        mimeType: 'application/pdf',
+        uploadedAt: '2026-12-02T00:00:00.000Z',
+        status: 'processed',
+        contentIndexPages: [
+          'Kết luận mô bệnh học: không thấy nghịch sản hoặc ung thư.',
+        ],
+        contentIndexComplete: true,
+      }],
+    };
+    globalThis.fetch = vi.fn().mockResolvedValue(sseResponse([
+      { text: 'Tài liệu ghi nhận không thấy ung thư.' },
+    ]));
+
+    await streamHealthAssistant(
+      'Kết luận mô bệnh học có ung thư không?',
+      member,
+      documentProfile,
+      () => {},
+    );
+
+    const requestBody = JSON.parse(String(vi.mocked(globalThis.fetch).mock.calls[0][1]?.body));
+    expect(requestBody.profile.assistantRetrievedEvidence).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          sourceTitle: 'ket-qua-mo-benh-hoc.pdf',
+          excerpt: 'Kết luận mô bệnh học: không thấy nghịch sản hoặc ung thư.',
+        }),
+      ]),
+    );
+    expect(JSON.stringify(requestBody.profile)).not.toContain('private-drive-id');
+  });
+
   it('falls back to the shared device executor when an APK backend returns 404 HTML for streaming', async () => {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
     vi.stubEnv('VITE_BACKEND_URL', 'https://ais-pre.example.com');

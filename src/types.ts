@@ -180,6 +180,7 @@ export interface HealthSource {
     originalFileHash?: string;
     hashAlgorithm: 'sha256' | 'md5';
     uploadedAt: string;
+    ocrCompletedAt?: string;
     disposition: 'included' | 'duplicate';
     reason?: string;
     fileSize?: number;
@@ -388,6 +389,7 @@ export interface HealthProfile {
   sources: HealthSource[];
   deletedEvents?: HealthDeletionTombstone[];
   deletedSources?: HealthDeletionTombstone[];
+  deletedSourceContributions?: HealthDeletionTombstone[];
   deletedCycles?: HealthDeletionTombstone[];
   summary: HealthSummary;
   cycles?: MenstrualCycleEntry[];

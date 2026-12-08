@@ -113,6 +113,49 @@ describe('healthVoiceAssistant', () => {
     expect(serialized).not.toContain('evt_bp_999');
   });
 
+  it('returns OCR-only document findings through the voice lookup tool', () => {
+    const profile = {
+      ...sampleProfiles.m1,
+      sources: [{
+        driveFileId: 'pathology-file-id',
+        fileName: 'ket-qua-mo-benh-hoc.pdf',
+        mimeType: 'application/pdf',
+        uploadedAt: '2026-12-02T00:00:00.000Z',
+        status: 'processed' as const,
+        contentIndexPages: [
+          'Kết luận: u tuyến ống, nghịch sản độ thấp; diện cắt chân không còn tổn thương.',
+        ],
+        contentIndexComplete: true,
+      }],
+    };
+
+    const result = executeFamilyHealthLookup({
+      members: sampleMembers,
+      profiles: { ...sampleProfiles, m1: profile },
+      selectedMemberId: 'm1',
+      topic: 'u tuyến ống nghịch sản độ thấp',
+    });
+
+    expect(JSON.stringify(result)).toContain('u tuyến ống, nghịch sản độ thấp');
+    expect(JSON.stringify(result)).toContain('ket-qua-mo-benh-hoc.pdf');
+    expect(JSON.stringify(result)).not.toContain('pathology-file-id');
+  });
+
+  it('does not silently use the selected member when an explicit cross-member lookup fails', () => {
+    const result = executeFamilyHealthLookup({
+      members: sampleMembers,
+      profiles: sampleProfiles,
+      selectedMemberId: 'm1',
+      memberQuery: 'Người không có trong gia đình',
+      topic: 'huyết áp',
+    });
+
+    expect(result).toMatchObject({
+      found: false,
+      reason: expect.stringContaining('Không xác định được thành viên'),
+    });
+  });
+
   it('sanitizes UUIDs and merges live transcript chunks smoothly', () => {
     expect(
       sanitizeVoiceTranscriptText('Đơn thuốc [f25b3622-b83c-4290-85d6-6e07917afb53] gồm Esomeprazol.'),
