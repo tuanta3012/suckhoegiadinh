@@ -53,6 +53,27 @@ describe('Gemini unified executor', () => {
     expect(generateContentMock).toHaveBeenCalledOnce();
   });
 
+  it('does not switch analysis models when a preferred model fails without fallback models', async () => {
+    generateContentMock.mockRejectedValueOnce(Object.assign(
+      new Error('You exceeded your current quota, please check your plan and billing details.'),
+      { status: 429 },
+    ));
+    const requestContext = createGeminiRequestContext([
+      'AIzaSy-test-key-012345678901234567890123456789012345',
+    ]);
+
+    await expect(executeGeminiWithPool({
+      task: 'analysis',
+      preferredModel: 'gemini-3.6-flash',
+      contents: [{ text: 'Phân tích hồ sơ.' }],
+      requestContext,
+      maxPoolPasses: 1,
+    })).rejects.toThrow('quota');
+
+    expect(generateContentMock).toHaveBeenCalledOnce();
+    expect(generateContentMock.mock.calls[0][0].model).toBe('gemini-3.6-flash');
+  });
+
   it('uses the same model quota source for task and model reporting', () => {
     expect(getTaskQuota('digitization')).toEqual(getModelQuota(TASK_MODELS.digitization[0]));
     expect(getTaskQuota('analysis')).toEqual(getModelQuota(TASK_MODELS.analysis[0]));

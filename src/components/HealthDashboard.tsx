@@ -1438,7 +1438,6 @@ export function HealthDashboard({
       }
     };
   }, [handleBackNavigation]);
-  const [showWorkspaceAuditModal, setShowWorkspaceAuditModal] = useState(false);
   const [showGoogleCalendarSyncModal, setShowGoogleCalendarSyncModal] = useState(false);
   const [isRefining, setIsRefining] = useState(false);
   const [uploadQueue, setUploadQueue] = useState<File[]>([]);
@@ -10426,23 +10425,6 @@ export function HealthDashboard({
                       <div className="font-bold text-slate-800">{driveActionLabel}</div>
                     </div>
                   </button>
-                  {/* Rà soát không gian & khôi phục tệp Drive */}
-                  {hasRemoteWorkspace && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowSettingsDropdown(false);
-                        setShowWorkspaceAuditModal(true);
-                      }}
-                      className="w-full flex items-center gap-2.5 p-2 rounded-xl hover:bg-emerald-50 text-slate-700 hover:text-emerald-900 transition-colors text-left text-xs font-semibold"
-                    >
-                      <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
-                      <div className="flex-1 min-w-0">
-                        <div className="font-bold text-slate-800">Rà soát không gian</div>
-                        <div className="text-[10px] text-slate-500 font-normal">Khôi phục tệp Drive & dọn trùng lặp</div>
-                      </div>
-                    </button>
-                  )}
                   {/* 2. Xóa dữ liệu */}
                   <button
                     type="button"
