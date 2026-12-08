@@ -256,6 +256,11 @@ import {
   sanitizeMetricName,
 } from '../utils/healthRecordService';
 import {
+  canRunBackgroundSyncTask,
+  computeTopBarSyncStatus,
+  isHeavyAiTaskRunning,
+} from '../utils/backgroundSyncGate';
+import {
   listHealthWorkspaceAssignments,
   readHealthWorkspaceAssignment,
   subscribeHealthWorkspaceAssignments,
@@ -962,6 +967,7 @@ export function HealthDashboard({
       '',
   );
   const [isLoading, setIsLoading] = useState(false);
+  const [isSyncing, setIsSyncing] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
   const [isAddingMember, setIsAddingMember] = useState(false);
   const [editingMember, setEditingMember] = useState<FamilyMember | null>(null);
@@ -1558,7 +1564,12 @@ export function HealthDashboard({
   const pendingUploadDrainInFlightRef = useRef(false);
   const syncOnResumeInFlightRef = useRef(false);
   const periodicSyncPollInFlightRef = useRef(false);
+  const deferredRemoteSyncRef = useRef(false);
   const lastSyncedVersionDigestRef = useRef('');
+  const isSummarizingRef = useRef(false);
+  const isRefiningRef = useRef(false);
+  const isLoadingRef = useRef(false);
+  const isSyncingRef = useRef(false);
   const autoCalendarSyncInFlightRef = useRef(false);
   const autoCalendarSyncPromiseRef = useRef<Promise<AutoCalendarSyncOutcome> | null>(null);
   const autoCalendarSyncPendingRef = useRef<{
@@ -1890,6 +1901,7 @@ export function HealthDashboard({
   async function runFamilyDoctorSummaryAfterQueue(memberIds: string[]) {
     const updatedMemberIds = Array.from(new Set(memberIds));
     if (updatedMemberIds.length === 0) return;
+    isSummarizingRef.current = true;
     setIsSummarizing(true);
     const failedMembers: string[] = [];
     const failedAnalysisMembers: string[] = [];
@@ -2065,6 +2077,7 @@ export function HealthDashboard({
         showToast('Đã tự động chuẩn hóa, khử trùng lặp và cập nhật tóm tắt các hồ sơ vừa thay đổi.', 'success');
       }
     } finally {
+      isSummarizingRef.current = false;
       setIsSummarizing(false);
     }
   }
@@ -3424,6 +3437,12 @@ export function HealthDashboard({
   async function handleManualSync(
     options: { autoCreate?: boolean; interactive?: boolean } = {},
   ): Promise<boolean> {
+    if (isHeavyAiTaskRunning({ isSummarizing: isSummarizingRef.current, isRefining: isRefiningRef.current })) {
+      if (options.interactive) {
+        showToast('Đang phân tích hoặc chuẩn hóa hồ sơ bằng AI. Vui lòng chờ hoàn tất rồi đồng bộ.', 'info');
+      }
+      return false;
+    }
     if (!driveAuthorized) {
       showToast('Đang mở trang đăng nhập Google Drive để kích hoạt đồng bộ 2 chiều...', 'info');
       onConnectDrive();
@@ -3655,21 +3674,55 @@ export function HealthDashboard({
     ) return;
     let cancelled = false;
     const syncWhenAvailable = async () => {
+      if (cancelled || syncOnResumeInFlightRef.current) return;
       if (
-        cancelled ||
-        syncOnResumeInFlightRef.current ||
-        isLoading ||
-        isUploading ||
-        isUploadingRef.current ||
-        queueStagingRef.current ||
-        queueStatusRef.current !== null ||
-        activeQueueRunIdRef.current !== null ||
-        (typeof navigator !== 'undefined' && !navigator.onLine)
-      ) return;
+        !canRunBackgroundSyncTask({
+          isLoading: isLoading || isLoadingRef.current,
+          isSyncing: isSyncing || isSyncingRef.current,
+          isUploading: isUploading || isUploadingRef.current,
+          isSummarizing: isSummarizing || isSummarizingRef.current,
+          isRefining: isRefining || isRefiningRef.current,
+          isQueueActive: queueStatusRef.current !== null || activeQueueRunIdRef.current !== null,
+          isStagingQueue: queueStagingRef.current,
+        })
+      ) {
+        if (
+          isHeavyAiTaskRunning({
+            isSummarizing: isSummarizing || isSummarizingRef.current,
+            isRefining: isRefining || isRefiningRef.current,
+          })
+        ) {
+          deferredRemoteSyncRef.current = true;
+        }
+        return;
+      }
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
       if (!isGoogleTokenValid() && !(await trySilentRefresh())) {
         return;
       }
-      if (cancelled || !authIdentityRef.current.driveAuthorized) return;
+      if (
+        cancelled ||
+        !authIdentityRef.current.driveAuthorized ||
+        !canRunBackgroundSyncTask({
+          isLoading: isLoadingRef.current,
+          isSyncing: isSyncingRef.current,
+          isUploading: isUploadingRef.current,
+          isSummarizing: isSummarizingRef.current,
+          isRefining: isRefiningRef.current,
+          isQueueActive: queueStatusRef.current !== null || activeQueueRunIdRef.current !== null,
+          isStagingQueue: queueStagingRef.current,
+        })
+      ) {
+        if (
+          isHeavyAiTaskRunning({
+            isSummarizing: isSummarizingRef.current,
+            isRefining: isRefiningRef.current,
+          })
+        ) {
+          deferredRemoteSyncRef.current = true;
+        }
+        return;
+      }
       syncOnResumeInFlightRef.current = true;
       try {
         await handleManualSync();
@@ -3687,7 +3740,7 @@ export function HealthDashboard({
       window.removeEventListener('online', onVisible);
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [driveAuthorized, userEmail, workspace?.rootFolderId, isLoading, isUploading]);
+  }, [driveAuthorized, userEmail, workspace?.rootFolderId, isLoading, isSyncing, isUploading, isSummarizing, isRefining]);
 
   useEffect(() => {
     if (
@@ -3708,14 +3761,30 @@ export function HealthDashboard({
         currentWorkspace.rootFolderId === 'local_offline_workspace' ||
         periodicSyncPollInFlightRef.current ||
         syncOnResumeInFlightRef.current ||
-        isLoading ||
-        isUploading ||
-        isUploadingRef.current ||
-        queueStatusRef.current !== null ||
-        activeQueueRunIdRef.current !== null ||
         (typeof document !== 'undefined' && document.visibilityState !== 'visible') ||
         (typeof navigator !== 'undefined' && !navigator.onLine)
       ) {
+        return;
+      }
+      if (
+        !canRunBackgroundSyncTask({
+          isLoading: isLoading || isLoadingRef.current,
+          isSyncing: isSyncing || isSyncingRef.current,
+          isUploading: isUploading || isUploadingRef.current,
+          isSummarizing: isSummarizing || isSummarizingRef.current,
+          isRefining: isRefining || isRefiningRef.current,
+          isQueueActive: queueStatusRef.current !== null || activeQueueRunIdRef.current !== null,
+          isStagingQueue: queueStagingRef.current,
+        })
+      ) {
+        if (
+          isHeavyAiTaskRunning({
+            isSummarizing: isSummarizing || isSummarizingRef.current,
+            isRefining: isRefining || isRefiningRef.current,
+          })
+        ) {
+          deferredRemoteSyncRef.current = true;
+        }
         return;
       }
       if (!isGoogleTokenValid() && !(await trySilentRefresh())) {
@@ -3737,6 +3806,28 @@ export function HealthDashboard({
           return;
         }
 
+        if (
+          !canRunBackgroundSyncTask({
+            isLoading: isLoadingRef.current,
+            isSyncing: isSyncingRef.current,
+            isUploading: isUploadingRef.current,
+            isSummarizing: isSummarizingRef.current,
+            isRefining: isRefiningRef.current,
+            isQueueActive: queueStatusRef.current !== null || activeQueueRunIdRef.current !== null,
+            isStagingQueue: queueStagingRef.current,
+          })
+        ) {
+          if (
+            isHeavyAiTaskRunning({
+              isSummarizing: isSummarizingRef.current,
+              isRefining: isRefiningRef.current,
+            })
+          ) {
+            deferredRemoteSyncRef.current = true;
+          }
+          return;
+        }
+
         digitizationLogger.log(
           'info',
           'periodic_sync_detected',
@@ -3744,7 +3835,28 @@ export function HealthDashboard({
         );
         const loaded = await openHealthWorkspace(currentWorkspace.rootFolderId);
         const synchronized = await applyPendingMemberDeletions(loaded);
-        if (cancelled) return;
+        if (
+          cancelled ||
+          !canRunBackgroundSyncTask({
+            isLoading: isLoadingRef.current,
+            isSyncing: isSyncingRef.current,
+            isUploading: isUploadingRef.current,
+            isSummarizing: isSummarizingRef.current,
+            isRefining: isRefiningRef.current,
+            isQueueActive: queueStatusRef.current !== null || activeQueueRunIdRef.current !== null,
+            isStagingQueue: queueStagingRef.current,
+          })
+        ) {
+          if (
+            isHeavyAiTaskRunning({
+              isSummarizing: isSummarizingRef.current,
+              isRefining: isRefiningRef.current,
+            })
+          ) {
+            deferredRemoteSyncRef.current = true;
+          }
+          return;
+        }
         workspaceRef.current = synchronized;
         setWorkspace(synchronized);
         await reloadProfiles(synchronized);
@@ -3774,7 +3886,41 @@ export function HealthDashboard({
       cancelled = true;
       window.clearInterval(intervalId);
     };
-  }, [driveAuthorized, userEmail, workspace?.rootFolderId, isLoading, isUploading, markWorkspaceUnavailable]);
+  }, [driveAuthorized, userEmail, workspace?.rootFolderId, isLoading, isSyncing, isUploading, isSummarizing, isRefining, markWorkspaceUnavailable]);
+
+  useEffect(() => {
+    if (
+      !deferredRemoteSyncRef.current ||
+      !driveAuthorized ||
+      !userEmail ||
+      !workspace ||
+      workspace.rootFolderId === 'local_offline_workspace' ||
+      (typeof navigator !== 'undefined' && !navigator.onLine)
+    ) {
+      return;
+    }
+    if (
+      !canRunBackgroundSyncTask({
+        isLoading,
+        isSyncing,
+        isUploading,
+        isSummarizing,
+        isRefining,
+        isQueueActive: queueStatus !== null || activeQueueRunIdRef.current !== null,
+        isStagingQueue: queueStagingRef.current,
+      })
+    ) {
+      return;
+    }
+    deferredRemoteSyncRef.current = false;
+    void (async () => {
+      if (!isGoogleTokenValid() && !(await trySilentRefresh())) {
+        return;
+      }
+      if (!authIdentityRef.current.driveAuthorized) return;
+      await handleManualSync();
+    })();
+  }, [driveAuthorized, userEmail, workspace?.rootFolderId, isLoading, isSyncing, isUploading, isSummarizing, isRefining, queueStatus]);
   async function handleFactoryReset(): Promise<boolean> {
     if (isLoading || isUploading || uploadQueueRef.current.length > 0) {
       showToast('Hãy đợi các thao tác tải lên hoặc đồng bộ hiện tại kết thúc rồi thử xóa lại.', 'info');
@@ -4499,7 +4645,10 @@ export function HealthDashboard({
     }
     return nextProfiles;
   }, [refreshSyncVersionDigest, triggerAutoCalendarSync]);
-  const [isSyncing, setIsSyncing] = useState(false);
+  isLoadingRef.current = isLoading;
+  isSyncingRef.current = isSyncing;
+  isSummarizingRef.current = isSummarizing;
+  isRefiningRef.current = isRefining;
   const canManageAiResources =
     isWorkspaceAdmin && (hasRemoteWorkspace || !userEmail || !isSyncing);
   useEffect(() => {
@@ -4864,8 +5013,15 @@ export function HealthDashboard({
       !driveAuthorized ||
       !userEmail ||
       !hasRemoteWorkspace ||
-      isLoading ||
-      isSyncing ||
+      !canRunBackgroundSyncTask({
+        isLoading,
+        isSyncing,
+        isUploading,
+        isSummarizing,
+        isRefining,
+        isQueueActive: queueStatus !== null || activeQueueRunIdRef.current !== null,
+        isStagingQueue: queueStagingRef.current,
+      }) ||
       (typeof navigator !== 'undefined' && !navigator.onLine)
     ) {
       return;
@@ -4874,22 +5030,24 @@ export function HealthDashboard({
       void triggerAutoCalendarSync(members, profiles);
     }, 800);
     return () => window.clearTimeout(timer);
-  }, [driveAuthorized, userEmail, hasRemoteWorkspace, isLoading, isSyncing, members, profiles, triggerAutoCalendarSync]);
+  }, [driveAuthorized, userEmail, hasRemoteWorkspace, isLoading, isSyncing, isUploading, isSummarizing, isRefining, queueStatus, members, profiles, triggerAutoCalendarSync]);
 
-  const syncStatus = useMemo(() => {
-    if (isCurrentWorkspaceUnavailable) return 'workspace_unavailable';
-    if (!isOnline) return 'offline';
-    if (isSyncing) return 'syncing';
-    if (isLoading || isUploading || isSummarizing || isRefining) return 'busy';
-    if (pendingLocalUploadCount > 0 || Object.values(profiles).some((profile) => profile.syncPending)) {
-      return 'pending';
-    }
-    if (!driveAuthorized) {
-      return userEmail ? 'drive_expired' : 'offline';
-    }
-    if (!workspace || workspace.rootFolderId === 'local_offline_workspace') return 'unlinked';
-    return 'online';
-  }, [driveAuthorized, isCurrentWorkspaceUnavailable, isOnline, isSyncing, isLoading, isUploading, isSummarizing, isRefining, pendingLocalUploadCount, profiles, workspace, userEmail]);
+  const syncStatus = useMemo(
+    () =>
+      computeTopBarSyncStatus({
+        isCurrentWorkspaceUnavailable,
+        isOnline,
+        isSyncing,
+        isLoading,
+        isUploading,
+        pendingLocalUploadCount,
+        hasPendingProfileSync: Object.values(profiles).some((profile) => profile.syncPending),
+        driveAuthorized,
+        hasUserEmail: Boolean(userEmail),
+        hasRemoteWorkspace: Boolean(workspace && workspace.rootFolderId !== 'local_offline_workspace'),
+      }),
+    [driveAuthorized, isCurrentWorkspaceUnavailable, isOnline, isSyncing, isLoading, isUploading, pendingLocalUploadCount, profiles, workspace, userEmail],
+  );
   // Auto-connect to Drive Workspace on login
   useEffect(() => {
     if (
@@ -7151,22 +7309,40 @@ export function HealthDashboard({
     const drainPendingUploads = async () => {
       if (
         cancelled ||
-        identityResolutionDraftRef.current ||
         pendingUploadDrainInFlightRef.current ||
-        isUploading ||
-        isUploadingRef.current ||
-        queueStatusRef.current !== null ||
-        activeQueueRunIdRef.current !== null ||
         activeUploadOpRef.current !== null ||
         uploadQueueRef.current.length > 0 ||
         sourceQueueRef.current.length > 0 ||
         processingPendingUploadIdsRef.current.size > 0 ||
+        !canRunBackgroundSyncTask({
+          isLoading: isLoading || isLoadingRef.current,
+          isSyncing: isSyncing || isSyncingRef.current,
+          isUploading: isUploading || isUploadingRef.current,
+          isSummarizing: isSummarizing || isSummarizingRef.current,
+          isRefining: isRefining || isRefiningRef.current,
+          isQueueActive: queueStatusRef.current !== null || activeQueueRunIdRef.current !== null,
+          isStagingQueue: queueStagingRef.current,
+          hasPendingIdentityResolution: Boolean(identityResolutionDraftRef.current),
+        }) ||
         (typeof navigator !== 'undefined' && !navigator.onLine)
       ) return;
       if (!isGoogleTokenValid() && !(await trySilentRefresh())) {
         return;
       }
-      if (cancelled || !authIdentityRef.current.driveAuthorized) return;
+      if (
+        cancelled ||
+        !authIdentityRef.current.driveAuthorized ||
+        !canRunBackgroundSyncTask({
+          isLoading: isLoadingRef.current,
+          isSyncing: isSyncingRef.current,
+          isUploading: isUploadingRef.current,
+          isSummarizing: isSummarizingRef.current,
+          isRefining: isRefiningRef.current,
+          isQueueActive: queueStatusRef.current !== null || activeQueueRunIdRef.current !== null,
+          isStagingQueue: queueStagingRef.current,
+          hasPendingIdentityResolution: Boolean(identityResolutionDraftRef.current),
+        })
+      ) return;
       pendingUploadDrainInFlightRef.current = true;
       try {
         const pending = await localSyncOutbox.listUploads(userEmail);
@@ -7198,9 +7374,16 @@ export function HealthDashboard({
         for (const [index, { operation, member: targetMember }] of eligiblePending.entries()) {
           if (
             cancelled ||
-            identityResolutionDraftRef.current ||
-            queueStatusRef.current !== null ||
-            activeQueueRunIdRef.current !== null
+            !canRunBackgroundSyncTask({
+              isLoading: isLoadingRef.current,
+              isSyncing: isSyncingRef.current,
+              isUploading: isUploadingRef.current,
+              isSummarizing: isSummarizingRef.current,
+              isRefining: isRefiningRef.current,
+              isQueueActive: queueStatusRef.current !== null || activeQueueRunIdRef.current !== null,
+              isStagingQueue: queueStagingRef.current,
+              hasPendingIdentityResolution: Boolean(identityResolutionDraftRef.current),
+            })
           ) return;
           processingPendingUploadIdsRef.current.add(operation.id);
           activeQueuePrimaryFileSizeRef.current = operation.fileSize;
@@ -7252,7 +7435,11 @@ export function HealthDashboard({
   }, [
     driveAuthorized,
     identityResolutionDraft,
+    isLoading,
+    isSyncing,
     isUploading,
+    isSummarizing,
+    isRefining,
     uploadQueue.length,
     sourceQueue.length,
     userEmail,
@@ -10139,6 +10326,11 @@ export function HealthDashboard({
   }
   async function handleAiSummary(model: string = getPreferredAnalysisModel()) {
     if (!selectedMember || !selectedProfile) return;
+    if (isSyncingRef.current || isLoadingRef.current) {
+      showToast('Đang đồng bộ dữ liệu với Drive, vui lòng chờ giây lát rồi thử lại.', 'info');
+      return;
+    }
+    isSummarizingRef.current = true;
     setIsSummarizing(true);
     setAnalysisError('');
     const analysisTimer = digitizationLogger.startTimer();
@@ -10218,15 +10410,21 @@ export function HealthDashboard({
       );
       showToast(friendlyMsg, 'error');
     } finally {
+      isSummarizingRef.current = false;
       setIsSummarizing(false);
     }
   }
   async function handleRefineAndOrganize() {
     if (!selectedMember || !selectedProfile) return;
+    if (isSyncingRef.current || isLoadingRef.current) {
+      showToast('Đang đồng bộ dữ liệu với Drive, vui lòng chờ giây lát rồi thử lại.', 'info');
+      return;
+    }
     if (!selectedProfile.timeline || selectedProfile.timeline.length === 0) {
       showToast('Chưa có dữ liệu y tế nào để hiệu chỉnh. Hãy tải tệp hoặc chụp tài liệu khám bệnh trước.', 'info');
       return;
     }
+    isRefiningRef.current = true;
     setIsRefining(true);
     try {
       const { organizedTimeline } = await refineAndOrganizeMemberData(
@@ -10266,6 +10464,7 @@ export function HealthDashboard({
     } catch (error) {
       showToast(error instanceof Error ? error.message : 'Lỗi khi hiệu chỉnh dữ liệu.', 'error');
     } finally {
+      isRefiningRef.current = false;
       setIsRefining(false);
     }
   }
@@ -10657,7 +10856,7 @@ export function HealthDashboard({
                   {/* 1. Đồng bộ dữ liệu */}
                   <button
                     type="button"
-                    disabled={isSyncing || isLoading}
+                    disabled={isSyncing || isLoading || isSummarizing || isRefining}
                     onClick={() => {
                       setShowSettingsDropdown(false);
                       if (!userEmail || needsDriveAuthorization) {
@@ -11096,7 +11295,7 @@ export function HealthDashboard({
                       ) : (
                         <button
                           type="button"
-                          disabled={isSyncing}
+                          disabled={isSyncing || isLoading || isSummarizing || isRefining}
                           onClick={() => {
                             if (needsDriveAuthorization) {
                               onConnectDrive();
