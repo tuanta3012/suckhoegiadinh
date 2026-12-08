@@ -1,22 +1,48 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-describe('digitization logger daily retention', () => {
+describe('digitization logger rolling retention', () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.resetModules();
   });
 
-  it('clears the previous Vietnam calendar day when logs are read', async () => {
+  it('retains logs for one hour across Vietnam midnight and removes older entries', async () => {
     vi.useFakeTimers();
-    vi.setSystemTime(new Date('2025-01-01T16:59:00.000Z'));
+    vi.setSystemTime(new Date('2025-01-01T16:30:00.000Z'));
     vi.resetModules();
     const { digitizationLogger } = await import('./digitizationLogger');
 
     digitizationLogger.log('info', 'test', 'Before Vietnam midnight');
     expect(digitizationLogger.getLogs()).toHaveLength(1);
 
-    vi.setSystemTime(new Date('2025-01-01T17:01:00.000Z'));
+    vi.setSystemTime(new Date('2025-01-01T17:15:00.000Z'));
+    expect(digitizationLogger.getLogs()).toHaveLength(1);
+
+    vi.setSystemTime(new Date('2025-01-01T17:31:00.000Z'));
     expect(digitizationLogger.getLogs()).toEqual([]);
+  });
+
+  it('filters persisted and imported logs to the rolling hour and excludes future timestamps', async () => {
+    vi.useFakeTimers();
+    const now = new Date('2025-01-02T03:00:00.000Z').getTime();
+    vi.setSystemTime(now);
+    vi.resetModules();
+    const { filterRecentDigitizationLogs } = await import('./digitizationLogger');
+    const makeEntry = (timestamp: string) => ({
+      timestamp,
+      level: 'error' as const,
+      stage: 'test',
+      message: 'diagnostic',
+    });
+
+    expect(filterRecentDigitizationLogs([
+      makeEntry(new Date(now - 59 * 60 * 1000).toISOString()),
+      makeEntry(new Date(now - 61 * 60 * 1000).toISOString()),
+      makeEntry(new Date(now + 1000).toISOString()),
+      makeEntry('invalid'),
+    ], now)).toEqual([
+      makeEntry(new Date(now - 59 * 60 * 1000).toISOString()),
+    ]);
   });
 
   it('masks API keys and redacted fields while retaining error diagnostics', async () => {

@@ -47,10 +47,10 @@ export function AiResourcesModal({ isOpen, folderId, isAdmin, onClose }: AiResou
     setMessage('');
     setError('');
     void loadSharedAiResources(folderId)
-      .then(({ keys: loadedKeys, analysisModel: loadedModel }) => {
+      .then(async ({ keys: loadedKeys, analysisModel: loadedModel }) => {
         if (!active) return;
         setKeys(loadedKeys);
-        setSharedGeminiKeys(loadedKeys);
+        await setSharedGeminiKeys(loadedKeys);
         if (loadedModel && isSupportedAnalysisModel(loadedModel)) {
           setAnalysisModel(loadedModel);
           setPreferredAnalysisModel(loadedModel);
@@ -118,7 +118,7 @@ export function AiResourcesModal({ isOpen, folderId, isAdmin, onClose }: AiResou
       }
       await saveSharedAiResources(folderId, parsedKeys, analysisModel);
       void resetServerGeminiScheduler();
-      setSharedGeminiKeys(parsedKeys);
+      await setSharedGeminiKeys(parsedKeys);
       setKeys(parsedKeys);
       setInput(parsedKeys.join('\n'));
       const quotaWarning = quotaExhaustedCount > 0

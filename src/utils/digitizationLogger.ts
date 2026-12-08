@@ -15,6 +15,8 @@ export interface DigitizationLogEntry {
 
 export const DIGITIZATION_LOGS_STORAGE_KEY = 'family_health_ai_digitization_logs';
 const LOG_TIME_ZONE = 'Asia/Ho_Chi_Minh';
+const LOG_RETENTION_MS = 60 * 60 * 1000;
+const LOG_CLEANUP_INTERVAL_MS = 60 * 1000;
 
 function getLogDateKey(value: string | Date): string | null {
   const date = value instanceof Date ? value : new Date(value);
@@ -27,6 +29,25 @@ function getLogDateKey(value: string | Date): string | null {
   }).formatToParts(date);
   const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
   return `${values.year}-${values.month}-${values.day}`;
+}
+
+export function filterRecentDigitizationLogs(
+  entries: unknown,
+  now = Date.now(),
+): DigitizationLogEntry[] {
+  if (!Array.isArray(entries)) return [];
+  return entries.filter((entry): entry is DigitizationLogEntry => {
+    if (
+      !entry ||
+      typeof entry !== 'object' ||
+      !('timestamp' in entry) ||
+      typeof entry.timestamp !== 'string'
+    ) {
+      return false;
+    }
+    const timestamp = Date.parse(entry.timestamp);
+    return Number.isFinite(timestamp) && timestamp >= now - LOG_RETENTION_MS && timestamp <= now;
+  });
 }
 
 export function sanitizeSensitiveText(value: string): string {
@@ -70,7 +91,6 @@ function sanitizeLogValue(value: unknown, depth = 0): unknown {
 class DigitizationLogger {
   private logs: DigitizationLogEntry[] = [];
   private readonly MAX_LOGS = 5000;
-  private currentLogDate = getLogDateKey(new Date()) || '';
 
   constructor() {
     try {
@@ -79,19 +99,20 @@ class DigitizationLogger {
         if (stored) {
           const parsed = JSON.parse(stored);
           if (Array.isArray(parsed)) {
-            this.logs = parsed.filter((entry): entry is DigitizationLogEntry =>
-              Boolean(
-                entry &&
-                  typeof entry.timestamp === 'string' &&
-                  getLogDateKey(entry.timestamp) === this.currentLogDate,
-              ),
-            );
+            this.logs = filterRecentDigitizationLogs(parsed);
             if (this.logs.length !== parsed.length) this.persistLogs();
           }
         }
       }
     } catch (e) {
       console.warn('[DigitizationLogger] Failed to load logs from localStorage:', e);
+    }
+    const cleanupTimer = globalThis.setInterval(
+      () => this.retainRecentLogs(),
+      LOG_CLEANUP_INTERVAL_MS,
+    );
+    if (typeof cleanupTimer !== 'number') {
+      cleanupTimer.unref();
     }
   }
 
@@ -111,7 +132,7 @@ class DigitizationLogger {
     durationMs?: number,
     source?: 'client' | 'server',
   ) {
-    this.retainCurrentDay();
+    this.retainRecentLogs();
     const safeMessage = sanitizeSensitiveText(String(message || ''));
     const safeData = data !== undefined ? sanitizeLogValue(data) : undefined;
     const entry: DigitizationLogEntry = {
@@ -133,13 +154,12 @@ class DigitizationLogger {
   }
 
   getLogs(): DigitizationLogEntry[] {
-    this.retainCurrentDay();
+    this.retainRecentLogs();
     return [...this.logs];
   }
 
   clearLogs() {
     this.logs = [];
-    this.currentLogDate = getLogDateKey(new Date()) || '';
     this.persistLogs();
   }
 
@@ -149,13 +169,13 @@ class DigitizationLogger {
   ): Promise<boolean> {
     try {
       // Kết hợp cả Client logs và Server logs theo trình tự thời gian
-      const currentDay = getLogDateKey(new Date());
+      const now = Date.now();
+      const currentDay = getLogDateKey(new Date(now));
       const clientLogs: DigitizationLogEntry[] = this.getLogs().map((l) => ({
         ...l,
         source: l.source || 'client',
       }));
-      const serverLogs: DigitizationLogEntry[] = (customLogs || [])
-        .filter((entry) => getLogDateKey(entry.timestamp) === currentDay)
+      const serverLogs: DigitizationLogEntry[] = filterRecentDigitizationLogs(customLogs, now)
         .map((l) => ({
           ...l,
           message: sanitizeSensitiveText(String(l.message || '')),
@@ -238,18 +258,8 @@ class DigitizationLogger {
     }
   }
 
-  private retainCurrentDay(): void {
-    const currentDay = getLogDateKey(new Date()) || '';
-    if (currentDay !== this.currentLogDate) {
-      this.logs = [];
-      this.currentLogDate = currentDay;
-      this.persistLogs();
-      return;
-    }
-
-    const currentLogs = this.logs.filter(
-      (entry) => getLogDateKey(entry.timestamp) === currentDay,
-    );
+  private retainRecentLogs(): void {
+    const currentLogs = filterRecentDigitizationLogs(this.logs);
     if (currentLogs.length !== this.logs.length) {
       this.logs = currentLogs;
       this.persistLogs();
@@ -262,7 +272,7 @@ class DigitizationLogger {
         localStorage.setItem(DIGITIZATION_LOGS_STORAGE_KEY, JSON.stringify(this.logs));
       }
     } catch (e) {
-      console.warn('[DigitizationLogger] Failed to save logs from the current day:', e);
+      console.warn('[DigitizationLogger] Failed to save logs from the current retention window:', e);
     }
   }
 }

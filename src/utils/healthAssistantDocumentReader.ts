@@ -3,10 +3,15 @@ import { downloadDriveFile } from './healthDriveService';
 import { extractHealthEventWithProgress } from './geminiService';
 import { fileFromLocalSource } from './localSyncOutbox';
 import {
+  healthAssistantDocumentCache,
+  type CachedHealthAssistantOcr,
+} from './healthAssistantDocumentCache';
+import {
   findRelevantUnindexedHealthSources,
   type HealthAssistantProfileInput,
 } from './healthAssistantRetrieval';
 import { normalizeVietnamese } from './formatters';
+import { isExplicitOriginalDocumentRequest } from './healthAssistantContext';
 
 export interface HealthAssistantDocumentReadFailure {
   memberName: string;
@@ -19,19 +24,12 @@ export interface PreparedHealthAssistantProfiles {
   failures: HealthAssistantDocumentReadFailure[];
 }
 
-const successfulOcrCache = new Map<string, {
-  contentIndexPages: string[];
-  contentIndexComplete: boolean;
-  totalPages?: number;
-  processedPages?: number;
-}>();
-
 function isLocalSource(source: HealthSource): boolean {
   return source.driveFileId.startsWith('local_file_');
 }
 
-function getSourceCacheKey(source: HealthSource): string {
-  return `${source.driveFileId}:${source.fileHash || source.originalFileHash || source.uploadedAt}`;
+function getSourceCacheKey(source: HealthSource, ownerKey?: string): string {
+  return `${ownerKey || 'drive'}:${source.driveFileId}:${source.fileHash || source.originalFileHash || source.uploadedAt}`;
 }
 
 async function readSourceForAssistant(
@@ -39,8 +37,8 @@ async function readSourceForAssistant(
   source: HealthSource,
   localSourceOwnerKey?: string,
 ) {
-  const cacheKey = getSourceCacheKey(source);
-  const cached = successfulOcrCache.get(cacheKey);
+  const cacheKey = getSourceCacheKey(source, localSourceOwnerKey);
+  const cached = await healthAssistantDocumentCache.get(cacheKey);
   if (cached) return cached;
 
   const file = isLocalSource(source)
@@ -52,13 +50,13 @@ async function readSourceForAssistant(
         });
       })();
   const result = await extractHealthEventWithProgress(file, member, undefined, { isAutoDetect: false });
-  const ocrResult = {
+  const ocrResult: CachedHealthAssistantOcr = {
     contentIndexPages: result.contentIndexPages,
     contentIndexComplete: result.contentIndexComplete,
     totalPages: result.totalPages,
     processedPages: result.processedPages,
   };
-  if (ocrResult.contentIndexPages.length > 0) successfulOcrCache.set(cacheKey, ocrResult);
+  await healthAssistantDocumentCache.set(cacheKey, ocrResult);
   return ocrResult;
 }
 
@@ -76,6 +74,10 @@ export async function prepareHealthAssistantProfiles(
     }) => void;
   },
 ): Promise<PreparedHealthAssistantProfiles> {
+  if (!isExplicitOriginalDocumentRequest(question)) {
+    return { entries: [...entries], failures: [] };
+  }
+
   const normalizedQuestion = normalizeVietnamese(question);
   const asksForAllDocuments =
     /(?:tat ca|toan bo|danh sach|moi|cac)\b/.test(normalizedQuestion) &&
@@ -84,6 +86,7 @@ export async function prepareHealthAssistantProfiles(
     question,
     entries,
     asksForAllDocuments ? 8 : 3,
+    asksForAllDocuments,
   );
   if (candidates.length === 0) return { entries: [...entries], failures: [] };
 
@@ -155,5 +158,5 @@ export async function prepareHealthAssistantProfiles(
 }
 
 export function clearHealthAssistantDocumentOcrCacheForTests(): void {
-  successfulOcrCache.clear();
+  healthAssistantDocumentCache.clearMemory();
 }

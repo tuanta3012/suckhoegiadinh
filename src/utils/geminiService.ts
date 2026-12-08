@@ -57,7 +57,15 @@ import {
   type HealthAssistantHistoryMessage,
 } from './healthAssistantContext';
 import { sanitizeAssistantResponseText } from './assistantMessageFormatting';
-import { retrieveHealthAssistantEvidence } from './healthAssistantRetrieval';
+import {
+  buildCurrentHealthSnapshot,
+} from './healthCurrentSnapshot';
+import {
+  retrieveAssistantMatchedEvents,
+  retrieveHealthAssistantEvidence,
+  sanitizeHealthAssistantValue,
+  sanitizeHealthEventForAssistant,
+} from './healthAssistantRetrieval';
 
 export type { AssistantDetailLevel };
 
@@ -201,7 +209,7 @@ function normalizeAssistantFamilyContextsInput(raw: unknown): AssistantFamilyMem
 }
 
 function toPromptFamilyContexts(
-  contexts: AssistantFamilyMemberContext[],
+  contexts: Array<{ member: FamilyMember; profile: unknown }>,
 ): AssistantFamilyMemberPromptContext[] {
   return contexts.map((ctx) => ({
     memberName: ctx.member?.name || 'Thành viên',
@@ -212,11 +220,17 @@ function toPromptFamilyContexts(
   }));
 }
 
-interface AssistantPromptProfile extends HealthProfile {
+type AssistantPromptProfile = Omit<HealthProfile, 'timeline' | 'member'> & {
+  member: Pick<FamilyMember, 'name'> & Partial<Pick<FamilyMember, 'birthDate' | 'gender' | 'role'>>;
+  timeline: Array<Record<string, unknown>>;
+  currentHealthSnapshot: ReturnType<typeof buildCurrentHealthSnapshot>;
   assistantOverview: ReturnType<typeof buildAssistantOverviewContext>;
   assistantRetrievedEvidence: ReturnType<typeof retrieveHealthAssistantEvidence>;
+  assistantMatchedEvents: Array<Record<string, unknown>>;
   assistantDocumentReadNotices: string[];
-}
+};
+
+const MAX_ASSISTANT_PROFILE_CHARACTERS = 28_000;
 
 function compactProfileForAssistant(
   profile: HealthProfile,
@@ -228,72 +242,127 @@ function compactProfileForAssistant(
         (a, b) => new Date(a.date || a.recordedAt).getTime() - new Date(b.date || b.recordedAt).getTime(),
       )
     : [];
-  const latestTwelve = sortedTimeline.slice(-12);
-  const includedIds = new Set(latestTwelve.map((evt) => evt.id));
-  const importantOlderEvents = sortedTimeline.slice(0, -12).filter((evt) =>
-    Boolean(
-      (evt?.extractedData && Object.keys(evt.extractedData).length > 0) ||
-        (evt?.vaccinations && evt.vaccinations.length > 0) ||
-        evt?.hospitalization ||
-        evt?.physicalExam ||
-        (evt?.metrics && evt.metrics.some((m) => typeof m.value === 'string' && !/^-?\d+(?:[.,]\d+)?$/.test(m.value.trim()))),
-    ),
+  const recentTimeline = sortedTimeline.slice(-5).map((event) =>
+    sanitizeHealthEventForAssistant(event, { includeSourceIds: false, maxCharacters: 1_800 }),
   );
-  const mergedEvents = [
-    ...importantOlderEvents.filter((evt) => !includedIds.has(evt.id)),
-    ...latestTwelve,
-  ];
-  const recentTimeline = mergedEvents.map((evt) => ({
-    ...evt,
-    additionalSources: undefined,
-    imagingResults: Array.isArray(evt.imagingResults)
-      ? evt.imagingResults.map((img) => ({
-          modality: img.modality,
-          findings: String(img.findings || ''),
-          conclusion: img.conclusion,
-        }))
-      : undefined,
-  }));
   const computedSummary =
     sortedTimeline.length > 0
       ? summarizeTimeline(sortedTimeline, profile?.summary?.narrative, profile?.member)
       : undefined;
-  return {
+  const latestMetrics = computedSummary?.latestMetrics ?? profile?.summary?.latestMetrics ?? {};
+  const promptProfile: AssistantPromptProfile = {
     schemaVersion: profile?.schemaVersion || 2,
-    member: profile?.member,
-    ...(profile?.medicalHistory ? { medicalHistory: profile.medicalHistory } : {}),
+    member: {
+      name: profile.member.name.slice(0, 120),
+      ...(profile.member.birthDate ? { birthDate: profile.member.birthDate.slice(0, 32) } : {}),
+      ...(profile.member.gender ? { gender: profile.member.gender } : {}),
+      ...(profile.member.role ? { role: profile.member.role.slice(0, 40) } : {}),
+    },
+    currentHealthSnapshot: buildCurrentHealthSnapshot(profile.member, profile),
+    ...(profile?.medicalHistory
+      ? { medicalHistory: sanitizeHealthAssistantValue(profile.medicalHistory) as HealthProfile['medicalHistory'] }
+      : {}),
     timeline: recentTimeline,
     sources: [],
     summary: {
-      latestEventDate: computedSummary?.latestEventDate ?? profile?.summary?.latestEventDate,
+      latestEventDate: (computedSummary?.latestEventDate ?? profile?.summary?.latestEventDate)?.slice(0, 40),
       latestDiagnoses: Array.isArray(computedSummary?.latestDiagnoses ?? profile?.summary?.latestDiagnoses)
-        ? (computedSummary?.latestDiagnoses ?? profile?.summary?.latestDiagnoses ?? []).slice(-12)
+        ? (computedSummary?.latestDiagnoses ?? profile?.summary?.latestDiagnoses ?? [])
+            .slice(-8)
+            .map((diagnosis) => diagnosis.slice(0, 180))
         : [],
-      latestMetrics: computedSummary?.latestMetrics ?? profile?.summary?.latestMetrics ?? {},
+      latestMetrics: Object.fromEntries(
+        Object.entries(latestMetrics).slice(0, 12).map(([key, metric]) => [
+          key,
+          sanitizeHealthAssistantValue(metric),
+        ]),
+      ) as HealthProfile['summary']['latestMetrics'],
       ...(computedSummary?.latestExtractedData || profile?.summary?.latestExtractedData
-        ? { latestExtractedData: computedSummary?.latestExtractedData ?? profile?.summary?.latestExtractedData }
+        ? {
+            latestExtractedData: sanitizeHealthAssistantValue(
+              computedSummary?.latestExtractedData ?? profile?.summary?.latestExtractedData,
+            ) as HealthProfile['summary']['latestExtractedData'],
+          }
         : {}),
       ...(computedSummary?.bloodType || profile?.summary?.bloodType
-        ? { bloodType: computedSummary?.bloodType ?? profile?.summary?.bloodType }
+        ? { bloodType: (computedSummary?.bloodType ?? profile?.summary?.bloodType)?.slice(0, 40) }
         : {}),
       ...(computedSummary?.clinicalPendingItems?.length
-        ? { clinicalPendingItems: computedSummary.clinicalPendingItems }
+        ? {
+            clinicalPendingItems: computedSummary.clinicalPendingItems
+              .slice(-8)
+              .map((item) => item.slice(0, 240)),
+          }
         : profile?.summary?.clinicalPendingItems?.length
-          ? { clinicalPendingItems: profile.summary.clinicalPendingItems }
+          ? {
+              clinicalPendingItems: profile.summary.clinicalPendingItems
+                .slice(-8)
+                .map((item) => item.slice(0, 240)),
+            }
           : {}),
-      ...(profile?.summary?.menstrualCycleSummary ? { menstrualCycleSummary: profile.summary.menstrualCycleSummary } : {}),
-      nextFollowUp: computedSummary?.nextFollowUp ?? profile?.summary?.nextFollowUp,
+      ...(profile?.summary?.menstrualCycleSummary
+        ? {
+            menstrualCycleSummary: sanitizeHealthAssistantValue(
+              profile.summary.menstrualCycleSummary,
+            ) as HealthProfile['summary']['menstrualCycleSummary'],
+          }
+        : {}),
+      nextFollowUp: (computedSummary?.nextFollowUp ?? profile?.summary?.nextFollowUp)?.slice(0, 40),
     },
-    ...(profile?.cycles && profile.cycles.length > 0 ? { cycles: profile.cycles.slice(0, 4) } : {}),
-    assistantOverview: buildAssistantOverviewContext(profile),
+    ...(profile?.cycles && profile.cycles.length > 0
+      ? { cycles: sanitizeHealthAssistantValue(profile.cycles.slice(-4)) as HealthProfile['cycles'] }
+      : {}),
+    assistantOverview: sanitizeHealthAssistantValue(
+      buildAssistantOverviewContext(profile),
+    ) as ReturnType<typeof buildAssistantOverviewContext>,
+    assistantMatchedEvents: retrieveAssistantMatchedEvents(
+      question,
+      [{ member: profile.member, profile }],
+      'chat',
+    ),
     assistantRetrievedEvidence: retrieveHealthAssistantEvidence(
       question,
       [{ member: profile.member, profile }],
+      8,
+      500,
     ),
-    assistantDocumentReadNotices: documentReadNotices,
-    createdAt: profile?.createdAt || '',
-    updatedAt: profile?.updatedAt || '',
+    assistantDocumentReadNotices: documentReadNotices.slice(0, 8).map((notice) => notice.slice(0, 320)),
+    createdAt: profile?.createdAt?.slice(0, 40) || '',
+    updatedAt: profile?.updatedAt?.slice(0, 40) || '',
   };
+
+  while (JSON.stringify(promptProfile).length > MAX_ASSISTANT_PROFILE_CHARACTERS) {
+    if (promptProfile.assistantRetrievedEvidence.length > 3) {
+      promptProfile.assistantRetrievedEvidence.pop();
+    } else if (promptProfile.timeline.length > 2) {
+      promptProfile.timeline.shift();
+    } else if (promptProfile.assistantMatchedEvents.length > 1) {
+      promptProfile.assistantMatchedEvents.pop();
+    } else if (promptProfile.summary.latestExtractedData) {
+      delete promptProfile.summary.latestExtractedData;
+    } else if (promptProfile.medicalHistory) {
+      delete promptProfile.medicalHistory;
+    } else if (promptProfile.cycles) {
+      delete promptProfile.cycles;
+    } else {
+      delete (promptProfile as Partial<AssistantPromptProfile>).assistantOverview;
+      if (JSON.stringify(promptProfile).length <= MAX_ASSISTANT_PROFILE_CHARACTERS) break;
+      if (promptProfile.summary.latestMetrics) {
+        promptProfile.summary.latestMetrics = {};
+      } else if (promptProfile.assistantRetrievedEvidence.length > 0) {
+        promptProfile.assistantRetrievedEvidence.pop();
+      } else if (promptProfile.assistantDocumentReadNotices.length > 0) {
+        promptProfile.assistantDocumentReadNotices.pop();
+      } else if (promptProfile.timeline.length > 0) {
+        promptProfile.timeline.shift();
+      } else if (promptProfile.assistantMatchedEvents.length > 0) {
+        promptProfile.assistantMatchedEvents.pop();
+      } else {
+        break;
+      }
+    }
+  }
+  return promptProfile;
 }
 
 function isNativeApkRuntime(): boolean {

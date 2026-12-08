@@ -7,6 +7,10 @@ import { getFirebaseIdToken } from './googleDriveService';
 import { createApiRequestId } from './apiRequestId';
 import { digitizationLogger } from './digitizationLogger';
 import {
+  getSecureStorageItem,
+  setSecureStorageItem,
+} from './secureStorage';
+import {
   DEFAULT_ANALYSIS_MODEL,
   normalizeAnalysisModelId,
   type AnalysisModelId,
@@ -18,39 +22,46 @@ export function parseGeminiKeyInput(input: string): string[] {
   return Array.from(new Set(input.split(/[,\r\n]+/).map((key) => key.trim()).filter(Boolean)));
 }
 
-export function getLocalSavedGeminiKeys(): string[] {
+export async function getLocalSavedGeminiKeys(): Promise<string[]> {
+  const secureValue = await getSecureStorageItem(LOCAL_AI_KEYS_STORAGE_KEY);
+  if (secureValue !== null) {
+    if (typeof localStorage !== 'undefined') localStorage.removeItem(LOCAL_AI_KEYS_STORAGE_KEY);
+    try {
+      const parsed = JSON.parse(secureValue);
+      return Array.isArray(parsed) ? parseGeminiKeyInput(parsed.join(',')) : [];
+    } catch (error) {
+      throw new Error('Danh sách Gemini API key trong Secure Storage không hợp lệ.', { cause: error });
+    }
+  }
+
   if (typeof localStorage === 'undefined') return [];
   try {
     const raw = localStorage.getItem(LOCAL_AI_KEYS_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) {
-      return parseGeminiKeyInput(parsed.join(','));
-    }
-    return [];
-  } catch {
-    return [];
+    const keys = Array.isArray(parsed) ? parseGeminiKeyInput(parsed.join(',')) : [];
+    await setSecureStorageItem(LOCAL_AI_KEYS_STORAGE_KEY, JSON.stringify(keys));
+    localStorage.removeItem(LOCAL_AI_KEYS_STORAGE_KEY);
+    return keys;
+  } catch (error) {
+    throw new Error('Không thể di chuyển Gemini API key cũ sang Secure Storage.', { cause: error });
   }
 }
 
-export function saveLocalGeminiKeys(keys: string[]): void {
-  if (typeof localStorage === 'undefined') return;
-  try {
-    const cleanKeys = parseGeminiKeyInput(keys.join(','));
-    localStorage.setItem(LOCAL_AI_KEYS_STORAGE_KEY, JSON.stringify(cleanKeys));
-  } catch (e) {
-    console.warn('[AI Resources] Không thể lưu keys vào localStorage:', e);
-  }
+export async function saveLocalGeminiKeys(keys: string[]): Promise<void> {
+  const cleanKeys = parseGeminiKeyInput(keys.join(','));
+  await setSecureStorageItem(LOCAL_AI_KEYS_STORAGE_KEY, JSON.stringify(cleanKeys));
+  if (typeof localStorage !== 'undefined') localStorage.removeItem(LOCAL_AI_KEYS_STORAGE_KEY);
 }
 
-let sharedGeminiKeys: string[] = getLocalSavedGeminiKeys();
+let sharedGeminiKeys: string[] = [];
 let sharedGeminiKeysLoad: Promise<void> | null = null;
 
-export function setSharedGeminiKeys(keys: string[]): void {
+export async function setSharedGeminiKeys(keys: string[]): Promise<void> {
   const cleanKeys = parseGeminiKeyInput(keys.join(','));
   sharedGeminiKeys = cleanKeys;
-  saveLocalGeminiKeys(cleanKeys);
   sharedGeminiKeysLoad = null;
+  await saveLocalGeminiKeys(cleanKeys);
 }
 
 export function trackSharedGeminiKeysLoad(load: Promise<void>): void {
@@ -58,18 +69,15 @@ export function trackSharedGeminiKeysLoad(load: Promise<void>): void {
 }
 
 export function getSharedGeminiKeys(): string[] {
-  if (sharedGeminiKeys.length === 0) {
-    const local = getLocalSavedGeminiKeys();
-    if (local.length > 0) {
-      sharedGeminiKeys = local;
-    }
-  }
   return [...sharedGeminiKeys];
 }
 
 export async function getSharedGeminiKeysForRequest(): Promise<string[]> {
   if (sharedGeminiKeysLoad) {
     await sharedGeminiKeysLoad;
+  }
+  if (sharedGeminiKeys.length === 0) {
+    sharedGeminiKeys = await getLocalSavedGeminiKeys();
   }
   return getSharedGeminiKeys();
 }

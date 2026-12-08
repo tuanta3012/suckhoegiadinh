@@ -209,7 +209,21 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
     vi.mocked(getSharedGeminiKeysForRequest).mockResolvedValue(['AIzaSy-assistant-evidence-key']);
     const documentProfile: HealthProfile = {
       ...profile,
-      timeline: [],
+      timeline: [{
+        id: 'old-pathology-event',
+        sourceFileId: 'private-source-id',
+        sourceFileName: 'ket-qua-mo-benh-hoc.pdf',
+        type: 'test_result',
+        title: 'Kết quả mô bệnh học',
+        date: '2024-01-03',
+        diagnoses: [],
+        medications: [],
+        metrics: [],
+        extractedData: {
+          'Kết luận giải phẫu bệnh': 'U tuyến ống, nghịch sản độ thấp.',
+        },
+        recordedAt: '2024-01-03T08:00:00.000Z',
+      }],
       sources: [{
         driveFileId: 'private-drive-id',
         fileName: 'ket-qua-mo-benh-hoc.pdf',
@@ -242,7 +256,19 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
         }),
       ]),
     );
+    expect(requestBody.profile.assistantMatchedEvents).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          title: 'Kết quả mô bệnh học',
+          sourceFileName: 'ket-qua-mo-benh-hoc.pdf',
+          extractedData: {
+            'Kết luận giải phẫu bệnh': 'U tuyến ống, nghịch sản độ thấp.',
+          },
+        }),
+      ]),
+    );
     expect(JSON.stringify(requestBody.profile)).not.toContain('private-drive-id');
+    expect(JSON.stringify(requestBody.profile)).toContain('private-source-id');
   });
 
   it('falls back to the shared device executor when an APK backend returns 404 HTML for streaming', async () => {
@@ -920,10 +946,94 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
     expect(capturedPromptJson.healthProfile.latestMetrics.BLOOD_GROUP.value).toBe('AB');
     expect(capturedPromptJson.healthProfile.latestExtractedData.nhom_mau.value).toBe('AB');
     expect(
-      capturedPromptJson.healthProfile.olderTimelineHighlights.some(
+      capturedPromptJson.healthProfile.assistantMatchedEvents.some(
         (evt: any) => evt.extractedData?.nhom_mau === 'AB',
       ),
     ).toBe(true);
+  });
+
+  it('keeps chat profile payload bounded while retaining an older query-matched source event', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    vi.stubEnv('VITE_BACKEND_URL', '');
+    vi.mocked(getSharedGeminiKeysForRequest).mockResolvedValue(['AIzaSy-bounded-payload-key']);
+
+    const oldPathologyEvent = {
+      id: 'old-pathology',
+      sourceFileId: 'old-pathology-source',
+      sourceFileName: 'ket-qua-mo-benh-hoc.pdf',
+      type: 'test_result' as const,
+      title: 'Kết quả mô bệnh học',
+      date: '2020-01-03',
+      recordedAt: '2020-01-03T08:00:00.000Z',
+      diagnoses: [],
+      medications: [],
+      metrics: [],
+      extractedData: {
+        'Kết luận giải phẫu bệnh': 'U tuyến ống, nghịch sản độ thấp.',
+      },
+    };
+    const noisyEvents = Array.from({ length: 60 }, (_, index) => ({
+      id: `noisy-${index}`,
+      sourceFileId: `noise-source-${index}`,
+      sourceFileName: `report-${index}.pdf`,
+      type: 'medical_report' as const,
+      title: `Khám tổng quát ${index}`,
+      date: `2025-${String((index % 12) + 1).padStart(2, '0')}-15`,
+      recordedAt: `2025-${String((index % 12) + 1).padStart(2, '0')}-15T00:00:00.000Z`,
+      diagnoses: [],
+      medications: [],
+      metrics: [],
+      notes: 'Ghi chú dài '.repeat(400),
+      extractedData: { raw: 'Dữ liệu OCR dài '.repeat(500) },
+    }));
+
+    let capturedPromptJson: any;
+    generateContentStreamMock.mockImplementation(async (_apiKey: string, args: any) => {
+      capturedPromptJson = JSON.parse(args.contents[0].text);
+      return {
+        async *[Symbol.asyncIterator]() {
+          yield { text: 'Kết quả ghi nhận u tuyến ống, nghịch sản độ thấp.' };
+        },
+      };
+    });
+
+    await streamHealthAssistant(
+      'Kết luận giải phẫu bệnh trong tài liệu mô bệnh học là gì?',
+      member,
+      {
+        ...profile,
+        medicalHistory: {
+          surgeries: Array.from({ length: 10 }, () => ({
+            procedure: 'Thủ thuật '.repeat(60),
+            year: '2025',
+            hospital: 'Bệnh viện '.repeat(60),
+            notes: 'Ghi chú '.repeat(60),
+          })),
+          chronicConditions: Array.from({ length: 10 }, () => ({
+            condition: 'Bệnh mạn tính '.repeat(60),
+            diagnosedYear: '2020',
+            status: 'monitored',
+            details: 'Theo dõi '.repeat(60),
+          })),
+        },
+        timeline: [oldPathologyEvent, ...noisyEvents],
+      },
+      () => {},
+    );
+
+    const serializedProfile = JSON.stringify(capturedPromptJson.healthProfile);
+    expect(serializedProfile.length).toBeLessThanOrEqual(30_000);
+    expect(capturedPromptJson.healthProfile.assistantMatchedEvents).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          sourceFileId: 'old-pathology-source',
+          sourceFileName: 'ket-qua-mo-benh-hoc.pdf',
+          extractedData: expect.objectContaining({
+            'Kết luận giải phẫu bệnh': 'U tuyến ống, nghịch sản độ thấp.',
+          }),
+        }),
+      ]),
+    );
   });
 
   it('forwards detailLevel setting to backend stream request and direct APK prompt context', async () => {

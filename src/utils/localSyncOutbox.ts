@@ -1,6 +1,14 @@
 import { Capacitor } from '@capacitor/core';
 import { Directory, Encoding, Filesystem } from '@capacitor/filesystem';
 import type { FamilyMember, HealthProfile } from '../types';
+import {
+  decryptLocalBytes,
+  decryptLocalText,
+  encryptLocalBytes,
+  encryptLocalText,
+  isEncryptedLocalBytes,
+  isEncryptedLocalText,
+} from './secureLocalData';
 
 interface OutboxFileStore {
   list(path: string): Promise<string[]>;
@@ -148,24 +156,8 @@ function isPendingOperation(value: unknown): value is PendingOperation {
   return false;
 }
 
-function readBlobAsBase64(file: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result !== 'string') {
-        reject(new Error('Không thể chuẩn bị tệp để lưu ngoại tuyến.'));
-        return;
-      }
-      const separator = reader.result.indexOf(',');
-      if (separator < 0) {
-        reject(new Error('Định dạng dữ liệu tệp không hợp lệ.'));
-        return;
-      }
-      resolve(reader.result.slice(separator + 1));
-    };
-    reader.onerror = () => reject(reader.error || new Error('Không thể đọc tệp đã chọn.'));
-    reader.readAsDataURL(file);
-  });
+async function readBlobAsBase64(file: Blob): Promise<string> {
+  return bytesToBase64(new Uint8Array(await file.arrayBuffer()));
 }
 
 function base64ToBlob(base64: string, mimeType: string): Blob {
@@ -183,7 +175,73 @@ function base64ToBlob(base64: string, mimeType: string): Blob {
   return new Blob(chunks, { type: mimeType });
 }
 
+function encodeTextAsBase64(value: string): string {
+  const bytes = new TextEncoder().encode(value);
+  let binary = '';
+  for (let offset = 0; offset < bytes.length; offset += 16 * 1024) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + 16 * 1024));
+  }
+  return btoa(binary);
+}
+
+function decodeBase64AsText(value: string): string {
+  const binary = atob(value);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+  return new TextDecoder().decode(bytes);
+}
+
+function base64ToBytes(value: string): Uint8Array {
+  const binary = atob(value);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+  return bytes;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  for (let offset = 0; offset < bytes.length; offset += 16 * 1024) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + 16 * 1024));
+  }
+  return btoa(binary);
+}
+
 export function createLocalSyncOutbox(store: OutboxFileStore = filesystemStore) {
+  async function writeProtectedText(path: string, value: string): Promise<void> {
+    await store.writeText(path, await encryptLocalText(value));
+  }
+
+  async function readProtectedText(path: string): Promise<string> {
+    const stored = await store.readText(path);
+    if (isEncryptedLocalText(stored)) return decryptLocalText(stored);
+    await writeProtectedText(path, stored);
+    return stored;
+  }
+
+  async function writeProtectedBase64(path: string, value: string): Promise<void> {
+    const encrypted = await encryptLocalBytes(base64ToBytes(value));
+    await store.writeBase64(path, encodeTextAsBase64(encrypted));
+  }
+
+  async function readProtectedBase64(path: string): Promise<string> {
+    const stored = await store.readBase64(path);
+    let envelope: string | undefined;
+    try {
+      envelope = decodeBase64AsText(stored);
+    } catch {
+      envelope = undefined;
+    }
+    if (envelope && isEncryptedLocalBytes(envelope)) {
+      return bytesToBase64(await decryptLocalBytes(envelope));
+    }
+    await writeProtectedBase64(path, stored);
+    return stored;
+  }
+
   async function listOperations<T extends PendingOperation['kind']>(
     accountEmail: string,
     kind: T,
@@ -203,7 +261,7 @@ export function createLocalSyncOutbox(store: OutboxFileStore = filesystemStore) 
       const path = `${directory}/${name}`;
       let parsed: unknown;
       try {
-        parsed = JSON.parse(await store.readText(path));
+        parsed = JSON.parse(await readProtectedText(path));
       } catch (error) {
         throw new Error(`Không đọc được yêu cầu đồng bộ cục bộ ${name}.`, { cause: error });
       }
@@ -215,6 +273,11 @@ export function createLocalSyncOutbox(store: OutboxFileStore = filesystemStore) 
         parsed.kind === kind
       ) {
         operations.push(parsed as Extract<PendingOperation, { kind: T }>);
+      }
+    }
+    if (kind === 'raw_upload') {
+      for (const operation of operations as PendingUpload[]) {
+        await readProtectedBase64(operation.payloadPath);
       }
     }
     return operations.sort((left, right) => left.queuedAt - right.queuedAt || left.id.localeCompare(right.id));
@@ -234,7 +297,7 @@ export function createLocalSyncOutbox(store: OutboxFileStore = filesystemStore) 
         profile: { ...profile, syncPending: true },
         queuedAt: Date.now(),
       };
-      await store.writeText(operationPath(accountEmail, operation.id), JSON.stringify(operation));
+      await writeProtectedText(operationPath(accountEmail, operation.id), JSON.stringify(operation));
       return operation;
     },
     listProfileSaves(accountEmail: string) {
@@ -257,7 +320,7 @@ export function createLocalSyncOutbox(store: OutboxFileStore = filesystemStore) 
         isNew,
         queuedAt: Date.now(),
       };
-      await store.writeText(operationPath(accountEmail, operation.id), JSON.stringify(operation));
+      await writeProtectedText(operationPath(accountEmail, operation.id), JSON.stringify(operation));
       return operation;
     },
     listMemberSaves(accountEmail: string) {
@@ -351,7 +414,7 @@ export function createLocalSyncOutbox(store: OutboxFileStore = filesystemStore) 
     ): Promise<PendingUpload> {
       const id = crypto.randomUUID();
       const path = payloadPath(accountEmail, id);
-      await store.writeBase64(path, await readBlobAsBase64(file));
+      await writeProtectedBase64(path, await readBlobAsBase64(file));
       const operation: PendingUpload = {
         id,
         kind: 'raw_upload',
@@ -365,7 +428,7 @@ export function createLocalSyncOutbox(store: OutboxFileStore = filesystemStore) 
         queuedAt: Date.now(),
       };
       try {
-        await store.writeText(operationPath(accountEmail, id), JSON.stringify(operation));
+        await writeProtectedText(operationPath(accountEmail, id), JSON.stringify(operation));
       } catch (error) {
         await store.remove(path).catch(() => undefined);
         throw error;
@@ -377,7 +440,7 @@ export function createLocalSyncOutbox(store: OutboxFileStore = filesystemStore) 
     },
     async getUpload(accountEmail: string, operationId: string): Promise<PendingUpload | undefined> {
       try {
-        const operation = JSON.parse(await store.readText(operationPath(accountEmail, operationId)));
+        const operation = JSON.parse(await readProtectedText(operationPath(accountEmail, operationId)));
         if (!isPendingOperation(operation)) {
           throw new Error('Yêu cầu tải tài liệu cục bộ không hợp lệ; dữ liệu được giữ nguyên.');
         }
@@ -392,7 +455,7 @@ export function createLocalSyncOutbox(store: OutboxFileStore = filesystemStore) 
       }
     },
     async readUploadFile(operation: PendingUpload): Promise<File> {
-      const payload = await store.readBase64(operation.payloadPath);
+      const payload = await readProtectedBase64(operation.payloadPath);
       return new File(
         [base64ToBlob(payload, operation.mimeType)],
         operation.fileName,
@@ -405,14 +468,14 @@ export function createLocalSyncOutbox(store: OutboxFileStore = filesystemStore) 
       workspaceRootId = operation.workspaceRootId,
     ): Promise<PendingUpload> {
       const updated = { ...operation, uploadedFile, workspaceRootId };
-      await store.writeText(operationPath(operation.accountEmail, operation.id), JSON.stringify(updated));
+      await writeProtectedText(operationPath(operation.accountEmail, operation.id), JSON.stringify(updated));
       return updated;
     },
     async complete(accountEmail: string, operationId: string): Promise<void> {
       const operationPathname = operationPath(accountEmail, operationId);
       let operation: unknown;
       try {
-        operation = JSON.parse(await store.readText(operationPathname));
+        operation = JSON.parse(await readProtectedText(operationPathname));
       } catch (error) {
         const message = error instanceof Error ? error.message : '';
         if (/does not exist|not found|no such file|ENOENT/i.test(message)) return;

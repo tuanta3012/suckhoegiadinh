@@ -1,5 +1,5 @@
 import { Behavior, Type, type FunctionDeclaration } from '@google/genai';
-import type { FamilyMember, HealthEvent, HealthProfile } from '../types';
+import type { FamilyMember, HealthProfile } from '../types';
 import { sanitizeAssistantResponseText } from './assistantMessageFormatting';
 import { normalizeVietnamese } from './formatters';
 import {
@@ -8,11 +8,17 @@ import {
   type AssistantFamilyMemberPromptContext,
 } from './healthAiPrompts';
 import {
+  compactHealthAssistantHistory,
   findReferencedFamilyMembers,
   type HealthAssistantHistoryMessage,
 } from './healthAssistantContext';
+import { buildCurrentHealthSnapshot } from './healthCurrentSnapshot';
 import { buildAssistantOverviewContext } from './healthAssistantOverview';
-import { retrieveHealthAssistantEvidence } from './healthAssistantRetrieval';
+import {
+  retrieveAssistantMatchedEvents,
+  retrieveHealthAssistantEvidence,
+  sanitizeHealthAssistantValue,
+} from './healthAssistantRetrieval';
 
 export const GEMINI_LIVE_VOICE_MODEL = 'gemini-4-live' as const;
 export const DEFAULT_GEMINI_LIVE_VOICE_NAME = 'Pegasus' as const;
@@ -75,187 +81,46 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
 }
 
-function stripTechnicalEventFields(event: unknown): Record<string, unknown> {
-  if (!isRecord(event)) return {};
-  const {
-    id: _id,
-    sourceFileId: _sourceFileId,
-    additionalSources: _additionalSources,
-    sourceContributions: _sourceContributions,
-    recordedAt: _recordedAt,
-    driveFileId: _driveFileId,
-    localFileId: _localFileId,
-    sourceDriveFileId: _sourceDriveFileId,
-    createdAt: _createdAt,
-    updatedAt: _updatedAt,
-    ...clinicalFields
-  } = event;
-  return clinicalFields;
-}
-
-function summarizeMetricsForVoice(
-  metrics: unknown,
-  maxItems: number,
-  abnormalOnly = false,
-): Array<Record<string, unknown>> {
-  if (!Array.isArray(metrics)) return [];
-  const prioritized = [...metrics]
-    .filter((item): item is Record<string, unknown> => isRecord(item) && typeof item.name === 'string')
-    .sort((a, b) => {
-      const aAbnormal = a.status && a.status !== 'normal' && a.status !== 'optimal' ? 0 : 1;
-      const bAbnormal = b.status && b.status !== 'normal' && b.status !== 'optimal' ? 0 : 1;
-      return aAbnormal - bAbnormal;
-    });
-
-  const filtered = abnormalOnly
-    ? prioritized.filter((item) => item.status && item.status !== 'normal' && item.status !== 'optimal')
-    : prioritized;
-
-  return filtered.slice(0, maxItems).map((m) => ({
-    name: m.name,
-    value: m.value,
-    ...(typeof m.unit === 'string' && m.unit ? { unit: m.unit } : {}),
-    ...(typeof m.status === 'string' && m.status && m.status !== 'normal' ? { status: m.status } : {}),
-    ...(typeof m.refRange === 'string' && m.refRange ? { refRange: m.refRange.slice(0, 60) } : {}),
-  }));
-}
-
-function summarizeLatestMetricsMapForVoice(
-  latestMetrics: unknown,
-  maxEntries = 20,
-): Record<string, unknown> {
-  if (!isRecord(latestMetrics)) return {};
-  const entries = Object.entries(latestMetrics)
-    .filter(([, value]) => isRecord(value))
-    .sort(([, left], [, right]) => {
-      const l = left as Record<string, unknown>;
-      const r = right as Record<string, unknown>;
-      const lAbnormal = l.status && l.status !== 'normal' && l.status !== 'optimal' ? 0 : 1;
-      const rAbnormal = r.status && r.status !== 'normal' && r.status !== 'optimal' ? 0 : 1;
-      if (lAbnormal !== rAbnormal) return lAbnormal - rAbnormal;
-      return String(r.date || '').localeCompare(String(l.date || ''));
-    })
-    .slice(0, maxEntries);
-
-  const out: Record<string, unknown> = {};
-  for (const [key, rawValue] of entries) {
-    const val = rawValue as Record<string, unknown>;
-    out[key] = {
-      name: val.name,
-      value: val.value,
-      ...(typeof val.unit === 'string' && val.unit ? { unit: val.unit } : {}),
-      ...(typeof val.date === 'string' && val.date ? { date: val.date } : {}),
-      ...(typeof val.status === 'string' && val.status && val.status !== 'normal'
-        ? { status: val.status }
-        : {}),
-    };
-  }
-  return out;
-}
-
-function summarizeTimelineForVoice(profile: unknown, maxEvents = 4): Array<Record<string, unknown>> {
-  const profileRecord = isRecord(profile) ? profile : {};
-  const rawTimeline = Array.isArray(profileRecord.timeline) ? profileRecord.timeline : [];
-  const sortedTimeline = [...rawTimeline].sort((a, b) => {
-    const aTime = isRecord(a) ? new Date(String(a.date || a.recordedAt || 0)).getTime() : 0;
-    const bTime = isRecord(b) ? new Date(String(b.date || b.recordedAt || 0)).getTime() : 0;
-    return (Number.isFinite(aTime) ? aTime : 0) - (Number.isFinite(bTime) ? bTime : 0);
-  });
-
-  return sortedTimeline.slice(-maxEvents).map((evt) => {
-    const clean = stripTechnicalEventFields(evt);
-    const compactMedications = Array.isArray(clean.medications)
-      ? clean.medications.slice(0, 8).map((med) =>
-          isRecord(med)
-            ? {
-                name: med.name,
-                ...(med.dosage ? { dosage: med.dosage } : {}),
-                ...(med.frequency ? { frequency: med.frequency } : {}),
-                ...(med.timing ? { timing: med.timing } : {}),
-              }
-            : med,
-        )
-      : [];
-    const compactImaging = Array.isArray(clean.imagingResults)
-      ? clean.imagingResults.slice(0, 3).map((img) =>
-          isRecord(img)
-            ? {
-                modality: img.modality,
-                conclusion: String(img.conclusion || img.findings || '').slice(0, 200),
-              }
-            : img,
-        )
-      : [];
-    const highlightedMetrics = summarizeMetricsForVoice(clean.metrics, 8, false);
-
-    return {
-      date: clean.date,
-      type: clean.type,
-      title: clean.title,
-      ...(clean.facility ? { facility: clean.facility } : {}),
-      ...(clean.doctorName ? { doctorName: clean.doctorName } : {}),
-      ...(Array.isArray(clean.diagnoses) && clean.diagnoses.length > 0
-        ? { diagnoses: clean.diagnoses.slice(0, 6) }
-        : {}),
-      ...(compactMedications.length > 0 ? { medications: compactMedications } : {}),
-      ...(highlightedMetrics.length > 0 ? { keyMetrics: highlightedMetrics } : {}),
-      ...(compactImaging.length > 0 ? { imagingResults: compactImaging } : {}),
-      ...(typeof clean.nextFollowUp === 'string' && clean.nextFollowUp
-        ? { nextFollowUp: clean.nextFollowUp }
-        : {}),
-      ...(typeof clean.advice === 'string' && clean.advice
-        ? { advice: clean.advice.slice(0, 200) }
-        : {}),
-    };
-  });
-}
-
 export function compactVoiceProfile(
   profile: unknown,
   options: { maxEvents?: number; summaryOnly?: boolean } = {},
 ): Record<string, unknown> {
   const profileRecord = isRecord(profile) ? profile : {};
-  const summary = isRecord(profileRecord.summary) ? profileRecord.summary : {};
-  const assistantOverview = isRecord(profileRecord.assistantOverview)
-    ? profileRecord.assistantOverview
-    : undefined;
-
-  if (options.summaryOnly) {
-    const rawTimeline = Array.isArray(profileRecord.timeline) ? profileRecord.timeline : [];
-    const recentBrief = rawTimeline.slice(-(options.maxEvents ?? 3)).map((evt) =>
-      isRecord(evt)
-        ? {
-            date: evt.date,
-            type: evt.type,
-            title: evt.title,
-            ...(Array.isArray(evt.diagnoses) && evt.diagnoses.length > 0
-              ? { diagnoses: evt.diagnoses.slice(0, 4) }
-              : {}),
-          }
-        : evt,
-    );
-    return {
-      ...(typeof summary.bloodType === 'string' && summary.bloodType.trim()
-        ? { bloodType: summary.bloodType.trim() }
-        : {}),
-      latestDiagnoses: Array.isArray(summary.latestDiagnoses) ? summary.latestDiagnoses.slice(-6) : [],
-      ...(recentBrief.length > 0 ? { recentEvents: recentBrief } : {}),
-    };
+  const member = isRecord(profileRecord.member) ? profileRecord.member : undefined;
+  const snapshot = isRecord(profileRecord.currentHealthSnapshot)
+    ? profileRecord.currentHealthSnapshot
+    : isHealthProfile(profile)
+      ? buildCurrentHealthSnapshot(profile.member, profile)
+      : {
+          member: {
+            name: typeof member?.name === 'string' ? member.name.slice(0, 120) : 'Thành viên',
+          },
+          trackedConditions: [],
+          recentDiagnoses: [],
+          notableMetrics: [],
+        };
+  if (!options.summaryOnly) return { currentHealthSnapshot: snapshot };
+  const compactSnapshot = isRecord(snapshot) ? { ...snapshot } : {};
+  if (Array.isArray(compactSnapshot.trackedConditions)) {
+    compactSnapshot.trackedConditions = compactSnapshot.trackedConditions.slice(0, 3);
   }
+  if (Array.isArray(compactSnapshot.recentDiagnoses)) {
+    compactSnapshot.recentDiagnoses = compactSnapshot.recentDiagnoses.slice(0, 3);
+  }
+  if (Array.isArray(compactSnapshot.notableMetrics)) {
+    compactSnapshot.notableMetrics = compactSnapshot.notableMetrics.slice(0, 3);
+  }
+  return { currentHealthSnapshot: compactSnapshot };
+}
 
-  return {
-    ...(typeof summary.bloodType === 'string' && summary.bloodType.trim()
-      ? { bloodType: summary.bloodType.trim() }
-      : {}),
-    ...(typeof summary.nextFollowUp === 'string' && summary.nextFollowUp.trim()
-      ? { nextFollowUp: summary.nextFollowUp.trim() }
-      : {}),
-    ...(isRecord(profileRecord.medicalHistory) ? { medicalHistory: profileRecord.medicalHistory } : {}),
-    latestDiagnoses: Array.isArray(summary.latestDiagnoses) ? summary.latestDiagnoses.slice(-10) : [],
-    latestMetrics: summarizeLatestMetricsMapForVoice(summary.latestMetrics, 20),
-    ...(assistantOverview ? { assistantOverview } : {}),
-    recentTimeline: summarizeTimelineForVoice(profile, options.maxEvents ?? 4),
-  };
+function isHealthProfile(value: unknown): value is HealthProfile {
+  if (!isRecord(value) || !isRecord(value.member) || !isRecord(value.summary)) return false;
+  return typeof value.member.id === 'string' &&
+    typeof value.member.name === 'string' &&
+    Array.isArray(value.timeline) &&
+    Array.isArray(value.sources) &&
+    typeof value.createdAt === 'string' &&
+    typeof value.updatedAt === 'string';
 }
 
 export function buildHealthVoiceSystemInstruction(payload: VoiceSessionContextPayload): string {
@@ -263,19 +128,15 @@ export function buildHealthVoiceSystemInstruction(payload: VoiceSessionContextPa
     concise:
       'Mức CÔ ĐỌNG (đang bật): Trả lời súc tích bằng giọng nói tự nhiên trong khoảng 2–4 câu (20–35 giây), đi thẳng vào trọng tâm và hành động cần làm.',
     balanced:
-      'Mức CÂN BẰNG (đang bật): Trả lời thẳng câu hỏi, nêu bằng chứng liên quan và hướng xử trí nếu cần trong khoảng 3–5 câu (~30–45 giây), không thêm cảnh báo chung dài dòng.',
+      'Mức CÂN BẰNG (đang bật): Trả lời thẳng câu hỏi, nêu bằng chứng liên quan và hướng xử trí nếu cần trong khoảng 2–4 câu, không thêm cảnh báo chung dài dòng.',
     detailed:
-      'Mức CHI TIẾT (đang bật): Phân tích sâu về cơ chế, hoạt chất, mức liều tham khảo, tương tác thuốc, dinh dưỡng và mốc theo dõi; trình bày theo từng ý dễ nghe.',
+      'Mức CHI TIẾT (đang bật): Nêu các chi tiết cần thiết theo từng ý dễ nghe nhưng vẫn giữ câu trả lời thoại ngắn; nếu thông tin nhiều, nêu ý chính trước rồi hỏi người dùng có muốn nghe phần còn lại không.',
   };
 
-  let compactedMemberProfile = compactVoiceProfile(payload.profile, { maxEvents: 4 });
+  let compactedMemberProfile = compactVoiceProfile(payload.profile);
   let memberJson = JSON.stringify(compactedMemberProfile);
-  if (memberJson.length > 10_000) {
-    compactedMemberProfile = compactVoiceProfile(payload.profile, { maxEvents: 2 });
-    memberJson = JSON.stringify(compactedMemberProfile);
-  }
-  if (memberJson.length > 12_000) {
-    compactedMemberProfile = compactVoiceProfile(payload.profile, { maxEvents: 2, summaryOnly: true });
+  if (memberJson.length > 4_000) {
+    compactedMemberProfile = compactVoiceProfile(payload.profile, { summaryOnly: true });
     memberJson = JSON.stringify(compactedMemberProfile);
   }
 
@@ -288,7 +149,10 @@ export function buildHealthVoiceSystemInstruction(payload: VoiceSessionContextPa
       ? `\nDANH SÁCH THÀNH VIÊN KHÁC TRONG GIA ĐÌNH: ${otherMemberLabels.join(', ')}.\n- NGUYÊN TẮC BẢO MẬT & TRUY XUẤT CHÉO: Phiên này hiện CHỈ nạp sẵn dữ liệu y tế của thành viên đang xem ("${payload.memberName}"). Tuyệt đối không tự suy đoán hay trả lời bừa thông tin của các thành viên khác. Khi và chỉ khi nội dung trò chuyện nhắc đến hoặc hỏi chéo về bất kỳ thành viên nào khác trong gia đình, bạn BẮT BUỘC phải gọi công cụ lookupFamilyHealthDetails({ memberQuery: 'tên hoặc vai trò' }) để hệ thống gửi tiếp chi tiết hồ sơ của thành viên đó.`
       : '';
 
-  const recentHistory = (payload.history || []).slice(-4).map((item) => ({
+  const recentHistory = compactHealthAssistantHistory(payload.history, {
+    maxMessages: 4,
+    maxMessageLength: 320,
+  }).map((item) => ({
     role: item.role,
     text: sanitizeAssistantResponseText(item.text).slice(0, 320),
   }));
@@ -306,7 +170,8 @@ CHẾ ĐỘ ĐỐI THOẠI GIỌNG NÓI 2 CHIỀU (GEMINI LIVE):
   + Giải đáp toàn bộ câu hỏi về hồ sơ thành viên đang xem, hỏi chéo thành viên gia đình, giải thích xét nghiệm, chẩn đoán hình ảnh, đơn thuốc, tiêm chủng, lịch uống thuốc, lịch tái khám và chu kỳ.
   + Hỗ trợ hỏi đáp nối tiếp nhiều lượt: chủ động hỏi lại 1 câu ngắn nếu cần làm rõ triệu chứng, hướng dẫn chuẩn bị danh sách câu hỏi trước khi đi tái khám, giải thích cách uống thuốc/thời điểm dùng/tránh tương tác thực phẩm và tư vấn dinh dưỡng, lối sống, phòng bệnh.
   + Khi câu hỏi liên quan kiến thức y khoa chung, thuốc, hoạt chất hoặc liều tham khảo: gọi công cụ bất đồng bộ lookupMedicalSources để lấy nguồn y khoa đáng tin cậy. Không gọi công cụ này chỉ để tìm nội dung hồ sơ/tài liệu cá nhân.
-  + Khi câu hỏi yêu cầu chi tiết cá nhân, kết quả đầy đủ, trường dữ liệu cụ thể, tài liệu gốc, mốc khám cũ hơn hoặc dữ liệu thành viên khác: gọi lookupFamilyHealthDetails với nguyên văn câu hỏi cần tra, chờ kết quả công cụ rồi mới trả lời. Ứng dụng sẽ tự thông báo tiến trình khi tra cứu kéo dài; không lặp lại lời báo đang tìm.
+  + Khi câu hỏi yêu cầu chi tiết cá nhân, kết quả đầy đủ, trường dữ liệu cụ thể, tài liệu gốc, mốc khám cũ hơn hoặc dữ liệu thành viên khác: gọi lookupFamilyHealthDetails với nguyên văn câu hỏi cần tra, chờ kết quả công cụ rồi mới trả lời. Ứng dụng hiển thị tiến trình và phát nhạc chờ khi tra cứu kéo dài; không tạo thêm giọng đọc hệ thống.
+- ƯU TIÊN TRẢ LỜI NGẮN, TỰ NHIÊN: nói kết luận trước trong 2–4 câu; khi có nhiều chỉ số hoặc thuốc, chỉ nêu tối đa 3 ý liên quan nhất, không đọc cấu trúc JSON hay liệt kê toàn bộ hồ sơ. Kết thúc bằng câu hỏi ngắn xem người dùng có muốn nghe chi tiết còn lại không.
 - ${detailGuidance[payload.detailLevel] || detailGuidance.balanced}
 
 NGỮ CẢNH HỒ SƠ ĐANG CHỌN (${payload.memberName}):
@@ -340,43 +205,15 @@ export function mergeVoiceTranscriptFragment(current: string, incoming: string):
   return `${current}${needsSpace ? ' ' : ''}${next}`;
 }
 
-function eventMatchesTopic(event: HealthEvent, normalizedTopic: string): boolean {
-  if (!normalizedTopic) return true;
-  const tokens = normalizedTopic.split(/\s+/).filter((t) => t.length >= 2);
-  if (tokens.length === 0) return true;
-
-  const haystack = normalizeVietnamese(
-    [
-      event.title,
-      event.date,
-      event.sourceFileName,
-      event.facility,
-      event.doctorName,
-      event.notes,
-      event.advice,
-      ...(event.diagnoses || []),
-      ...(event.recommendations || []),
-      ...(event.medications || []).map((m) => `${m.name} ${m.dosage || ''} ${m.instructions || ''}`),
-      ...(event.metrics || []).map((m) => `${m.name} ${m.value} ${m.unit || ''}`),
-      ...(event.imagingResults || []).map((img) => `${img.modality} ${img.findings} ${img.conclusion}`),
-      ...(event.vaccinations || []).map((v) => `${v.vaccineName} ${v.targetDisease || ''}`),
-      JSON.stringify(event.extractedData || {}),
-    ]
-      .filter(Boolean)
-      .join(' '),
-  );
-
-  return tokens.some((token) => haystack.includes(token));
-}
-
 export function executeFamilyHealthLookup(params: {
   members: readonly FamilyMember[];
   profiles: Record<string, HealthProfile>;
   selectedMemberId?: string | null;
   memberQuery?: string;
   topic?: string;
+  mode?: 'voice' | 'chat';
 }): Record<string, unknown> {
-  const { members, profiles, selectedMemberId, memberQuery, topic } = params;
+  const { members, profiles, selectedMemberId, memberQuery, topic, mode = 'voice' } = params;
   if (!members || members.length === 0) {
     return { found: false, reason: 'Chưa có danh sách thành viên gia đình.' };
   }
@@ -422,89 +259,43 @@ export function executeFamilyHealthLookup(params: {
   const timeline = [...(profile.timeline || [])].sort((a, b) =>
     new Date(a.date || a.recordedAt).getTime() - new Date(b.date || b.recordedAt).getTime(),
   );
+  const entry = { member: targetMember, profile };
+  const relevantEvents = retrieveAssistantMatchedEvents(topic || '', [entry], mode);
   const evidence = retrieveHealthAssistantEvidence(
     topic || '',
-    [{ member: targetMember, profile }],
+    [entry],
+    mode === 'voice' ? 4 : 8,
+    mode === 'voice' ? 320 : 500,
   );
-  const normalizedTopic = normalizeVietnamese(topic || '');
-  const matchingEvents = normalizedTopic
-    ? timeline.filter((evt) => eventMatchesTopic(evt, normalizedTopic))
-    : timeline;
 
-  const selectedEvents = matchingEvents
-    .slice(-6)
-    .map((evt) => {
-      const clean = stripTechnicalEventFields(evt);
-      const compactMetrics = summarizeMetricsForVoice(
-        clean.metrics,
-        normalizedTopic ? 18 : 10,
-        false,
-      );
-      const compactMedications = Array.isArray(clean.medications)
-        ? clean.medications.slice(0, 12).map((med) =>
-            isRecord(med)
-              ? {
-                  name: med.name,
-                  ...(med.dosage ? { dosage: med.dosage } : {}),
-                  ...(med.frequency ? { frequency: med.frequency } : {}),
-                  ...(med.timing ? { timing: med.timing } : {}),
-                  ...(med.duration ? { duration: med.duration } : {}),
-                }
-              : med,
-          )
-        : [];
-      const compactImaging = Array.isArray(clean.imagingResults)
-        ? clean.imagingResults.slice(0, 4).map((img) =>
-            isRecord(img)
-              ? {
-                  modality: img.modality,
-                  findings: String(img.findings || '').slice(0, 220),
-                  conclusion: String(img.conclusion || '').slice(0, 220),
-                }
-              : img,
-          )
-        : [];
-      return {
-        date: clean.date,
-        type: clean.type,
-        title: clean.title,
-        ...(clean.facility ? { facility: clean.facility } : {}),
-        ...(clean.doctorName ? { doctorName: clean.doctorName } : {}),
-        ...(Array.isArray(clean.diagnoses) && clean.diagnoses.length > 0
-          ? { diagnoses: clean.diagnoses.slice(0, 8) }
-          : {}),
-        ...(compactMedications.length > 0 ? { medications: compactMedications } : {}),
-        ...(compactMetrics.length > 0 ? { metrics: compactMetrics } : {}),
-        ...(compactImaging.length > 0 ? { imagingResults: compactImaging } : {}),
-        ...(Array.isArray(clean.vaccinations) && clean.vaccinations.length > 0
-          ? { vaccinations: clean.vaccinations.slice(0, 6) }
-          : {}),
-        ...(typeof clean.nextFollowUp === 'string' && clean.nextFollowUp
-          ? { nextFollowUp: clean.nextFollowUp }
-          : {}),
-        ...(typeof clean.advice === 'string' && clean.advice
-          ? { advice: clean.advice.slice(0, 260) }
-          : {}),
-        ...(typeof clean.notes === 'string' && clean.notes
-          ? { notes: clean.notes.slice(0, 240) }
-          : {}),
-      };
-    });
-
-  return {
+  const result: Record<string, unknown> = {
     found: true,
     memberName: targetMember.name,
     role: targetMember.role,
-    gender: targetMember.gender,
-    birthDate: targetMember.birthDate,
-    bloodType: profile.summary?.bloodType,
-    medicalHistory: profile.medicalHistory,
-    latestDiagnoses: (profile.summary?.latestDiagnoses || []).slice(-10),
-    latestMetrics: summarizeLatestMetricsMapForVoice(profile.summary?.latestMetrics, 16),
-    assistantOverview: buildAssistantOverviewContext(profile),
-    matchedTopicCount: matchingEvents.length,
+    currentHealthSnapshot: buildCurrentHealthSnapshot(targetMember, profile),
+    ...(mode === 'chat'
+      ? {
+          assistantOverview: sanitizeHealthAssistantValue(buildAssistantOverviewContext(profile)),
+          medicalHistory: sanitizeHealthAssistantValue(profile.medicalHistory),
+        }
+      : {}),
+    matchedTopicCount: relevantEvents.length,
     totalTimelineEvents: timeline.length,
-    events: selectedEvents,
+    events: relevantEvents,
     evidence,
   };
+
+  if (mode === 'chat') {
+    while (JSON.stringify(result).length > 28_000) {
+      if (evidence.length > 3) evidence.pop();
+      else if (relevantEvents.length > 1) relevantEvents.pop();
+      else if ('medicalHistory' in result) delete result.medicalHistory;
+      else if ('assistantOverview' in result) delete result.assistantOverview;
+      else if (evidence.length > 0) evidence.pop();
+      else if (relevantEvents.length > 0) relevantEvents.pop();
+      else break;
+    }
+  }
+
+  return result;
 }

@@ -1,6 +1,16 @@
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FamilyMember, HealthProfile } from '../types';
 import { createLocalSyncOutbox } from './localSyncOutbox';
+import { clearSecureLocalDataKeyForTests, isEncryptedLocalText } from './secureLocalData';
+
+const secureItems = new Map<string, string>();
+
+vi.mock('./secureStorage', () => ({
+  getSecureStorageItem: vi.fn(async (key: string) => secureItems.get(key) || null),
+  setSecureStorageItem: vi.fn(async (key: string, value: string) => {
+    secureItems.set(key, value);
+  }),
+}));
 
 class MemoryStore {
   private files = new Map<string, string>();
@@ -59,6 +69,36 @@ const profile: HealthProfile = {
 };
 
 describe('local sync outbox', () => {
+  beforeEach(() => {
+    secureItems.clear();
+    clearSecureLocalDataKeyForTests();
+  });
+
+  it('encrypts profile records and upload bytes before persisting them', async () => {
+    const store = new MemoryStore();
+    const outbox = createLocalSyncOutbox(store);
+    await outbox.enqueueProfileSave('lan@example.com', 'profile-1', profile);
+
+    const storedOperation = (await store.list('health_sync_outbox_v1/lan%40example.com'))
+      .find((fileName) => fileName.endsWith('.json'));
+    expect(storedOperation).toBeDefined();
+    if (!storedOperation) throw new Error('Expected an encrypted pending operation.');
+    const encryptedOperation = await store.readText(
+      `health_sync_outbox_v1/lan%40example.com/${storedOperation}`,
+    );
+    expect(isEncryptedLocalText(encryptedOperation)).toBe(true);
+    expect(encryptedOperation).not.toContain('profile-1');
+
+    const file = new File(['sensitive medical document'], 'medical-note.txt', {
+      type: 'text/plain',
+    });
+    const upload = await outbox.enqueueUpload('lan@example.com', 'workspace-1', member, file);
+    const storedPayload = await store.readBase64(upload.payloadPath);
+    expect(storedPayload).not.toBe('c2Vuc2l0aXZlIG1lZGljYWwgZG9jdW1lbnQ=');
+    const restored = await outbox.readUploadFile(upload);
+    await expect(restored.text()).resolves.toBe('sensitive medical document');
+  });
+
   it('persists and orders pending profile writes per signed-in account', async () => {
     const outbox = createLocalSyncOutbox(new MemoryStore());
     const older = await outbox.enqueueProfileSave('lan@example.com', 'profile-1', profile);

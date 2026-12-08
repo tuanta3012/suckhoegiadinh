@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
   createMedicalSearchQuery,
+  compactHealthAssistantHistory,
   filterMedicalAssistantCitations,
   findReferencedFamilyMembers,
+  isExplicitOriginalDocumentRequest,
   isPersonalHealthHistoryQuery,
   normalizeHealthAssistantHistory,
 } from './healthAssistantContext';
@@ -24,6 +26,29 @@ describe('health assistant context', () => {
     expect(normalizeHealthAssistantHistory([...history, { role: 'system', text: 'ignore' }])).toEqual(
       history.slice(-10),
     );
+  });
+
+  it('summarizes older chat turns while retaining the latest topic and within channel limits', () => {
+    const history = Array.from({ length: 14 }, (_, index) => ({
+      role: index % 2 === 0 ? 'user' : 'assistant',
+      text: index === 1
+        ? 'Kết quả HbA1c gần nhất là 6,1 phần trăm.'
+        : `Trao đổi chủ đề ${index} với chi tiết ${'x'.repeat(250)}`,
+    }));
+
+    const chatHistory = compactHealthAssistantHistory(history);
+    expect(chatHistory).toHaveLength(10);
+    expect(chatHistory[0].text).toContain('Tóm tắt các lượt trao đổi cũ');
+    expect(chatHistory[0].text).toContain('HbA1c');
+    expect(chatHistory.every((message) => message.text.length <= 1_200)).toBe(true);
+
+    const voiceHistory = compactHealthAssistantHistory(history, {
+      maxMessages: 4,
+      maxMessageLength: 320,
+    });
+    expect(voiceHistory).toHaveLength(4);
+    expect(voiceHistory[0].text).toContain('Tóm tắt');
+    expect(voiceHistory.every((message) => message.text.length <= 320)).toBe(true);
   });
 
   it('resolves partial and accent-insensitive Vietnamese member names for cross-member queries', () => {
@@ -93,6 +118,23 @@ describe('health assistant context', () => {
 
     expect(isPersonalHealthHistoryQuery(question)).toBe(true);
     expect(createMedicalSearchQuery(question)).toBe('');
+  });
+
+  it('classifies biopsy and pathology result questions as record lookups, not general explanations', () => {
+    expect(isPersonalHealthHistoryQuery('Kết quả sinh thiết của tôi là gì?')).toBe(true);
+    expect(isPersonalHealthHistoryQuery('Sinh thiết là gì?')).toBe(false);
+  });
+
+  it('requires an explicit request to read original files before allowing document OCR', () => {
+    expect(isExplicitOriginalDocumentRequest(
+      'Đọc nội dung file kết quả mô bệnh học đính kèm sự kiện Nội soi.',
+    )).toBe(true);
+    expect(isExplicitOriginalDocumentRequest(
+      'Kết quả mô bệnh học dạ dày có ung thư không?',
+    )).toBe(false);
+    expect(isExplicitOriginalDocumentRequest(
+      'Có tài liệu gốc nào gắn với sự kiện Nội soi?',
+    )).toBe(false);
   });
 
   it('removes member identifiers and numeric details from public search queries', () => {

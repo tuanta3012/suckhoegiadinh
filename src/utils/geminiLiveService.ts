@@ -572,8 +572,8 @@ export async function startLiveVoiceSession(
           void (async () => {
             try {
               const result = await runWithLookupFeedback(
-                'Đang tra cứu hồ sơ và tài liệu gốc...',
-                'Tôi vẫn đang tìm trong hồ sơ và tài liệu gốc...',
+                'Đang đối chiếu thông tin trong hồ sơ...',
+                'Tôi vẫn đang đối chiếu thông tin trong hồ sơ...',
                 () => callbacks.onLookupFamilyDetails(args),
               );
               if (socket.readyState === WebSocket.OPEN) {
@@ -774,8 +774,8 @@ export async function startLiveVoiceSession(
                     void (async () => {
                       try {
                         const result = await runWithLookupFeedback(
-                          'Đang tra cứu hồ sơ và tài liệu gốc...',
-                          'Tôi vẫn đang tìm trong hồ sơ và tài liệu gốc...',
+                          'Đang đối chiếu thông tin trong hồ sơ...',
+                          'Tôi vẫn đang đối chiếu thông tin trong hồ sơ...',
                           () => callbacks.onLookupFamilyDetails({
                             memberQuery: typeof args.memberQuery === 'string' ? args.memberQuery : undefined,
                             topic: typeof args.topic === 'string' ? args.topic : undefined,

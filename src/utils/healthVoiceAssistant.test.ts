@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import type { FamilyMember, HealthProfile } from '../types';
 import {
   buildHealthVoiceSystemInstruction,
+  compactVoiceProfile,
   DEFAULT_GEMINI_LIVE_VOICE_NAME,
   executeFamilyHealthLookup,
   GEMINI_LIVE_VOICE_MODEL,
@@ -91,7 +92,10 @@ describe('healthVoiceAssistant', () => {
     expect(instruction).toContain('KHÔNG chào hỏi xã giao');
     expect(instruction).toContain('Mức CÔ ĐỌNG');
     expect(instruction).toContain('chờ kết quả công cụ rồi mới trả lời');
-    expect(instruction).toContain('Ứng dụng sẽ tự thông báo tiến trình khi tra cứu kéo dài');
+    expect(instruction).toContain('Ứng dụng hiển thị tiến trình và phát nhạc chờ khi tra cứu kéo dài');
+    expect(instruction).toContain('không tạo thêm giọng đọc hệ thống');
+    expect(instruction).toContain('currentHealthSnapshot');
+    expect(instruction).toContain('không đọc cấu trúc JSON');
     expect(instruction).toContain('Esomeprazol');
     expect(instruction).not.toContain('f25b3622-b83c-4290-85d6-6e07917afb53');
     expect(instruction).not.toContain('evt_bp_999');
@@ -112,6 +116,113 @@ describe('healthVoiceAssistant', () => {
     const serialized = JSON.stringify(result);
     expect(serialized).toContain('142/88');
     expect(serialized).not.toContain('evt_bp_999');
+    expect(result.events).toEqual([
+      expect.objectContaining({
+        sourceFileName: 'huyet_ap.jpg',
+        metrics: [expect.objectContaining({
+          name: 'Huyết áp',
+          value: '142/88',
+          unit: 'mmHg',
+          status: 'warning_high',
+        })],
+      }),
+    ]);
+    expect(result).not.toHaveProperty('medicalHistory');
+    expect(JSON.stringify(result).length).toBeLessThan(6_000);
+  });
+
+  it('uses a compact current snapshot for the initial voice context', () => {
+    const compact = compactVoiceProfile(sampleProfiles.m1);
+    const serialized = JSON.stringify(compact);
+
+    expect(compact).toHaveProperty('currentHealthSnapshot');
+    expect(serialized).toContain('Esomeprazol');
+    expect(serialized).not.toContain('recentTimeline');
+    expect(serialized.length).toBeLessThanOrEqual(4_000);
+  });
+
+  it('keeps document source references for chat mode while voice returns only topic-relevant metrics', () => {
+    const profile = {
+      ...sampleProfiles.m2,
+      timeline: [{
+        ...sampleProfiles.m2.timeline[0],
+        sourceFileId: 'drive-source-private-id',
+        additionalSources: [{ driveFileId: 'additional-private-id', fileName: 'ket-qua-xn.pdf' }],
+        metrics: [
+          { name: 'Huyết áp', value: '142/88', unit: 'mmHg', status: 'warning_high' },
+          { name: 'Glucose', value: 5.2, unit: 'mmol/L', status: 'normal' },
+        ],
+      }],
+    };
+
+    const voice = executeFamilyHealthLookup({
+      members: sampleMembers,
+      profiles: { ...sampleProfiles, m2: profile },
+      selectedMemberId: 'm2',
+      topic: 'huyết áp',
+      mode: 'voice',
+    });
+    const chat = executeFamilyHealthLookup({
+      members: sampleMembers,
+      profiles: { ...sampleProfiles, m2: profile },
+      selectedMemberId: 'm2',
+      topic: 'huyết áp',
+      mode: 'chat',
+    });
+
+    expect(JSON.stringify(voice)).toContain('142/88');
+    expect(JSON.stringify(voice)).not.toContain('Glucose');
+    expect(JSON.stringify(voice)).not.toContain('drive-source-private-id');
+    expect(JSON.stringify(chat)).toContain('drive-source-private-id');
+    expect(JSON.stringify(chat)).toContain('additional-private-id');
+    expect(JSON.stringify(chat)).toContain('ket-qua-xn.pdf');
+  });
+
+  it('bounds detailed chat lookup output while preserving a matched event source', () => {
+    const baseEvent = sampleProfiles.m2.timeline[0];
+    const profile = {
+      ...sampleProfiles.m2,
+      medicalHistory: {
+        surgeries: Array.from({ length: 10 }, () => ({
+          procedure: 'Thủ thuật '.repeat(60),
+          year: '2025',
+          hospital: 'Bệnh viện '.repeat(60),
+          notes: 'Ghi chú '.repeat(60),
+        })),
+        chronicConditions: Array.from({ length: 10 }, () => ({
+          condition: 'Bệnh mạn tính '.repeat(60),
+          diagnosedYear: '2020',
+          status: 'monitored',
+          details: 'Theo dõi '.repeat(60),
+        })),
+      },
+      timeline: Array.from({ length: 8 }, (_, index) => ({
+        ...baseEvent,
+        id: `ferritin-${index}`,
+        sourceFileId: `source-${index}`,
+        sourceFileName: `ferritin-${index}.pdf`,
+        title: 'Kết quả Ferritin',
+        date: `2026-11-${String(index + 1).padStart(2, '0')}`,
+        recordedAt: `2026-11-${String(index + 1).padStart(2, '0')}T08:00:00.000Z`,
+        notes: 'Ghi chú xét nghiệm '.repeat(500),
+        extractedData: { result: 'Ferritin thấp '.repeat(500) },
+        metrics: [{ name: 'Ferritin', value: 8, unit: 'ng/mL', status: 'warning_low' }],
+      })),
+    };
+
+    const result = executeFamilyHealthLookup({
+      members: sampleMembers,
+      profiles: { ...sampleProfiles, m2: profile },
+      selectedMemberId: 'm2',
+      topic: 'Ferritin bao nhiêu?',
+      mode: 'chat',
+    });
+    const serialized = JSON.stringify(result);
+    const events = result.events as Array<Record<string, unknown>>;
+
+    expect(serialized.length).toBeLessThanOrEqual(28_000);
+    expect(events.length).toBeGreaterThan(0);
+    expect(events.some((event) => String(event.sourceFileId).startsWith('source-'))).toBe(true);
   });
 
   it('returns OCR-only document findings through the voice lookup tool', () => {

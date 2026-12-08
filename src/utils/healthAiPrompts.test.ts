@@ -207,6 +207,14 @@ describe('health AI prompt and response contracts', () => {
         excerpt: 'U tuyến ống, nghịch sản độ thấp; không thấy ung thư.',
         completeness: 'complete',
       }],
+      assistantMatchedEvents: [{
+        date: '2024-01-03',
+        title: 'Kết quả mô bệnh học',
+        sourceFileName: 'ket-qua-mo-benh-hoc.pdf',
+        extractedData: {
+          'Kết luận giải phẫu bệnh': 'U tuyến ống, nghịch sản độ thấp.',
+        },
+      }],
       assistantDocumentReadNotices: ['ket-qua-khac.pdf: OCR không đọc được.'],
     };
 
@@ -222,6 +230,13 @@ describe('health AI prompt and response contracts', () => {
     expect(context.healthProfile.assistantRetrievedEvidence[0]).toMatchObject({
       sourceTitle: 'ket-qua-mo-benh-hoc.pdf',
       excerpt: 'U tuyến ống, nghịch sản độ thấp; không thấy ung thư.',
+    });
+    expect(context.healthProfile.assistantMatchedEvents[0]).toMatchObject({
+      title: 'Kết quả mô bệnh học',
+      sourceFileName: 'ket-qua-mo-benh-hoc.pdf',
+      extractedData: {
+        'Kết luận giải phẫu bệnh': 'U tuyến ống, nghịch sản độ thấp.',
+      },
     });
     expect(context.healthProfile.assistantDocumentReadNotices).toEqual([
       'ket-qua-khac.pdf: OCR không đọc được.',

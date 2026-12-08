@@ -200,6 +200,7 @@ import {
   type ExtractionProgressUpdate,
 } from '../utils/geminiService';
 import {
+  compactHealthAssistantHistory,
   findReferencedFamilyMembers,
   type HealthAssistantCitation,
 } from '../utils/healthAssistantContext';
@@ -1085,7 +1086,6 @@ export function HealthDashboard({
   }>({ userMsgId: null, assistantMsgId: null, citations: [] });
   const voiceTranscriptDraftRef = useRef<{ user: string; assistant: string }>({ user: '', assistant: '' });
   const lastVoiceLevelPaintRef = useRef(0);
-  const voiceProgressSpeechTimeoutRef = useRef<number | null>(null);
   const chatMessagesRef = useRef<ChatMessage[]>([]);
   chatMessagesRef.current = chatMessages;
   const membersRef = useRef<FamilyMember[]>([]);
@@ -3996,9 +3996,9 @@ export function HealthDashboard({
       driveAuthorized && workspace && workspace.rootFolderId !== 'local_offline_workspace'
         ? workspace.rootFolderId
         : 'local_offline_workspace';
-    const loading = loadSharedAiResources(folderId).then(({ keys, analysisModel }) => {
+    const loading = loadSharedAiResources(folderId).then(async ({ keys, analysisModel }) => {
       if (!active) return;
-      setSharedGeminiKeys(keys);
+      await setSharedGeminiKeys(keys);
       if (analysisModel) setPreferredAnalysisModel(analysisModel);
     });
     trackSharedGeminiKeysLoad(loading);
@@ -9539,7 +9539,7 @@ export function HealthDashboard({
       workspaceRef.current?.rootFolderId === requestWorkspaceRootId &&
       authIdentityRef.current.userEmail === requestUserEmail;
     const timeStr = formatTimeVN(new Date());
-    const history = chatMessages.slice(-10).map(({ role, text }) => ({ role, text }));
+    const history = compactHealthAssistantHistory(chatMessages);
     setChatInput('');
     setChatMessages((prev) => [...prev, { role: 'user', text: question, timestamp: timeStr }]);
     setIsChatting(true);
@@ -9608,12 +9608,8 @@ export function HealthDashboard({
       );
       if (!isCurrentRequest()) return;
 
-      const retrievalQuestion = [
-        ...history.slice(-4).map((message) => message.text),
-        question,
-      ].join(' ');
       const preparedProfiles = await prepareHealthAssistantProfiles(
-        retrievalQuestion,
+        question,
         [
           { member: selectedMember, profile: selectedProfile },
           ...familyContexts.map((context) => ({
@@ -9720,37 +9716,7 @@ export function HealthDashboard({
     }
   }
 
-  function speakVoiceProgress(message: string) {
-    if (
-      typeof window === 'undefined' ||
-      !('speechSynthesis' in window) ||
-      typeof SpeechSynthesisUtterance === 'undefined'
-    ) return;
-
-    const utterance = new SpeechSynthesisUtterance(message);
-    utterance.lang = 'vi-VN';
-    utterance.rate = 0.95;
-    utterance.volume = 0.7;
-    const vietnameseVoice = window.speechSynthesis.getVoices().find((voice) =>
-      voice.lang.toLowerCase().startsWith('vi'),
-    );
-    if (vietnameseVoice) utterance.voice = vietnameseVoice;
-    window.speechSynthesis.cancel();
-    window.speechSynthesis.speak(utterance);
-  }
-
-  function clearVoiceProgressAnnouncement() {
-    if (voiceProgressSpeechTimeoutRef.current !== null) {
-      window.clearTimeout(voiceProgressSpeechTimeoutRef.current);
-      voiceProgressSpeechTimeoutRef.current = null;
-    }
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
-    }
-  }
-
   function stopVoiceConversation() {
-    clearVoiceProgressAnnouncement();
     voiceControllerRef.current?.close();
     voiceControllerRef.current = null;
     voiceTurnIdsRef.current = { userMsgId: null, assistantMsgId: null, citations: [] };
@@ -9773,7 +9739,6 @@ export function HealthDashboard({
     const callMemberId = selectedMember.id;
     const callWorkspaceRootId = workspaceRef.current?.rootFolderId;
     const callUserEmail = authIdentityRef.current.userEmail;
-    clearVoiceProgressAnnouncement();
     const isCurrentVoiceSession = () =>
       selectedMemberIdRef.current === callMemberId &&
       workspaceRef.current?.rootFolderId === callWorkspaceRootId &&
@@ -9902,29 +9867,12 @@ export function HealthDashboard({
           if (!isCurrentVoiceSession()) return;
           finalizeAssistantTurn();
         },
-        onLookupProgress: (message, periodic) => {
+        onLookupProgress: (message) => {
           if (!isCurrentVoiceSession()) return;
-          if (!message) {
-            setVoiceProgress('');
-            clearVoiceProgressAnnouncement();
-            return;
-          }
-          setVoiceProgress(message);
-          if (voiceProgressSpeechTimeoutRef.current !== null) {
-            window.clearTimeout(voiceProgressSpeechTimeoutRef.current);
-            voiceProgressSpeechTimeoutRef.current = null;
-          }
-          if (periodic) {
-            speakVoiceProgress(message);
-          } else {
-            voiceProgressSpeechTimeoutRef.current = window.setTimeout(() => {
-              voiceProgressSpeechTimeoutRef.current = null;
-              if (isCurrentVoiceSession()) speakVoiceProgress(message);
-            }, 1_000);
-          }
+          setVoiceProgress(message || '');
         },
         onLookupFamilyDetails: async (args) => {
-          setVoiceProgress('Đang tra cứu hồ sơ và tài liệu gốc...');
+          setVoiceProgress('Đang đối chiếu thông tin trong hồ sơ...');
           try {
             const familyMembers = membersRef.current;
             const requestedMember = args.memberQuery?.trim()
@@ -9937,6 +9885,7 @@ export function HealthDashboard({
                 selectedMemberId: selectedMemberIdRef.current,
                 memberQuery: args.memberQuery,
                 topic: args.topic,
+                mode: 'voice',
               });
             }
 
@@ -9990,6 +9939,7 @@ export function HealthDashboard({
               selectedMemberId: selectedMemberIdRef.current,
               memberQuery: args.memberQuery,
               topic: args.topic,
+              mode: 'voice',
             });
             return {
               ...lookup,
@@ -10012,7 +9962,6 @@ export function HealthDashboard({
           );
         },
         onClosed: () => {
-          clearVoiceProgressAnnouncement();
           finalizeAssistantTurn();
           setVoiceProgress('');
           voiceControllerRef.current = null;
@@ -10029,7 +9978,6 @@ export function HealthDashboard({
       }
       voiceControllerRef.current = controller;
     } catch (error) {
-      clearVoiceProgressAnnouncement();
       setVoiceProgress('');
       voiceControllerRef.current = null;
       setVoiceState('idle');
@@ -12681,6 +12629,26 @@ export function HealthDashboard({
                       </div>
 
                       <div className="flex shrink-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={handleToggleVoiceMute}
+                          disabled={voiceState === 'connecting'}
+                          aria-label={isVoiceMuted ? 'Bật micro' : 'Tắt micro'}
+                          aria-pressed={isVoiceMuted}
+                          title={isVoiceMuted ? 'Bật micro' : 'Tắt micro'}
+                          className={`flex h-11 w-11 items-center justify-center rounded-xl border transition active:scale-95 disabled:opacity-50 ${
+                            isVoiceMuted
+                              ? 'border-rose-300 bg-rose-50 text-rose-700 hover:bg-rose-100'
+                              : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          {isVoiceMuted ? (
+                            <MicOff className="h-4 w-4" />
+                          ) : (
+                            <Mic className="h-4 w-4" />
+                          )}
+                        </button>
+
                         <button
                           type="button"
                           onClick={handleToggleVoiceMicMode}

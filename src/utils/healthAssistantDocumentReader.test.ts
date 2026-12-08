@@ -71,7 +71,7 @@ describe('healthAssistantDocumentReader', () => {
     });
 
     const result = await prepareHealthAssistantProfiles(
-      'Kết quả mô bệnh học dạ dày có ung thư không?',
+      'Đọc nội dung file kết quả mô bệnh học dạ dày, có ung thư không?',
       [{ member, profile }],
       { canReadDriveSources: true, onProgress },
     );
@@ -123,13 +123,31 @@ describe('healthAssistantDocumentReader', () => {
       { canReadDriveSources: true },
     );
 
-    expect(downloadDriveFileMock).toHaveBeenCalledTimes(7);
+    expect(downloadDriveFileMock).toHaveBeenCalledTimes(8);
     expect(result.entries[0].profile.sources.every((source) => source.contentIndexComplete)).toBe(true);
+  });
+
+  it('does not OCR attached records while answering a general biopsy question', async () => {
+    const result = await prepareHealthAssistantProfiles(
+      'Sinh thiết là gì và thường được thực hiện như thế nào?',
+      [{ member, profile: makeProfile() }],
+      { canReadDriveSources: true },
+    );
+    const personalResult = await prepareHealthAssistantProfiles(
+      'Kết quả mô bệnh học dạ dày có ung thư không?',
+      [{ member, profile: makeProfile() }],
+      { canReadDriveSources: true },
+    );
+
+    expect(downloadDriveFileMock).not.toHaveBeenCalled();
+    expect(extractHealthEventWithProgressMock).not.toHaveBeenCalled();
+    expect(result.failures).toEqual([]);
+    expect(personalResult.failures).toEqual([]);
   });
 
   it('reports an unreadable source when Drive access is unavailable', async () => {
     const result = await prepareHealthAssistantProfiles(
-      'Kết quả mô bệnh học dạ dày có ung thư không?',
+      'Đọc file kết quả mô bệnh học dạ dày, có ung thư không?',
       [{ member, profile: makeProfile() }],
       { canReadDriveSources: false },
     );
@@ -157,7 +175,7 @@ describe('healthAssistantDocumentReader', () => {
     });
 
     const result = await prepareHealthAssistantProfiles(
-      'Kết quả mô bệnh học dạ dày có ung thư không?',
+      'Đọc nội dung file kết quả mô bệnh học dạ dày, có ung thư không?',
       [{ member, profile }],
       { canReadDriveSources: false, localSourceOwnerKey: 'offline-owner' },
     );
@@ -176,7 +194,7 @@ describe('healthAssistantDocumentReader', () => {
     downloadDriveFileMock.mockRejectedValue(new Error('Drive permission denied'));
 
     const result = await prepareHealthAssistantProfiles(
-      'Kết quả mô bệnh học dạ dày có ung thư không?',
+      'Đọc nội dung file kết quả mô bệnh học dạ dày, có ung thư không?',
       [{ member, profile: makeProfile() }],
       { canReadDriveSources: true },
     );

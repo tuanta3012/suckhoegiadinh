@@ -1,4 +1,4 @@
-import type { FamilyMember, HealthProfile, HealthSource } from '../types';
+import type { FamilyMember, HealthEvent, HealthProfile, HealthSource } from '../types';
 import { normalizeVietnamese } from './formatters';
 
 export interface HealthAssistantEvidence {
@@ -22,17 +22,33 @@ export interface UnindexedHealthSource {
   source: HealthSource;
 }
 
+export interface RelevantHealthEvent {
+  member: FamilyMember;
+  event: HealthEvent;
+  score: number;
+}
+
+export type HealthAssistantRetrievalMode = 'chat' | 'voice';
+
 const MAX_EXCERPT_LENGTH = 900;
 const MAX_EVIDENCE_RESULTS = 12;
 const MAX_EVIDENCE_PER_SOURCE = 3;
+export const MAX_ASSISTANT_EVENT_CHARACTERS = 5_500;
 const STOP_WORDS = new Set([
   'cua', 'la', 'va', 'co', 'khong', 'nhu', 'the', 'nao', 'gi', 'bao', 'nhieu',
   'toi', 'minh', 'ban', 'nay', 'do', 've', 'trong', 'voi', 'cho', 'duoc',
   'gan', 'nhat', 'xem', 'ho', 'so', 'thanh', 'vien', 'ket', 'qua',
 ]);
+const CLINICAL_TERM_SYNONYMS = [
+  { phrase: 'sinh thiet', synonyms: ['mo benh hoc', 'giai phau benh'] },
+  { phrase: 'mo benh hoc', synonyms: ['sinh thiet', 'giai phau benh'] },
+  { phrase: 'giai phau benh', synonyms: ['sinh thiet', 'mo benh hoc'] },
+];
 
 interface SearchDocument {
+  memberId: string;
   memberName: string;
+  eventId?: string;
   sourceType: 'profile' | 'document';
   sourceTitle: string;
   eventTitle?: string;
@@ -50,13 +66,21 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function queryTokens(question: string): string[] {
-  return Array.from(
-    new Set(
-      normalizeVietnamese(question)
-        .split(/[^\p{L}\p{N}]+/u)
-        .filter((token) => token.length > 1 && !STOP_WORDS.has(token)),
-    ),
+  const normalizedQuestion = normalizeVietnamese(question);
+  const tokens = new Set(
+    normalizedQuestion
+      .split(/[^\p{L}\p{N}]+/u)
+      .filter((token) => token.length > 1 && !STOP_WORDS.has(token)),
   );
+  for (const { phrase, synonyms } of CLINICAL_TERM_SYNONYMS) {
+    if (!new RegExp(`(?:^|\\s)${phrase}(?:\\s|$)`).test(normalizedQuestion)) continue;
+    for (const synonym of synonyms) {
+      for (const token of synonym.split(' ')) {
+        if (token.length > 1 && !STOP_WORDS.has(token)) tokens.add(token);
+      }
+    }
+  }
+  return Array.from(tokens);
 }
 
 function splitIntoSearchableChunks(value: string): string[] {
@@ -110,17 +134,23 @@ function collectLeafDocuments(
   }
 }
 
-function eventForSource(
+function eventsForSource(
   profile: HealthProfile,
   source: HealthSource,
-): HealthProfile['timeline'][number] | undefined {
+): HealthEvent[] {
   const sourceIds = new Set([
     source.driveFileId,
     ...(source.sourceContributions || [])
       .map((item) => item.sourceDriveFileId)
       .filter((id): id is string => Boolean(id)),
   ]);
-  return profile.timeline.find((event) =>
+  const eventIds = new Set(
+    (source.sourceContributions || [])
+      .map((item) => item.mergedIntoEventId)
+      .filter((id): id is string => Boolean(id)),
+  );
+  return profile.timeline.filter((event) =>
+    eventIds.has(event.id) ||
     sourceIds.has(event.sourceFileId) ||
     event.additionalSources?.some((item) => sourceIds.has(item.driveFileId)),
   );
@@ -153,13 +183,16 @@ function buildSearchDocuments(
       prefix = '',
       completeness?: SearchDocument['completeness'],
       eventTitle?: string,
+      eventId?: string,
     ) => {
       collectLeafDocuments(value, (field, text) => {
         for (const chunk of splitIntoSearchableChunks(text)) {
           pushDocument({
+            memberId: member.id,
             memberName: member.name,
             sourceType,
             sourceTitle,
+            ...(eventId ? { eventId } : {}),
             ...(eventTitle ? { eventTitle } : {}),
             date,
             field: prefix ? `${prefix}.${field}` : field,
@@ -180,37 +213,48 @@ function buildSearchDocuments(
         event.title || 'Sự kiện y tế',
         event.date,
         'timeline',
+        undefined,
+        undefined,
+        event.id,
       );
     }
 
     for (const source of sources || []) {
-      const event = eventForSource(profile, source);
+      const linkedEvents = eventsForSource(profile, source);
+      const relatedEvents: Array<HealthEvent | undefined> = linkedEvents.length > 0
+        ? linkedEvents
+        : [undefined];
       const pageTexts = source.contentIndexPages || [];
-      pageTexts.forEach((pageText, pageIndex) => {
-        for (const chunk of splitIntoSearchableChunks(pageText)) {
-          pushDocument({
-            memberName: member.name,
-            sourceType: 'document',
-            sourceTitle: source.fileName || event?.sourceFileName || 'Tài liệu y tế',
-            ...(event?.title ? { eventTitle: event.title } : {}),
-            date: event?.documentIssuedDate || event?.date || source.digitizedAt || source.uploadedAt,
-            field: `Nội dung OCR, trang ${pageIndex + 1}${event?.title ? ` · Sự kiện ${event.title}` : ''}`,
-            text: chunk,
-            completeness: source.contentIndexComplete ? 'complete' : 'partial',
-          });
-        }
-      });
-
       const { contentIndexPages: _pages, ...sourceMetadata } = source;
-      addTree(
-        sourceMetadata,
-        'document',
-        source.fileName || 'Tài liệu y tế',
-        event?.documentIssuedDate || event?.date || source.uploadedAt,
-        'Thông tin tài liệu',
-        undefined,
-        event?.title,
-      );
+      for (const event of relatedEvents) {
+        pageTexts.forEach((pageText, pageIndex) => {
+          for (const chunk of splitIntoSearchableChunks(pageText)) {
+            pushDocument({
+              memberId: member.id,
+              memberName: member.name,
+              sourceType: 'document',
+              sourceTitle: source.fileName || event?.sourceFileName || 'Tài liệu y tế',
+              ...(event?.id ? { eventId: event.id } : {}),
+              ...(event?.title ? { eventTitle: event.title } : {}),
+              date: event?.documentIssuedDate || event?.date || source.digitizedAt || source.uploadedAt,
+              field: `Nội dung OCR, trang ${pageIndex + 1}${event?.title ? ` · Sự kiện ${event.title}` : ''}`,
+              text: chunk,
+              completeness: source.contentIndexComplete ? 'complete' : 'partial',
+            });
+          }
+        });
+
+        addTree(
+          sourceMetadata,
+          'document',
+          source.fileName || 'Tài liệu y tế',
+          event?.documentIssuedDate || event?.date || source.uploadedAt,
+          'Thông tin tài liệu',
+          undefined,
+          event?.title,
+          event?.id,
+        );
+      }
     }
     profileDocumentCache.set(profile, profileDocuments);
     documents.push(...profileDocuments);
@@ -239,10 +283,222 @@ function scoreDocument(document: SearchDocument, normalizedQuestion: string, tok
     fieldMatches + (exactPhrase ? 8 : 0) + completenessBoost;
 }
 
+function sanitizeAssistantValue(value: unknown, depth = 0): unknown {
+  if (typeof value === 'string') return value.replace(/\s+/g, ' ').trim().slice(0, 320);
+  if (typeof value === 'number' || typeof value === 'boolean' || value === null) return value;
+  if (depth >= 4) return undefined;
+  if (Array.isArray(value)) {
+    return value.slice(0, 10)
+      .map((item) => sanitizeAssistantValue(item, depth + 1))
+      .filter((item) => item !== undefined);
+  }
+  if (!isRecord(value)) return undefined;
+
+  const entries = Object.entries(value)
+    .filter(([key]) =>
+      !/^(?:id|driveFileId|localFileId|sourceDriveFileId|fileHash|originalFileHash|createdAt|updatedAt|recordedAt|syncPending)$/i.test(key),
+    )
+    .slice(0, 16);
+  return Object.fromEntries(entries.flatMap(([key, item]) => {
+    const sanitized = sanitizeAssistantValue(item, depth + 1);
+    return sanitized === undefined ? [] : [[key, sanitized]];
+  }));
+}
+
+export function sanitizeHealthAssistantValue(value: unknown): unknown {
+  return sanitizeAssistantValue(value);
+}
+
+export function sanitizeHealthEventForAssistant(
+  event: HealthEvent,
+  options: { includeSourceIds?: boolean; maxCharacters?: number } = {},
+): Record<string, unknown> {
+  const maxCharacters = Math.max(1_000, options.maxCharacters ?? MAX_ASSISTANT_EVENT_CHARACTERS);
+  const includeSourceIds = options.includeSourceIds ?? true;
+  const result: Record<string, unknown> = {
+    ...(event.type ? { type: event.type } : {}),
+    ...(event.title ? { title: event.title.slice(0, 240) } : {}),
+    ...(event.date ? { date: event.date.slice(0, 40) } : {}),
+    ...(event.documentIssuedDate ? { documentIssuedDate: event.documentIssuedDate.slice(0, 40) } : {}),
+    ...(event.sourceFileName ? { sourceFileName: event.sourceFileName.slice(0, 240) } : {}),
+    ...(includeSourceIds && event.sourceFileId ? { sourceFileId: event.sourceFileId.slice(0, 200) } : {}),
+    ...(event.additionalSources?.length
+      ? {
+          additionalSources: event.additionalSources.slice(0, 8).map((source) => ({
+            ...(source.fileName ? { fileName: source.fileName.slice(0, 240) } : {}),
+            ...(includeSourceIds && source.driveFileId
+              ? { driveFileId: source.driveFileId.slice(0, 200) }
+              : {}),
+          })),
+        }
+      : {}),
+  };
+  const clinicalFields: Array<keyof HealthEvent> = [
+    'facility',
+    'doctorName',
+    'customCategory',
+    'patientInfo',
+    'labMetadata',
+    'vitals',
+    'physicalExam',
+    'diagnoses',
+    'medications',
+    'metrics',
+    'imagingResults',
+    'vaccinations',
+    'hospitalization',
+    'recommendations',
+    'advice',
+    'nextFollowUp',
+    'expectedResultDate',
+    'expectedResultDescription',
+    'notes',
+    'patientName',
+    'patientBirthDate',
+    'patientGender',
+    'extractedData',
+    'needsReview',
+    'reviewNote',
+  ];
+  for (const field of clinicalFields) {
+    const value = event[field];
+    if (value === undefined || value === null || value === '') continue;
+    const sanitized = sanitizeAssistantValue(value);
+    if (sanitized !== undefined) result[field] = sanitized;
+  }
+
+  const serialize = () => JSON.stringify(result);
+  const lowPriorityFields: Array<keyof HealthEvent> = [
+    'reviewNote',
+    'notes',
+    'extractedData',
+    'imagingResults',
+    'hospitalization',
+    'physicalExam',
+    'vaccinations',
+    'labMetadata',
+    'patientInfo',
+    'recommendations',
+    'advice',
+    'expectedResultDescription',
+  ];
+  for (const field of lowPriorityFields) {
+    if (serialize().length <= maxCharacters) break;
+    delete result[field];
+  }
+  for (const field of ['metrics', 'medications', 'diagnoses'] as const) {
+    if (serialize().length <= maxCharacters) break;
+    const items = result[field];
+    if (!Array.isArray(items)) continue;
+    while (items.length > 1 && serialize().length > maxCharacters) items.pop();
+  }
+  if (serialize().length > maxCharacters) {
+    for (const field of ['title', 'sourceFileName', 'sourceFileId'] as const) {
+      if (typeof result[field] === 'string') result[field] = result[field].slice(0, 80);
+      if (serialize().length <= maxCharacters) break;
+    }
+  }
+  return result;
+}
+
+function queryMatchesText(tokens: string[], value: unknown): boolean {
+  const normalized = normalizeVietnamese(String(value || ''));
+  return tokens.some((token) => normalized.includes(token));
+}
+
+function summarizeHealthEventForVoice(event: HealthEvent, question: string): Record<string, unknown> {
+  const tokens = queryTokens(question);
+  const normalizedQuestion = normalizeVietnamese(question);
+  const metricMatches = (event.metrics || []).filter((metric) =>
+    queryMatchesText(tokens, `${metric.name} ${metric.standardKey || ''} ${metric.category || ''}`),
+  );
+  const genericMetricTokens = new Set([
+    'bat', 'thuong', 'dang', 'chu', 'y', 'gan', 'day', 'moi', 'nhat',
+    'chi', 'so', 'xet', 'nghiem', 'ket', 'qua', 'nao',
+  ]);
+  const isGenericMetricQuery =
+    /(?:chi so|xet nghiem|ket qua)/.test(normalizedQuestion) &&
+    tokens.every((token) => genericMetricTokens.has(token));
+  const metrics = (metricMatches.length > 0
+    ? metricMatches
+    : isGenericMetricQuery
+      ? (event.metrics || []).filter((metric) =>
+          metric.needsAttention ||
+          (metric.status !== 'normal' && metric.status !== 'optimal'),
+        )
+      : []
+  ).slice(0, 5);
+  const diagnosisMatches = (event.diagnoses || []).filter((diagnosis) =>
+    queryMatchesText(tokens, diagnosis),
+  );
+  const diagnoses = (diagnosisMatches.length > 0 ? diagnosisMatches : event.diagnoses || []).slice(0, 4);
+  const medicationTopic = /(?:thuoc|don|lieu|uong|phac do)/.test(normalizeVietnamese(question));
+  const medicationMatches = medicationTopic
+    ? (event.medications || []).filter((medication) =>
+        queryMatchesText(tokens, `${medication.name} ${medication.dosage || ''}`),
+      )
+    : [];
+  const medications = (medicationMatches.length > 0
+    ? medicationMatches
+    : medicationTopic ? event.medications || [] : []
+  ).slice(0, 4);
+
+  return {
+    ...(event.title ? { title: event.title.slice(0, 120) } : {}),
+    ...(event.documentIssuedDate || event.date
+      ? { date: (event.documentIssuedDate || event.date).slice(0, 40) }
+      : {}),
+    ...(event.sourceFileName ? { sourceFileName: event.sourceFileName.slice(0, 160) } : {}),
+    ...(diagnoses.length > 0 ? { diagnoses: diagnoses.map((item) => item.slice(0, 140)) } : {}),
+    ...(metrics.length > 0
+      ? {
+          metrics: metrics.map((metric) => ({
+            name: metric.name.slice(0, 100),
+            value: typeof metric.value === 'string' ? metric.value.slice(0, 100) : metric.value,
+            ...(metric.unit ? { unit: metric.unit.slice(0, 40) } : {}),
+            ...(event.documentIssuedDate || event.date
+              ? { date: (event.documentIssuedDate || event.date).slice(0, 40) }
+              : {}),
+            ...(metric.status ? { status: metric.status.slice(0, 60) } : {}),
+            ...(metric.refRange ? { referenceRange: metric.refRange.slice(0, 80) } : {}),
+          })),
+        }
+      : {}),
+    ...(medications.length > 0
+      ? {
+          medications: medications.map((medication) => ({
+            name: medication.name.slice(0, 100),
+            ...(medication.dosage ? { dosage: medication.dosage.slice(0, 80) } : {}),
+            ...(medication.frequency ? { frequency: medication.frequency.slice(0, 80) } : {}),
+            ...(medication.timing ? { timing: medication.timing.slice(0, 80) } : {}),
+          })),
+        }
+      : {}),
+    ...(event.nextFollowUp ? { nextFollowUp: event.nextFollowUp.slice(0, 60) } : {}),
+    ...(event.advice && /(?:dan do|loi khuyen|can lam gi|nen lam gi|tai kham)/.test(normalizeVietnamese(question))
+      ? { advice: event.advice.replace(/\s+/g, ' ').slice(0, 240) }
+      : {}),
+  };
+}
+
+export function retrieveAssistantMatchedEvents(
+  question: string,
+  entries: readonly HealthAssistantProfileInput[],
+  mode: HealthAssistantRetrievalMode,
+): Array<Record<string, unknown>> {
+  const maxEvents = mode === 'voice' ? 3 : 4;
+  return retrieveRelevantHealthEvents(question, entries, maxEvents).map(({ event }) =>
+    mode === 'voice'
+      ? summarizeHealthEventForVoice(event, question)
+      : sanitizeHealthEventForAssistant(event),
+  );
+}
+
 export function retrieveHealthAssistantEvidence(
   question: string,
   entries: readonly HealthAssistantProfileInput[],
   limit = MAX_EVIDENCE_RESULTS,
+  maxExcerptLength = MAX_EXCERPT_LENGTH,
 ): HealthAssistantEvidence[] {
   const tokens = queryTokens(question);
   if (tokens.length === 0 || entries.length === 0 || limit <= 0) return [];
@@ -282,7 +538,7 @@ export function retrieveHealthAssistantEvidence(
         ...(document.eventTitle ? { eventTitle: document.eventTitle } : {}),
         ...(document.date ? { date: document.date } : {}),
         ...(document.field ? { field: document.field } : {}),
-        excerpt: document.text,
+        excerpt: document.text.slice(0, Math.max(80, maxExcerptLength)),
         ...(document.completeness ? { completeness: document.completeness } : {}),
       });
       if (results.length >= limit) return results;
@@ -291,74 +547,138 @@ export function retrieveHealthAssistantEvidence(
   return results;
 }
 
+export function retrieveRelevantHealthEvents(
+  question: string,
+  entries: readonly HealthAssistantProfileInput[],
+  limit = 6,
+): RelevantHealthEvent[] {
+  const tokens = queryTokens(question);
+  if (tokens.length === 0 || entries.length === 0 || limit <= 0) return [];
+
+  const entryByMemberId = new Map(entries.map((entry) => [entry.member.id, entry]));
+  const scores = new Map<string, { memberId: string; eventId: string; score: number }>();
+  for (const document of buildSearchDocuments(entries)) {
+    if (!document.eventId || document.sourceType !== 'profile') continue;
+    const score = scoreDocument(document, normalizeVietnamese(question).trim(), tokens);
+    if (score <= 0) continue;
+    const key = `${document.memberId}\u0000${document.eventId}`;
+    const current = scores.get(key);
+    if (current) current.score = Math.max(current.score, score);
+    else scores.set(key, { memberId: document.memberId, eventId: document.eventId, score });
+  }
+
+  return [...scores.values()]
+    .map(({ memberId, eventId, score }) => {
+      const entry = entryByMemberId.get(memberId);
+      const event = entry?.profile.timeline.find((item) => item.id === eventId);
+      return entry && event ? { member: entry.member, event, score } : undefined;
+    })
+    .filter((item): item is RelevantHealthEvent => Boolean(item))
+    .sort((left, right) =>
+      right.score - left.score ||
+      (Date.parse(right.event.documentIssuedDate || right.event.date || right.event.recordedAt) || 0) -
+        (Date.parse(left.event.documentIssuedDate || left.event.date || left.event.recordedAt) || 0),
+    )
+    .slice(0, limit);
+}
+
 export function findRelevantUnindexedHealthSources(
   question: string,
   entries: readonly HealthAssistantProfileInput[],
   limit = 3,
+  includeAllLinkedSources = false,
 ): UnindexedHealthSource[] {
   const tokens = queryTokens(question);
-  if (tokens.length === 0) return [];
-  const candidates: Array<UnindexedHealthSource & { score: number }> = [];
+  if (tokens.length === 0 || limit <= 0) return [];
+  const relevantEvents = retrieveRelevantHealthEvents(question, entries, Math.max(12, limit * 4));
+  const eventScores = new Map(
+    relevantEvents.map(({ member, event, score }) => [`${member.id}\u0000${event.id}`, score]),
+  );
+  const candidates = new Map<string, UnindexedHealthSource & { score: number }>();
+  const filenameTokens = tokens.filter((token) => !['da', 'day'].includes(token));
 
   for (const { member, profile } of entries) {
-    const perMember: Array<UnindexedHealthSource & { score: number }> = [];
-    const knownSourceIds = new Set((profile.sources || []).map((source) => source.driveFileId));
+    const knownSourceIds = new Set(
+      (profile.sources || []).flatMap((source) => [
+        source.driveFileId,
+        ...(source.sourceContributions || [])
+          .map((contribution) => contribution.sourceDriveFileId)
+          .filter((id): id is string => Boolean(id)),
+      ]),
+    );
+    const considerSource = (source: HealthSource) => {
+      if (source.contentIndexComplete && source.contentIndexPages?.length) return;
+      const linkedEvents = eventsForSource(profile, source);
+      const linkedEventScores = linkedEvents
+        .map((event) => eventScores.get(`${member.id}\u0000${event.id}`) || 0)
+        .filter((score) => score > 0);
+      const sourceFileNames = [
+        source.fileName,
+        ...(source.sourceContributions || []).map((contribution) => contribution.fileName),
+      ];
+      const normalizedFileNames = sourceFileNames.map(normalizeVietnamese);
+      const fileNameMatches = filenameTokens.filter((token) =>
+        normalizedFileNames.some((fileName) => fileName.includes(token)),
+      ).length;
+      const indexedSourceDates = [
+        source.digitizedAt,
+        source.uploadedAt,
+        ...(source.sourceContributions || []).map((contribution) => contribution.uploadedAt),
+        ...(source.sourceContributions || []).map((contribution) => contribution.ocrCompletedAt),
+      ].filter((date): date is string => Boolean(date));
+      const fileDateMatches = tokens.filter((token) =>
+        normalizeVietnamese(indexedSourceDates.join(' ')).includes(token),
+      ).length;
+      const minimumDirectFilenameMatches = Math.min(2, filenameTokens.length);
+
+      if (
+        (linkedEventScores.length === 0 && fileNameMatches < minimumDirectFilenameMatches) ||
+        (linkedEventScores.length > 0 && fileNameMatches < minimumDirectFilenameMatches &&
+          !includeAllLinkedSources)
+      ) {
+        return;
+      }
+
+      const key = `${member.id}\u0000${source.driveFileId}`;
+      const score =
+        Math.max(0, ...linkedEventScores) +
+        fileNameMatches * 8 +
+        fileDateMatches * 5;
+      const existing = candidates.get(key);
+      if (!existing || score > existing.score) {
+        candidates.set(key, { member, source, score });
+      }
+    };
+
     for (const source of profile.sources || []) {
-      if (source.contentIndexComplete && source.contentIndexPages?.length) continue;
-      const event = eventForSource(profile, source);
-      const metadata = normalizeVietnamese(
-        [
-          source.fileName,
-          event?.title,
-          event?.date,
-          event?.sourceFileName,
-          ...(event?.diagnoses || []),
-          ...(event?.recommendations || []),
-        ].filter(Boolean).join(' '),
-      );
-      const matchedTokens = tokens.filter((token) => metadata.includes(token));
-      if (matchedTokens.length === 0) continue;
-      perMember.push({
-        member,
-        source,
-        score: matchedTokens.length * 4 + matchedTokens.length / tokens.length * 8,
-      });
+      considerSource(source);
     }
+
     for (const event of profile.timeline || []) {
-      for (const attachedSource of event.additionalSources || []) {
-        if (knownSourceIds.has(attachedSource.driveFileId)) continue;
+      const eventSources = [
+        { driveFileId: event.sourceFileId, fileName: event.sourceFileName },
+        ...(event.additionalSources || []),
+      ];
+      for (const attachedSource of eventSources) {
+        if (!attachedSource.driveFileId || knownSourceIds.has(attachedSource.driveFileId)) continue;
         knownSourceIds.add(attachedSource.driveFileId);
-        const metadata = normalizeVietnamese(
-          [
-            attachedSource.fileName,
-            event.title,
-            event.date,
-            event.sourceFileName,
-            ...(event.diagnoses || []),
-            ...(event.recommendations || []),
-          ].filter(Boolean).join(' '),
-        );
-        const matchedTokens = tokens.filter((token) => metadata.includes(token));
-        if (matchedTokens.length === 0) continue;
         const fileName = attachedSource.fileName || 'Tài liệu y tế';
-        perMember.push({
-          member,
-          source: {
-            driveFileId: attachedSource.driveFileId,
-            fileName,
-            mimeType: /\.pdf$/i.test(fileName)
-              ? 'application/pdf'
-              : /\.(?:jpe?g|png|webp)$/i.test(fileName)
-                ? 'image/jpeg'
-                : 'application/octet-stream',
-            uploadedAt: event.date || profile.updatedAt,
-            status: 'pending',
-          },
-          score: matchedTokens.length * 4 + matchedTokens.length / tokens.length * 8,
+        considerSource({
+          driveFileId: attachedSource.driveFileId,
+          fileName,
+          mimeType: /\.pdf$/i.test(fileName)
+            ? 'application/pdf'
+            : /\.(?:jpe?g|png|webp)$/i.test(fileName)
+              ? 'image/jpeg'
+              : 'application/octet-stream',
+          uploadedAt: event.documentIssuedDate || event.date || profile.updatedAt,
+          status: 'pending',
         });
       }
     }
-    candidates.push(...perMember);
   }
-  return candidates.sort((a, b) => b.score - a.score).slice(0, limit);
+  return [...candidates.values()]
+    .sort((a, b) => b.score - a.score)
+    .slice(0, limit)
+    .map(({ member, source }) => ({ member, source }));
 }

@@ -43,6 +43,26 @@ export async function removeAuthSecureItem(key: string): Promise<void> {
   await SecureStoragePlugin.remove({ key });
 }
 
+export async function setSecureStorageItem(key: string, value: string): Promise<void> {
+  await setAuthSecureItem(key, value);
+}
+
+export async function getSecureStorageItem(key: string): Promise<string | null> {
+  if (!isNative) return sessionStorage.getItem(key);
+  try {
+    const result = await SecureStoragePlugin.get({ key });
+    return result?.value || null;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error || '');
+    if (/not found|does not exist|no value|missing key/i.test(message)) return null;
+    throw new Error(`Không thể đọc dữ liệu bảo mật "${key}".`, { cause: error });
+  }
+}
+
+export async function removeSecureStorageItem(key: string): Promise<void> {
+  await removeAuthSecureItem(key);
+}
+
 /**
  * Remove a legacy stored key-value pair during startup cleanup.
  */

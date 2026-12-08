@@ -321,6 +321,62 @@ export function normalizeHealthAssistantHistory(value: unknown): HealthAssistant
     .slice(-MAX_HISTORY_MESSAGES);
 }
 
+export function compactHealthAssistantHistory(
+  value: unknown,
+  options: { maxMessages?: number; maxMessageLength?: number } = {},
+): HealthAssistantHistoryMessage[] {
+  const maxMessages = Math.max(2, Math.min(10, options.maxMessages ?? MAX_HISTORY_MESSAGES));
+  const maxMessageLength = Math.max(80, Math.min(MAX_HISTORY_MESSAGE_LENGTH, options.maxMessageLength ?? MAX_HISTORY_MESSAGE_LENGTH));
+  if (!Array.isArray(value)) return [];
+
+  const messages = value.flatMap((item): HealthAssistantHistoryMessage[] => {
+    if (!isRecord(item) || (item.role !== 'user' && item.role !== 'assistant')) return [];
+    if (typeof item.text !== 'string' || !item.text.trim()) return [];
+    const text = item.role === 'assistant'
+      ? sanitizeAssistantResponseText(item.text)
+      : item.text;
+    return text.trim() ? [{ role: item.role, text: text.trim() }] : [];
+  });
+  if (messages.length <= maxMessages) {
+    return messages.map((message) => ({
+      ...message,
+      text: message.text.slice(0, maxMessageLength),
+    }));
+  }
+
+  const recentCount = maxMessages - 1;
+  const olderMessages = messages.slice(0, -recentCount);
+  const fragments: string[] = [];
+  const summaryPrefix = 'Tóm tắt các lượt trao đổi cũ (không thay thế dữ kiện hồ sơ):';
+  let summaryLength = summaryPrefix.length;
+  for (const message of olderMessages.slice(-12)) {
+    const label = message.role === 'user' ? 'Người dùng' : 'Trợ lý';
+    const compactText = message.text
+      .replace(/[`*_#>\[\]()]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const fragment = `${label}: ${compactText.slice(0, 180)}`;
+    const separator = fragments.length > 0 ? ' | ' : ' ';
+    const remaining = maxMessageLength - summaryLength - separator.length;
+    if (remaining <= 24) break;
+    const boundedFragment = fragment.slice(0, remaining);
+    fragments.push(boundedFragment);
+    summaryLength += separator.length + boundedFragment.length;
+  }
+
+  const summary: HealthAssistantHistoryMessage = {
+    role: 'assistant',
+    text: `${summaryPrefix}${fragments.length > 0 ? ` ${fragments.join(' | ')}` : ''}`,
+  };
+  return [
+    summary,
+    ...messages.slice(-recentCount).map((message) => ({
+      ...message,
+      text: message.text.slice(0, maxMessageLength),
+    })),
+  ];
+}
+
 export function isPersonalHealthHistoryQuery(
   question: string,
   extraMemberNames: string[] = [],
@@ -358,6 +414,8 @@ export function isPersonalHealthHistoryQuery(
     /da duoc ke/,
     /(?:toi|minh)\s+dang\s+uong/,
     /ket qua xet nghiem/,
+    /ket qua.{0,30}(?:sinh thiet|mo benh hoc|giai phau benh)/,
+    /(?:sinh thiet|mo benh hoc|giai phau benh).{0,30}(?:cua toi|cua minh|ho so)/,
     /ket qua kham/,
     /tai lieu goc/,
     /file goc/,
@@ -546,6 +604,18 @@ export function createMedicalSearchQuery(
   }
 
   return sanitizedCurrent.slice(0, 400);
+}
+
+export function isExplicitOriginalDocumentRequest(question: string): boolean {
+  if (!question?.trim()) return false;
+  const normalized = normalizeVietnamese(question);
+  const mentionsSource =
+    /(?:tai lieu|file|tep|pdf|ban goc|ban scan|van ban|phieu)/.test(normalized);
+  const asksToReadSource =
+    /(?:doc|xem|trich|noi dung|noi gi|ket luan|ghi|phan tich|kiem tra|tim|tra cuu|ben trong)/.test(
+      normalized,
+    );
+  return mentionsSource && asksToReadSource;
 }
 
 function matchesApprovedMedicalDomain(candidateHostOrTitle: string): boolean {

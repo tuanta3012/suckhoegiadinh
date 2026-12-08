@@ -874,14 +874,21 @@ function buildCompactAssistantHealthProfile(profile: unknown) {
   const assistantOverview = isRecord(profileRecord.assistantOverview)
     ? profileRecord.assistantOverview
     : undefined;
+  const currentHealthSnapshot = isRecord(profileRecord.currentHealthSnapshot)
+    ? profileRecord.currentHealthSnapshot
+    : undefined;
   const assistantRetrievedEvidence = Array.isArray(profileRecord.assistantRetrievedEvidence)
     ? profileRecord.assistantRetrievedEvidence
+    : [];
+  const assistantMatchedEvents = Array.isArray(profileRecord.assistantMatchedEvents)
+    ? profileRecord.assistantMatchedEvents.filter(isRecord)
     : [];
   const assistantDocumentReadNotices = Array.isArray(profileRecord.assistantDocumentReadNotices)
     ? profileRecord.assistantDocumentReadNotices
     : [];
 
   return {
+    ...(currentHealthSnapshot ? { currentHealthSnapshot } : {}),
     ...(bloodType ? { bloodType } : {}),
     ...(isRecord(profileRecord.medicalHistory) ? { medicalHistory: profileRecord.medicalHistory } : {}),
     latestDiagnoses,
@@ -891,8 +898,9 @@ function buildCompactAssistantHealthProfile(profile: unknown) {
     recentTimeline: timeline,
     ...(olderTimelineHighlights.length > 0 ? { olderTimelineHighlights } : {}),
     assistantEvidenceGuidance:
-      'Với câu hỏi cá nhân, ưu tiên assistantRetrievedEvidence. Khi người dùng yêu cầu tìm/đọc tài liệu gốc hoặc hỏi các tài liệu gắn với một sự kiện, rà soát các evidence khớp tên tài liệu và sự kiện, trả lời riêng theo từng tài liệu liên quan; không nói là không tìm thấy nếu evidence đã có nội dung phù hợp. Nêu ngắn gọn tên tài liệu/ngày. Không tự kết luận từ đoạn OCR bị đánh dấu partial; nếu nguồn không đọc được, chỉ nói rõ giới hạn đó khi cần. Trả lời thẳng câu hỏi, không chào hỏi hay thêm cảnh báo chung dài dòng.',
+      'Với câu hỏi về hồ sơ cá nhân, dùng currentHealthSnapshot làm phần tóm tắt trạng thái hiện tại; khi cần chi tiết, ưu tiên các bản ghi JSON đầy đủ, đã giới hạn kích thước, trong assistantMatchedEvents. Dùng assistantRetrievedEvidence để tìm/chứng thực chi tiết, không để đoạn trích lấn át JSON phù hợp. Giữ sourceFileName, ngày tài liệu và liên kết nguồn để kiểm chứng; không đọc ID kỹ thuật thành câu trả lời. Chỉ đọc/OCR lại tài liệu gốc khi người dùng yêu cầu rõ việc đọc, xem hoặc trích nội dung tài liệu và chỉ trong phạm vi sự kiện, thời gian, bệnh hoặc tên tệp khớp với chỉ mục JSON. Khi có nhiều tài liệu được yêu cầu, trả lời riêng từng tài liệu và nêu tên/ngày. Không tự kết luận từ đoạn OCR bị đánh dấu partial; nếu nguồn không đọc được, chỉ nói rõ giới hạn đó khi cần. Trả lời thẳng câu hỏi, không chào hỏi hay thêm cảnh báo chung dài dòng.',
     ...(assistantOverview ? { assistantOverview } : {}),
+    ...(assistantMatchedEvents.length > 0 ? { assistantMatchedEvents } : {}),
     ...(assistantRetrievedEvidence.length > 0 ? { assistantRetrievedEvidence } : {}),
     ...(assistantDocumentReadNotices.length > 0
       ? {

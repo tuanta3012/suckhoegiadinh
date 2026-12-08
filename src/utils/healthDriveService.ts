@@ -2111,7 +2111,7 @@ export async function downloadDriveFile(fileId: string, signal?: AbortSignal): P
 export async function loadSharedAiResources(folderId?: string | null): Promise<SharedAiResources> {
   if (!folderId || folderId === 'local_offline_workspace') {
     return {
-      keys: getLocalSavedGeminiKeys(),
+      keys: await getLocalSavedGeminiKeys(),
       analysisModel: getPreferredAnalysisModel(),
     };
   }
@@ -2119,7 +2119,7 @@ export async function loadSharedAiResources(folderId?: string | null): Promise<S
     const files = await listFiles(folderId, AI_RESOURCES_FILE_NAME, JSON_MIME);
     if (files.length === 0) {
       // Nếu chưa có file trên Drive nhưng local đã có key lưu tạm, tự động tải lên Drive
-      const localKeys = getLocalSavedGeminiKeys();
+      const localKeys = await getLocalSavedGeminiKeys();
       const localModel = getPreferredAnalysisModel();
       if (localKeys.length > 0) {
         try {
@@ -2156,7 +2156,7 @@ export async function loadSharedAiResources(folderId?: string | null): Promise<S
         ? normalizeAnalysisModelId(parsed.analysisModel)
         : undefined;
     // Lưu vào local cache để dùng khi offline
-    saveLocalGeminiKeys(driveKeys);
+    await saveLocalGeminiKeys(driveKeys);
     if (driveAnalysisModel) {
       setPreferredAnalysisModel(driveAnalysisModel);
     }
@@ -2166,7 +2166,7 @@ export async function loadSharedAiResources(folderId?: string | null): Promise<S
     };
   } catch (error) {
     // Nếu có lỗi mạng hoặc chưa truy cập được Drive, fallback sang key lưu tạm ở local
-    const localKeys = getLocalSavedGeminiKeys();
+    const localKeys = await getLocalSavedGeminiKeys();
     if (localKeys.length > 0) {
       return { keys: localKeys, analysisModel: getPreferredAnalysisModel() };
     }
@@ -2182,7 +2182,7 @@ export async function saveSharedAiResources(
   const cleanKeys = Array.from(new Set(keys.map((k) => k.trim()).filter(Boolean)));
   const resolvedModel = normalizeAnalysisModelId(analysisModel) || getPreferredAnalysisModel();
   // Luôn luôn lưu vào local cache trước
-  saveLocalGeminiKeys(cleanKeys);
+  await saveLocalGeminiKeys(cleanKeys);
   setPreferredAnalysisModel(resolvedModel);
 
   if (!folderId || folderId === 'local_offline_workspace') {

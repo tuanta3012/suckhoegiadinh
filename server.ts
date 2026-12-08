@@ -60,6 +60,7 @@ import {
   GEMINI_LIVE_VOICE_MODEL,
   HEALTH_VOICE_TOOL_DECLARATIONS,
 } from './src/utils/healthVoiceAssistant.ts';
+import { resolveFirebaseRequestIdentity } from './src/utils/serverGeminiAuth.ts';
 
 const isProd = process.env.NODE_ENV === 'production';
 
@@ -315,20 +316,24 @@ async function startServer() {
       endpoint: req.path,
     }, undefined, 'server');
 
-    const authorization = req.header('Authorization') || '';
-    const match = authorization.match(/^Bearer\s+(\S+)$/i);
-    let uid = req.ip || 'guest-session';
-
-    if (match) {
-      try {
-        const verifiedUid = await verifyFirebaseIdToken(match[1]);
-        if (verifiedUid) {
-          uid = verifiedUid;
-        }
-      } catch (error) {
-        console.warn('[Gemini Auth] Firebase verification fallback to IP session:', error);
-      }
+    const identity = await resolveFirebaseRequestIdentity(
+      req.header('Authorization') || '',
+      verifyFirebaseIdToken,
+    );
+    if ('error' in identity) {
+      digitizationLogger.log('warn', 'api_http_unauthorized', 'Yêu cầu Gemini bị từ chối do không xác thực được Firebase.', {
+        requestId,
+        endpoint: req.path,
+        reason: identity.error,
+      }, Date.now() - requestStartedAt, 'server');
+      res.status(401).json({
+        error: identity.error === 'missing'
+          ? 'Cần đăng nhập để truy cập dịch vụ AI.'
+          : 'Phiên đăng nhập không hợp lệ hoặc đã hết hạn. Vui lòng đăng nhập lại.',
+      });
+      return;
     }
+    const uid = identity.uid;
 
     const admissionAbort = new AbortController();
     const abortQueuedRequest = () => admissionAbort.abort(new Error('Client disconnected.'));
@@ -993,7 +998,7 @@ async function startServer() {
 
       const sessionToken = randomUUID();
       pendingLiveVoiceSessions.set(sessionToken, {
-        uid: (res.locals.firebaseUid as string | undefined) || req.ip || 'guest-session',
+        uid: res.locals.firebaseUid as string,
         keys,
         memberName,
         extraMemberNames: familyContexts.map((ctx) => ctx.memberName),

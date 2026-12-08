@@ -4,6 +4,14 @@ import { Capacitor } from '@capacitor/core';
 const { generateContentMock } = vi.hoisted(() => ({
   generateContentMock: vi.fn(),
 }));
+const secureItems = new Map<string, string>();
+
+vi.mock('./secureStorage', () => ({
+  getSecureStorageItem: vi.fn(async (key: string) => secureItems.get(key) || null),
+  setSecureStorageItem: vi.fn(async (key: string, value: string) => {
+    secureItems.set(key, value);
+  }),
+}));
 
 vi.mock('@google/genai', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@google/genai')>();
@@ -28,6 +36,7 @@ vi.mock('./googleDriveService', () => ({
 
 import {
   getPreferredAnalysisModel,
+  getLocalSavedGeminiKeys,
   getSharedGeminiKeys,
   getSharedGeminiKeysForRequest,
   parseGeminiKeyInput,
@@ -42,8 +51,9 @@ import { formatAnalysisModelShortLabel } from './geminiModels';
 describe('shared Gemini resources', () => {
   const originalFetch = globalThis.fetch;
 
-  beforeEach(() => {
-    setSharedGeminiKeys([]);
+  beforeEach(async () => {
+    secureItems.clear();
+    await setSharedGeminiKeys([]);
     generateContentMock.mockReset();
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(false);
   });
@@ -51,6 +61,7 @@ describe('shared Gemini resources', () => {
   afterEach(() => {
     globalThis.fetch = originalFetch;
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
     vi.unstubAllEnvs();
   });
 
@@ -61,9 +72,9 @@ describe('shared Gemini resources', () => {
     ]);
   });
 
-  it('keeps the active key list in memory without exposing the internal array', () => {
+  it('keeps the active key list in memory without exposing the internal array', async () => {
     const keys = ['key-one', 'key-two'];
-    setSharedGeminiKeys(keys);
+    await setSharedGeminiKeys(keys);
     keys.push('external-mutation');
 
     const loaded = getSharedGeminiKeys();
@@ -77,6 +88,21 @@ describe('shared Gemini resources', () => {
     trackSharedGeminiKeysLoad(loading);
 
     await expect(getSharedGeminiKeysForRequest()).resolves.toEqual(['drive-key']);
+  });
+
+  it('migrates legacy plaintext Gemini keys into Secure Storage and removes the localStorage copy', async () => {
+    const values = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => values.set(key, value),
+      removeItem: (key: string) => values.delete(key),
+    });
+    secureItems.clear();
+    values.set('health_local_ai_resources_keys_v1', JSON.stringify(['key-one', 'key-two']));
+
+    await expect(getLocalSavedGeminiKeys()).resolves.toEqual(['key-one', 'key-two']);
+    expect(secureItems.get('health_local_ai_resources_keys_v1')).toBe('["key-one","key-two"]');
+    expect(values.has('health_local_ai_resources_keys_v1')).toBe(false);
   });
 
   it('validates API keys through the server proxy on Web', async () => {

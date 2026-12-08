@@ -2,7 +2,10 @@ import { describe, expect, it } from 'vitest';
 import type { FamilyMember, HealthProfile } from '../types';
 import {
   findRelevantUnindexedHealthSources,
+  retrieveAssistantMatchedEvents,
   retrieveHealthAssistantEvidence,
+  retrieveRelevantHealthEvents,
+  sanitizeHealthEventForAssistant,
 } from './healthAssistantRetrieval';
 import { createHealthProfile } from './healthProfile';
 
@@ -12,6 +15,93 @@ function makeProfile(id: string, name: string): { member: FamilyMember; profile:
 }
 
 describe('healthAssistantRetrieval', () => {
+  it('bounds large matched events while retaining source references for chat verification', () => {
+    const event = {
+      id: 'event-1',
+      sourceFileId: 'drive-source-id',
+      sourceFileName: 'ket-qua-xet-nghiem.pdf',
+      additionalSources: [{ driveFileId: 'additional-source-id', fileName: 'phu-luc.pdf' }],
+      type: 'test_result' as const,
+      title: 'Kết quả Ferritin',
+      date: '2026-11-27',
+      documentIssuedDate: '2026-11-28',
+      diagnoses: ['Thiếu sắt'],
+      medications: [],
+      metrics: [{ name: 'Ferritin', value: 8, unit: 'ng/mL', refRange: '15–150 ng/mL', status: 'warning_low' as const }],
+      notes: 'Ghi chú dài '.repeat(2_000),
+      extractedData: Object.fromEntries(
+        Array.from({ length: 60 }, (_, index) => [`field_${index}`, 'Chi tiết xét nghiệm '.repeat(80)]),
+      ),
+      recordedAt: '2026-11-28T08:00:00.000Z',
+    };
+
+    const sanitized = sanitizeHealthEventForAssistant(event);
+    const serialized = JSON.stringify(sanitized);
+
+    expect(serialized.length).toBeLessThanOrEqual(5_500);
+    expect(sanitized).toMatchObject({
+      sourceFileId: 'drive-source-id',
+      sourceFileName: 'ket-qua-xet-nghiem.pdf',
+      additionalSources: [{ driveFileId: 'additional-source-id', fileName: 'phu-luc.pdf' }],
+      documentIssuedDate: '2026-11-28',
+    });
+  });
+
+  it('selects only topic-relevant measurements for voice lookup', () => {
+    const entry = makeProfile('m1', 'Vũ Thị Tú Anh');
+    entry.profile.timeline = [{
+      id: 'event-1',
+      sourceFileId: 'source-1',
+      sourceFileName: 'ket-qua-xet-nghiem.pdf',
+      type: 'test_result',
+      title: 'Kết quả xét nghiệm',
+      date: '2026-11-27',
+      diagnoses: [],
+      medications: [],
+      metrics: [
+        { name: 'Ferritin', value: 8, unit: 'ng/mL', status: 'warning_low' },
+        { name: 'Glucose', value: 5.2, unit: 'mmol/L', status: 'normal' },
+      ],
+      recordedAt: '2026-11-27T08:00:00.000Z',
+    }];
+
+    const voiceDetails = retrieveAssistantMatchedEvents('Ferritin bao nhiêu?', [entry], 'voice');
+    const chatDetails = retrieveAssistantMatchedEvents('Ferritin bao nhiêu?', [entry], 'chat');
+
+    expect(voiceDetails[0].metrics).toEqual([
+      expect.objectContaining({ name: 'Ferritin', value: 8, unit: 'ng/mL' }),
+    ]);
+    expect(JSON.stringify(voiceDetails)).not.toContain('Glucose');
+    expect(chatDetails[0]).toMatchObject({
+      sourceFileId: 'source-1',
+      sourceFileName: 'ket-qua-xet-nghiem.pdf',
+      metrics: expect.arrayContaining([expect.objectContaining({ name: 'Glucose' })]),
+    });
+  });
+
+  it('does not substitute unrelated abnormal measurements for a missing voice topic', () => {
+    const entry = makeProfile('m1', 'Vũ Thị Tú Anh');
+    entry.profile.timeline = [{
+      id: 'event-1',
+      sourceFileId: 'source-1',
+      sourceFileName: 'vitamin-d.pdf',
+      type: 'test_result',
+      title: 'Kết quả Vitamin D',
+      date: '2026-11-27',
+      diagnoses: [],
+      medications: [],
+      metrics: [
+        { name: 'Ferritin', value: 8, unit: 'ng/mL', status: 'warning_low' },
+        { name: 'Huyết áp', value: '160/100', unit: 'mmHg', status: 'warning_high' },
+      ],
+      recordedAt: '2026-11-27T08:00:00.000Z',
+    }];
+
+    const details = retrieveAssistantMatchedEvents('Vitamin D bao nhiêu?', [entry], 'voice');
+    expect(details).toHaveLength(1);
+    expect(details[0]).not.toHaveProperty('metrics');
+  });
+
   it('finds details in older event fields and arbitrary nested JSON values', () => {
     const entry = makeProfile('m1', 'Vũ Thị Tú Anh');
     entry.profile.timeline = [{
@@ -41,6 +131,43 @@ describe('healthAssistantRetrieval', () => {
 
     expect(evidence.some((item) => item.excerpt.includes('nghịch sản độ thấp'))).toBe(true);
     expect(evidence.some((item) => item.excerpt.includes('phát ban sau liều đầu tiên'))).toBe(true);
+  });
+
+  it('returns the complete older JSON event selected by indexed field matches', () => {
+    const entry = makeProfile('m1', 'Vũ Thị Tú Anh');
+    entry.profile.timeline = [{
+      id: 'old-event',
+      sourceFileId: 'old-file',
+      sourceFileName: 'ket-qua-mo-benh-hoc.pdf',
+      type: 'test_result',
+      title: 'Kết quả mô bệnh học',
+      date: '2024-01-03',
+      diagnoses: [],
+      medications: [],
+      metrics: [],
+      extractedData: {
+        'Kết luận giải phẫu bệnh': 'U tuyến ống, nghịch sản độ thấp.',
+        detail: { margin: 'Diện cắt chân không còn tổn thương.' },
+      },
+      notes: 'Theo dõi định kỳ.',
+      recordedAt: '2024-01-03T08:00:00.000Z',
+    }];
+
+    const matches = retrieveRelevantHealthEvents(
+      'Kết luận mô bệnh học nói gì về diện cắt?',
+      [entry],
+    );
+
+    expect(matches).toHaveLength(1);
+    expect(matches[0].event).toMatchObject({
+      title: 'Kết quả mô bệnh học',
+      sourceFileName: 'ket-qua-mo-benh-hoc.pdf',
+      extractedData: {
+        'Kết luận giải phẫu bệnh': 'U tuyến ống, nghịch sản độ thấp.',
+        detail: { margin: 'Diện cắt chân không còn tổn thương.' },
+      },
+      notes: 'Theo dõi định kỳ.',
+    });
   });
 
   it('retrieves OCR pages through event additionalSources and identifies the original document', () => {
@@ -85,6 +212,13 @@ describe('healthAssistantRetrieval', () => {
       completeness: 'complete',
     });
     expect(pathology?.excerpt).toContain('không thấy nghịch sản hoặc ung thư');
+
+    const biopsyEvidence = retrieveHealthAssistantEvidence(
+      'Kết quả sinh thiết có dấu hiệu ung thư không?',
+      [entry],
+    );
+    expect(biopsyEvidence.find((item) => item.sourceType === 'document')?.excerpt)
+      .toContain('không thấy nghịch sản hoặc ung thư');
   });
 
   it('prioritizes every matching original report linked to a named event over more general documents', () => {
@@ -240,5 +374,73 @@ describe('healthAssistantRetrieval', () => {
     );
 
     expect(candidates.map((item) => item.source.driveFileId)).toEqual(['source-1']);
+  });
+
+  it('resolves an unindexed primary event file by its indexed name and date', () => {
+    const entry = makeProfile('m1', 'Vũ Thị Tú Anh');
+    entry.profile.timeline = [{
+      id: 'event-1',
+      sourceFileId: 'primary-pathology-file',
+      sourceFileName: 'ket-qua-mo-benh-hoc-271126.pdf',
+      type: 'test_result',
+      title: 'Kết quả mô bệnh học',
+      date: '2026-11-27',
+      diagnoses: [],
+      medications: [],
+      metrics: [],
+      recordedAt: '2026-11-27T08:00:00.000Z',
+    }];
+    entry.profile.sources = [];
+
+    const candidates = findRelevantUnindexedHealthSources(
+      'Đọc nội dung file kết quả mô bệnh học ngày 27/11/2026.',
+      [entry],
+    );
+
+    expect(candidates.map((item) => item.source)).toEqual([
+      expect.objectContaining({
+        driveFileId: 'primary-pathology-file',
+        fileName: 'ket-qua-mo-benh-hoc-271126.pdf',
+      }),
+    ]);
+  });
+
+  it('uses original contribution filenames and event links to find a merged source', () => {
+    const entry = makeProfile('m1', 'Vũ Thị Tú Anh');
+    entry.profile.timeline = [{
+      id: 'event-1',
+      sourceFileId: 'original-pathology-file',
+      sourceFileName: 'ket-qua-mo-benh-hoc-271126.pdf',
+      type: 'test_result',
+      title: 'Kết quả mô bệnh học',
+      date: '2026-11-27',
+      diagnoses: [],
+      medications: [],
+      metrics: [],
+      recordedAt: '2026-11-27T08:00:00.000Z',
+    }];
+    entry.profile.sources = [{
+      driveFileId: 'merged-file',
+      fileName: 'merged-medical-record.pdf',
+      mimeType: 'application/pdf',
+      uploadedAt: '2026-11-27T08:00:00.000Z',
+      status: 'pending',
+      sourceContributions: [{
+        fileName: 'ket-qua-mo-benh-hoc-271126.pdf',
+        fileHash: 'hash',
+        hashAlgorithm: 'sha256',
+        uploadedAt: '2026-11-27T08:00:00.000Z',
+        disposition: 'included',
+        mergedIntoEventId: 'event-1',
+        sourceDriveFileId: 'original-pathology-file',
+      }],
+    }];
+
+    const candidates = findRelevantUnindexedHealthSources(
+      'Đọc nội dung file kết quả mô bệnh học ngày 27/11/2026.',
+      [entry],
+    );
+
+    expect(candidates.map((item) => item.source.driveFileId)).toEqual(['merged-file']);
   });
 });
