@@ -66,13 +66,12 @@ const sampleProfiles: Record<string, HealthProfile> = {
 };
 
 describe('healthVoiceAssistant', () => {
-  it('uses gemini-4-live, Pegasus northern male voice, and configures all tools as NON_BLOCKING', () => {
+  it('uses gemini-4-live, Pegasus northern male voice, and blocks on personal profile lookups', () => {
     expect(GEMINI_LIVE_VOICE_MODEL).toBe('gemini-4-live');
     expect(DEFAULT_GEMINI_LIVE_VOICE_NAME).toBe('Pegasus');
     expect(HEALTH_VOICE_TOOL_DECLARATIONS.length).toBe(2);
-    for (const declaration of HEALTH_VOICE_TOOL_DECLARATIONS) {
-      expect(declaration.behavior).toBe(Behavior.NON_BLOCKING);
-    }
+    expect(HEALTH_VOICE_TOOL_DECLARATIONS[0].behavior).toBe(Behavior.NON_BLOCKING);
+    expect(HEALTH_VOICE_TOOL_DECLARATIONS[1].behavior).toBe(Behavior.BLOCKING);
   });
 
   it('builds voice system instruction with member profile, cross-member context, detail level, northern male voice, direct response rules, and no technical IDs', () => {
@@ -91,6 +90,8 @@ describe('healthVoiceAssistant', () => {
     expect(instruction).toContain('ĐI THẲNG VÀO NỘI DUNG CÂU TRẢ LỜI');
     expect(instruction).toContain('KHÔNG chào hỏi xã giao');
     expect(instruction).toContain('Mức CÔ ĐỌNG');
+    expect(instruction).toContain('chờ kết quả công cụ rồi mới trả lời');
+    expect(instruction).toContain('Ứng dụng sẽ tự thông báo tiến trình khi tra cứu kéo dài');
     expect(instruction).toContain('Esomeprazol');
     expect(instruction).not.toContain('f25b3622-b83c-4290-85d6-6e07917afb53');
     expect(instruction).not.toContain('evt_bp_999');

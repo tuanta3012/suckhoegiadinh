@@ -51,7 +51,7 @@ export const HEALTH_VOICE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
     name: 'lookupFamilyHealthDetails',
     description:
       'Tìm trên toàn bộ dữ liệu JSON và OCR các tài liệu gốc của thành viên hiện tại hoặc thành viên gia đình được hỏi. Dùng công cụ này khi cần chi tiết hồ sơ, trường JSON ít gặp, kết quả xét nghiệm đầy đủ, tài liệu gắn với sự kiện, hoặc dữ liệu không có trong phần tóm tắt đang nạp.',
-    behavior: Behavior.NON_BLOCKING,
+    behavior: Behavior.BLOCKING,
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -63,7 +63,7 @@ export const HEALTH_VOICE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
         topic: {
           type: Type.STRING,
           description:
-            'Câu hỏi hoặc mô tả cụ thể cần tra cứu trong hồ sơ và OCR tài liệu, ví dụ: kết luận mô bệnh học ngày 2/12, thuốc tiểu đường đang dùng, hoặc huyết áp cao nhất.',
+            'Giữ nguyên đầy đủ câu hỏi của người dùng, gồm tên tài liệu, sự kiện, ngày và chi tiết cần tìm trong JSON/OCR; không rút gọn thành một chủ đề chung.',
         },
       },
       required: ['topic'],
@@ -305,8 +305,8 @@ CHẾ ĐỘ ĐỐI THOẠI GIỌNG NÓI 2 CHIỀU (GEMINI LIVE):
 - PHẠM VI MỞ RỘNG CHO ĐỐI THOẠI GIỌNG NÓI:
   + Giải đáp toàn bộ câu hỏi về hồ sơ thành viên đang xem, hỏi chéo thành viên gia đình, giải thích xét nghiệm, chẩn đoán hình ảnh, đơn thuốc, tiêm chủng, lịch uống thuốc, lịch tái khám và chu kỳ.
   + Hỗ trợ hỏi đáp nối tiếp nhiều lượt: chủ động hỏi lại 1 câu ngắn nếu cần làm rõ triệu chứng, hướng dẫn chuẩn bị danh sách câu hỏi trước khi đi tái khám, giải thích cách uống thuốc/thời điểm dùng/tránh tương tác thực phẩm và tư vấn dinh dưỡng, lối sống, phòng bệnh.
-  + Khi câu hỏi liên quan kiến thức y khoa, thuốc, hoạt chất, liều tham khảo hoặc cần đối chiếu tài liệu: hãy gọi công cụ bất đồng bộ lookupMedicalSources để lấy nguồn y khoa đáng tin cậy (trong lúc chờ có thể trả lời ngắn gọn "Để tôi kiểm tra thêm thông tin y khoa giúp bạn...").
-  + Khi câu hỏi yêu cầu chi tiết cá nhân, kết quả đầy đủ, trường dữ liệu cụ thể, tài liệu gốc, mốc khám cũ hơn hoặc dữ liệu thành viên khác: BẮT BUỘC gọi lookupFamilyHealthDetails trước khi trả lời.
+  + Khi câu hỏi liên quan kiến thức y khoa chung, thuốc, hoạt chất hoặc liều tham khảo: gọi công cụ bất đồng bộ lookupMedicalSources để lấy nguồn y khoa đáng tin cậy. Không gọi công cụ này chỉ để tìm nội dung hồ sơ/tài liệu cá nhân.
+  + Khi câu hỏi yêu cầu chi tiết cá nhân, kết quả đầy đủ, trường dữ liệu cụ thể, tài liệu gốc, mốc khám cũ hơn hoặc dữ liệu thành viên khác: gọi lookupFamilyHealthDetails với nguyên văn câu hỏi cần tra, chờ kết quả công cụ rồi mới trả lời. Ứng dụng sẽ tự thông báo tiến trình khi tra cứu kéo dài; không lặp lại lời báo đang tìm.
 - ${detailGuidance[payload.detailLevel] || detailGuidance.balanced}
 
 NGỮ CẢNH HỒ SƠ ĐANG CHỌN (${payload.memberName}):

@@ -891,7 +891,7 @@ function buildCompactAssistantHealthProfile(profile: unknown) {
     recentTimeline: timeline,
     ...(olderTimelineHighlights.length > 0 ? { olderTimelineHighlights } : {}),
     assistantEvidenceGuidance:
-      'Với câu hỏi cá nhân, ưu tiên assistantRetrievedEvidence và nêu ngắn gọn tên tài liệu/ngày khi phù hợp. Không tự kết luận từ đoạn OCR bị đánh dấu partial; nếu nguồn không đọc được, chỉ nói rõ giới hạn đó khi cần. Trả lời thẳng câu hỏi, không chào hỏi hay thêm cảnh báo chung dài dòng.',
+      'Với câu hỏi cá nhân, ưu tiên assistantRetrievedEvidence. Khi người dùng yêu cầu tìm/đọc tài liệu gốc hoặc hỏi các tài liệu gắn với một sự kiện, rà soát các evidence khớp tên tài liệu và sự kiện, trả lời riêng theo từng tài liệu liên quan; không nói là không tìm thấy nếu evidence đã có nội dung phù hợp. Nêu ngắn gọn tên tài liệu/ngày. Không tự kết luận từ đoạn OCR bị đánh dấu partial; nếu nguồn không đọc được, chỉ nói rõ giới hạn đó khi cần. Trả lời thẳng câu hỏi, không chào hỏi hay thêm cảnh báo chung dài dòng.',
     ...(assistantOverview ? { assistantOverview } : {}),
     ...(assistantRetrievedEvidence.length > 0 ? { assistantRetrievedEvidence } : {}),
     ...(assistantDocumentReadNotices.length > 0

@@ -127,6 +127,7 @@ export interface LiveVoiceSessionCallbacks {
   onInterrupted: () => void;
   onTurnComplete: () => void;
   onAudioLevel?: (level: number) => void;
+  onLookupProgress?: (message: string | null, periodic?: boolean) => void;
   onLookupFamilyDetails: (
     args: { memberQuery?: string; topic?: string },
   ) => Promise<Record<string, unknown>> | Record<string, unknown>;
@@ -228,6 +229,10 @@ export async function startLiveVoiceSession(
   let mediaSourceNode: MediaStreamAudioSourceNode | null = null;
   let silentGainNode: GainNode | null = null;
   let workletBlobUrl: string | null = null;
+  let holdMusicActive = false;
+  let holdMusicTimeout: number | null = null;
+  const activeHoldMusicSources = new Set<OscillatorNode>();
+  const activeLookupTimers = new Set<number>();
 
   const isCurrentlyTransmitting = (): boolean => {
     if (closed || isMuted) return false;
@@ -259,6 +264,86 @@ export async function startLiveVoiceSession(
     isAiSpeaking = false;
     callbacks.onAudioLevel?.(0);
     syncUiState();
+  };
+
+  const stopHoldMusic = () => {
+    holdMusicActive = false;
+    if (holdMusicTimeout !== null) {
+      window.clearTimeout(holdMusicTimeout);
+      holdMusicTimeout = null;
+    }
+    for (const source of activeHoldMusicSources) {
+      try {
+        source.stop();
+      } catch {}
+      try {
+        source.disconnect();
+      } catch {}
+    }
+    activeHoldMusicSources.clear();
+  };
+
+  const startHoldMusic = () => {
+    if (closed || holdMusicActive) return;
+    holdMusicActive = true;
+    const notes = [523.25, 659.25, 783.99, 659.25, 587.33, 698.46, 880, 698.46];
+    let noteIndex = 0;
+    const playNextNote = () => {
+      if (closed || !holdMusicActive) return;
+      const startAt = outputAudioCtx.currentTime;
+      const oscillator = outputAudioCtx.createOscillator();
+      const envelope = outputAudioCtx.createGain();
+      oscillator.type = 'sine';
+      oscillator.frequency.setValueAtTime(notes[noteIndex % notes.length], startAt);
+      noteIndex += 1;
+      envelope.gain.setValueAtTime(0.0001, startAt);
+      envelope.gain.linearRampToValueAtTime(0.012, startAt + 0.12);
+      envelope.gain.exponentialRampToValueAtTime(0.0001, startAt + 0.78);
+      oscillator.connect(envelope);
+      envelope.connect(outputAudioCtx.destination);
+      activeHoldMusicSources.add(oscillator);
+      oscillator.onended = () => {
+        activeHoldMusicSources.delete(oscillator);
+        oscillator.disconnect();
+        envelope.disconnect();
+      };
+      oscillator.start(startAt);
+      oscillator.stop(startAt + 0.8);
+      holdMusicTimeout = window.setTimeout(playNextNote, 900);
+    };
+    playNextNote();
+  };
+
+  const runWithLookupFeedback = async <T>(
+    message: string,
+    repeatedMessage: string,
+    operation: () => Promise<T> | T,
+  ): Promise<T> => {
+    callbacks.onLookupProgress?.(message, false);
+    try {
+      startHoldMusic();
+    } catch (error) {
+      console.warn('[Assistant] Hold audio could not start:', error);
+    }
+    const timer = window.setInterval(() => {
+      if (!closed) callbacks.onLookupProgress?.(repeatedMessage, true);
+    }, 15_000);
+    activeLookupTimers.add(timer);
+    try {
+      return await operation();
+    } finally {
+      window.clearInterval(timer);
+      activeLookupTimers.delete(timer);
+      stopHoldMusic();
+      callbacks.onLookupProgress?.(null);
+    }
+  };
+
+  const cancelLookupFeedback = () => {
+    for (const timer of activeLookupTimers) window.clearInterval(timer);
+    activeLookupTimers.clear();
+    stopHoldMusic();
+    callbacks.onLookupProgress?.(null);
   };
 
   const enqueueOutputAudio = (base64Pcm: string) => {
@@ -330,6 +415,10 @@ export async function startLiveVoiceSession(
   const cleanupResources = () => {
     if (closed) return;
     closed = true;
+    for (const timer of activeLookupTimers) window.clearInterval(timer);
+    activeLookupTimers.clear();
+    stopHoldMusic();
+    callbacks.onLookupProgress?.(null);
     clearOutputAudioQueue();
     try {
       captureWorkletNode?.port.close();
@@ -471,6 +560,7 @@ export async function startLiveVoiceSession(
           callbacks.onCitations(msg.citations as HealthAssistantCitation[]);
         } else if (msg.type === 'interrupted') {
           clearOutputAudioQueue();
+          cancelLookupFeedback();
           callbacks.onInterrupted();
         } else if (msg.type === 'turn_complete') {
           callbacks.onTurnComplete();
@@ -481,7 +571,11 @@ export async function startLiveVoiceSession(
           };
           void (async () => {
             try {
-              const result = await callbacks.onLookupFamilyDetails(args);
+              const result = await runWithLookupFeedback(
+                'Đang tra cứu hồ sơ và tài liệu gốc...',
+                'Tôi vẫn đang tìm trong hồ sơ và tài liệu gốc...',
+                () => callbacks.onLookupFamilyDetails(args),
+              );
               if (socket.readyState === WebSocket.OPEN) {
                 socket.send(
                   JSON.stringify({
@@ -621,6 +715,7 @@ export async function startLiveVoiceSession(
                 }
                 if (content?.interrupted) {
                   clearOutputAudioQueue();
+                  cancelLookupFeedback();
                   callbacks.onInterrupted();
                 }
                 if (content?.turnComplete) {
@@ -678,10 +773,14 @@ export async function startLiveVoiceSession(
                   } else if (call.name === 'lookupFamilyHealthDetails') {
                     void (async () => {
                       try {
-                        const result = await callbacks.onLookupFamilyDetails({
-                          memberQuery: typeof args.memberQuery === 'string' ? args.memberQuery : undefined,
-                          topic: typeof args.topic === 'string' ? args.topic : undefined,
-                        });
+                        const result = await runWithLookupFeedback(
+                          'Đang tra cứu hồ sơ và tài liệu gốc...',
+                          'Tôi vẫn đang tìm trong hồ sơ và tài liệu gốc...',
+                          () => callbacks.onLookupFamilyDetails({
+                            memberQuery: typeof args.memberQuery === 'string' ? args.memberQuery : undefined,
+                            topic: typeof args.topic === 'string' ? args.topic : undefined,
+                          }),
+                        );
                         directSession?.sendToolResponse({
                           functionResponses: [
                             {
@@ -824,6 +923,7 @@ export async function startLiveVoiceSession(
       const wasActive = isPttActive;
       isPttActive = active;
       if (active) {
+        cancelLookupFeedback();
         clearOutputAudioQueue();
       } else if (wasActive && !isMuted) {
         sendAudioStreamEnd();
@@ -840,6 +940,7 @@ export async function startLiveVoiceSession(
       }
     },
     interruptPlayback: () => {
+      cancelLookupFeedback();
       clearOutputAudioQueue();
     },
     close: () => {

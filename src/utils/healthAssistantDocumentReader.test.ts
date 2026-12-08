@@ -60,6 +60,7 @@ describe('healthAssistantDocumentReader', () => {
 
   it('downloads and OCRs only a relevant unindexed source, adding its pages to the request profile', async () => {
     const profile = makeProfile();
+    const onProgress = vi.fn();
     downloadDriveFileMock.mockResolvedValue(new Blob(['pdf bytes'], { type: 'application/pdf' }));
     extractHealthEventWithProgressMock.mockResolvedValue({
       extracted: {},
@@ -72,7 +73,7 @@ describe('healthAssistantDocumentReader', () => {
     const result = await prepareHealthAssistantProfiles(
       'Kết quả mô bệnh học dạ dày có ung thư không?',
       [{ member, profile }],
-      { canReadDriveSources: true },
+      { canReadDriveSources: true, onProgress },
     );
 
     expect(downloadDriveFileMock).toHaveBeenCalledOnce();
@@ -84,6 +85,46 @@ describe('healthAssistantDocumentReader', () => {
     });
     expect(profile.sources[0].contentIndexPages).toBeUndefined();
     expect(result.failures).toEqual([]);
+    expect(onProgress).toHaveBeenCalledWith({
+      memberName: member.name,
+      fileName: 'ket-qua-mo-benh-hoc.pdf',
+      current: 1,
+      total: 1,
+    });
+  });
+
+  it('reads the full relevant attachment set when the question explicitly asks for all documents', async () => {
+    const profile = makeProfile();
+    const sources = Array.from({ length: 7 }, (_, index) => ({
+      driveFileId: `attached-file-${index + 1}`,
+      fileName: `tai-lieu-noi-soi-${index + 1}.pdf`,
+      mimeType: 'application/pdf',
+      uploadedAt: '2026-11-27T08:00:00.000Z',
+      status: 'pending' as const,
+    }));
+    profile.sources = sources;
+    profile.timeline[0].title = 'Nội soi tiêu hóa';
+    profile.timeline[0].additionalSources = sources.map(({ driveFileId, fileName }) => ({
+      driveFileId,
+      fileName,
+    }));
+    downloadDriveFileMock.mockResolvedValue(new Blob(['pdf bytes'], { type: 'application/pdf' }));
+    extractHealthEventWithProgressMock.mockResolvedValue({
+      extracted: {},
+      contentIndexPages: ['Kết luận nội soi.'],
+      contentIndexComplete: true,
+      totalPages: 1,
+      processedPages: 1,
+    });
+
+    const result = await prepareHealthAssistantProfiles(
+      'Đọc tất cả tài liệu gốc đính kèm sự kiện Nội soi tiêu hóa',
+      [{ member, profile }],
+      { canReadDriveSources: true },
+    );
+
+    expect(downloadDriveFileMock).toHaveBeenCalledTimes(7);
+    expect(result.entries[0].profile.sources.every((source) => source.contentIndexComplete)).toBe(true);
   });
 
   it('reports an unreadable source when Drive access is unavailable', async () => {

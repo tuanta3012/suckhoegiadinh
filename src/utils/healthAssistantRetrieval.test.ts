@@ -87,6 +87,103 @@ describe('healthAssistantRetrieval', () => {
     expect(pathology?.excerpt).toContain('không thấy nghịch sản hoặc ung thư');
   });
 
+  it('prioritizes every matching original report linked to a named event over more general documents', () => {
+    const entry = makeProfile('m1', 'Vũ Thị Tú Anh');
+    const attachedSources = [
+      {
+        driveFileId: 'pathology-011',
+        fileName: 'ket-qua-xet-nghiem-mo-benh-hoc-011226.pdf',
+        text: 'Kết quả xét nghiệm mô bệnh học. Kết luận phiếu thứ nhất: chuyển sản ruột.',
+      },
+      {
+        driveFileId: 'pathology-021',
+        fileName: 'ket-qua-xet-nghiem-mo-benh-hoc-021226.pdf',
+        text: 'Kết quả xét nghiệm mô bệnh học. Kết luận phiếu thứ hai: không thấy tế bào ác tính.',
+      },
+      ...Array.from({ length: 14 }, (_, index) => ({
+        driveFileId: `procedure-${index}`,
+        fileName: `phieu-thu-thuat-noi-soi-${index}-271126.pdf`,
+        text: 'Phiếu thủ thuật nội soi tiêu hóa ngày 27/11/2026. Kết luận: đã thực hiện thủ thuật.',
+      })),
+    ];
+    entry.profile.timeline = [{
+      id: 'event-1',
+      sourceFileId: 'visit-file',
+      sourceFileName: 'phieu-kham.pdf',
+      additionalSources: attachedSources.map(({ driveFileId, fileName }) => ({ driveFileId, fileName })),
+      type: 'test_result',
+      title: 'Nội soi tiêu hóa',
+      date: '2026-11-27',
+      diagnoses: [],
+      medications: [],
+      metrics: [],
+      recordedAt: '2026-11-27T08:00:00.000Z',
+    }];
+    entry.profile.sources = attachedSources.map(({ driveFileId, fileName, text }) => ({
+      driveFileId,
+      fileName,
+      mimeType: 'application/pdf',
+      uploadedAt: '2026-11-27T08:00:00.000Z',
+      status: 'processed',
+      contentIndexPages: [text],
+      contentIndexComplete: true,
+    }));
+
+    const evidence = retrieveHealthAssistantEvidence(
+      'Tìm đọc hai kết quả xét nghiệm mô bệnh học đính kèm sự kiện Nội soi tiêu hóa ngày 27/11/2026 và nêu kết luận từng phiếu.',
+      [entry],
+    );
+    const reportTitles = evidence
+      .filter((item) => item.sourceType === 'document')
+      .map((item) => item.sourceTitle);
+
+    expect(reportTitles).toContain('ket-qua-xet-nghiem-mo-benh-hoc-011226.pdf');
+    expect(reportTitles).toContain('ket-qua-xet-nghiem-mo-benh-hoc-021226.pdf');
+    expect(evidence.find((item) => item.sourceTitle === 'ket-qua-xet-nghiem-mo-benh-hoc-021226.pdf'))
+      .toMatchObject({ eventTitle: 'Nội soi tiêu hóa', date: '2026-11-27' });
+  });
+
+  it('represents all seven distinct documents attached to a matching event', () => {
+    const entry = makeProfile('m1', 'Vũ Thị Tú Anh');
+    const attachedSources = Array.from({ length: 7 }, (_, index) => ({
+      driveFileId: `source-${index + 1}`,
+      fileName: `tai-lieu-noi-soi-${index + 1}.pdf`,
+    }));
+    entry.profile.timeline = [{
+      id: 'event-1',
+      sourceFileId: 'visit-file',
+      sourceFileName: 'phieu-kham.pdf',
+      additionalSources: attachedSources,
+      type: 'test_result',
+      title: 'Nội soi tiêu hóa',
+      date: '2026-11-27',
+      diagnoses: [],
+      medications: [],
+      metrics: [],
+      recordedAt: '2026-11-27T08:00:00.000Z',
+    }];
+    entry.profile.sources = attachedSources.map(({ driveFileId, fileName }, index) => ({
+      driveFileId,
+      fileName,
+      mimeType: 'application/pdf',
+      uploadedAt: '2026-11-27T08:00:00.000Z',
+      status: 'processed',
+      contentIndexPages: [`Tài liệu gốc ${index + 1}: kết quả của sự kiện Nội soi tiêu hóa.`],
+      contentIndexComplete: true,
+    }));
+
+    const evidence = retrieveHealthAssistantEvidence(
+      'Liệt kê tất cả tài liệu gốc đính kèm sự kiện Nội soi tiêu hóa ngày 27/11/2026.',
+      [entry],
+    );
+    const representedTitles = evidence
+      .filter((item) => item.sourceType === 'document')
+      .map((item) => item.sourceTitle);
+
+    expect(new Set(representedTitles).size).toBe(7);
+    expect(representedTitles).toEqual(expect.arrayContaining(attachedSources.map(({ fileName }) => fileName)));
+  });
+
   it('keeps cross-member evidence associated with the matching profile', () => {
     const selected = makeProfile('m1', 'Vũ Thị Tú Anh');
     const family = makeProfile('m2', 'Nguyễn Văn Tuấn');

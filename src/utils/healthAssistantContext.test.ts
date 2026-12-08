@@ -87,6 +87,14 @@ describe('health assistant context', () => {
     expect(medicalQuery).toContain('tăng huyết áp');
   });
 
+  it('keeps requests to find attached original records out of external medical search', () => {
+    const question =
+      'Tìm đọc hai kết quả xét nghiệm mô bệnh học đính kèm sự kiện Nội soi tiêu hóa ngày 27/11/2026.';
+
+    expect(isPersonalHealthHistoryQuery(question)).toBe(true);
+    expect(createMedicalSearchQuery(question)).toBe('');
+  });
+
   it('removes member identifiers and numeric details from public search queries', () => {
     const query = createMedicalSearchQuery(
       'Email lan@example.com: Nguyễn An có huyết áp 150/90 và cần biết cách xử trí.',

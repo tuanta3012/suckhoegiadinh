@@ -6,6 +6,7 @@ import {
   findRelevantUnindexedHealthSources,
   type HealthAssistantProfileInput,
 } from './healthAssistantRetrieval';
+import { normalizeVietnamese } from './formatters';
 
 export interface HealthAssistantDocumentReadFailure {
   memberName: string;
@@ -64,9 +65,26 @@ async function readSourceForAssistant(
 export async function prepareHealthAssistantProfiles(
   question: string,
   entries: readonly HealthAssistantProfileInput[],
-  options: { canReadDriveSources: boolean; localSourceOwnerKey?: string },
+  options: {
+    canReadDriveSources: boolean;
+    localSourceOwnerKey?: string;
+    onProgress?: (progress: {
+      memberName: string;
+      fileName: string;
+      current: number;
+      total: number;
+    }) => void;
+  },
 ): Promise<PreparedHealthAssistantProfiles> {
-  const candidates = findRelevantUnindexedHealthSources(question, entries);
+  const normalizedQuestion = normalizeVietnamese(question);
+  const asksForAllDocuments =
+    /(?:tat ca|toan bo|danh sach|moi|cac)\b/.test(normalizedQuestion) &&
+    /(?:tai lieu|file|phieu)/.test(normalizedQuestion);
+  const candidates = findRelevantUnindexedHealthSources(
+    question,
+    entries,
+    asksForAllDocuments ? 8 : 3,
+  );
   if (candidates.length === 0) return { entries: [...entries], failures: [] };
 
   const preparedEntries = new Map(
@@ -74,7 +92,13 @@ export async function prepareHealthAssistantProfiles(
   );
   const failures: HealthAssistantDocumentReadFailure[] = [];
 
-  await Promise.all(candidates.map(async ({ member, source }) => {
+  await Promise.all(candidates.map(async ({ member, source }, index) => {
+    options.onProgress?.({
+      memberName: member.name,
+      fileName: source.fileName,
+      current: index + 1,
+      total: candidates.length,
+    });
     if (!isLocalSource(source) && !options.canReadDriveSources) {
       failures.push({
         memberName: member.name,

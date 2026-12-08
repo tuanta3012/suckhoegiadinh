@@ -1049,6 +1049,7 @@ export function HealthDashboard({
   const [chatInput, setChatInput] = useState('');
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [isChatting, setIsChatting] = useState(false);
+  const [chatProgress, setChatProgress] = useState('');
   const [assistantDetailLevel, setAssistantDetailLevel] = useState<AssistantDetailLevel>(() => {
     if (typeof window !== 'undefined') {
       const saved = localStorage.getItem('health_assistant_detail_level');
@@ -1072,6 +1073,7 @@ export function HealthDashboard({
   const [isPttPressed, setIsPttPressed] = useState(false);
   const [voiceAudioLevel, setVoiceAudioLevel] = useState(0);
   const [voiceNotice, setVoiceNotice] = useState('');
+  const [voiceProgress, setVoiceProgress] = useState('');
 
   const chatScrollRef = useRef<HTMLDivElement>(null);
   const chatRequestIdRef = useRef(0);
@@ -1083,6 +1085,7 @@ export function HealthDashboard({
   }>({ userMsgId: null, assistantMsgId: null, citations: [] });
   const voiceTranscriptDraftRef = useRef<{ user: string; assistant: string }>({ user: '', assistant: '' });
   const lastVoiceLevelPaintRef = useRef(0);
+  const voiceProgressSpeechTimeoutRef = useRef<number | null>(null);
   const chatMessagesRef = useRef<ChatMessage[]>([]);
   chatMessagesRef.current = chatMessages;
   const membersRef = useRef<FamilyMember[]>([]);
@@ -9540,6 +9543,7 @@ export function HealthDashboard({
     setChatInput('');
     setChatMessages((prev) => [...prev, { role: 'user', text: question, timestamp: timeStr }]);
     setIsChatting(true);
+    setChatProgress('Đang tìm trong hồ sơ sức khỏe...');
 
     let streamedText = '';
     let streamedCitations: HealthAssistantCitation[] = [];
@@ -9620,6 +9624,12 @@ export function HealthDashboard({
         {
           canReadDriveSources: driveAuthorized && isOnline,
           localSourceOwnerKey: offlineOwnerKey || 'apk-local-device',
+          onProgress: ({ memberName, fileName, current, total }) => {
+            if (!isCurrentRequest()) return;
+            setChatProgress(
+              `Đang đọc tài liệu gốc ${current}/${total}: ${fileName} (${memberName})...`,
+            );
+          },
         },
       );
       if (!isCurrentRequest()) return;
@@ -9639,6 +9649,7 @@ export function HealthDashboard({
         ),
       ];
 
+      setChatProgress('Đang tổng hợp câu trả lời...');
       const { answer, citations } = await streamHealthAssistant(
         question,
         selectedMember,
@@ -9702,11 +9713,44 @@ export function HealthDashboard({
         formatTimeVN(new Date()),
       );
     } finally {
-      if (isCurrentRequest()) setIsChatting(false);
+      if (isCurrentRequest()) {
+        setIsChatting(false);
+        setChatProgress('');
+      }
+    }
+  }
+
+  function speakVoiceProgress(message: string) {
+    if (
+      typeof window === 'undefined' ||
+      !('speechSynthesis' in window) ||
+      typeof SpeechSynthesisUtterance === 'undefined'
+    ) return;
+
+    const utterance = new SpeechSynthesisUtterance(message);
+    utterance.lang = 'vi-VN';
+    utterance.rate = 0.95;
+    utterance.volume = 0.7;
+    const vietnameseVoice = window.speechSynthesis.getVoices().find((voice) =>
+      voice.lang.toLowerCase().startsWith('vi'),
+    );
+    if (vietnameseVoice) utterance.voice = vietnameseVoice;
+    window.speechSynthesis.cancel();
+    window.speechSynthesis.speak(utterance);
+  }
+
+  function clearVoiceProgressAnnouncement() {
+    if (voiceProgressSpeechTimeoutRef.current !== null) {
+      window.clearTimeout(voiceProgressSpeechTimeoutRef.current);
+      voiceProgressSpeechTimeoutRef.current = null;
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
     }
   }
 
   function stopVoiceConversation() {
+    clearVoiceProgressAnnouncement();
     voiceControllerRef.current?.close();
     voiceControllerRef.current = null;
     voiceTurnIdsRef.current = { userMsgId: null, assistantMsgId: null, citations: [] };
@@ -9716,6 +9760,7 @@ export function HealthDashboard({
     setIsPttPressed(false);
     setVoiceAudioLevel(0);
     setVoiceNotice('');
+    setVoiceProgress('');
   }
 
   async function startVoiceConversation() {
@@ -9728,6 +9773,7 @@ export function HealthDashboard({
     const callMemberId = selectedMember.id;
     const callWorkspaceRootId = workspaceRef.current?.rootFolderId;
     const callUserEmail = authIdentityRef.current.userEmail;
+    clearVoiceProgressAnnouncement();
     const isCurrentVoiceSession = () =>
       selectedMemberIdRef.current === callMemberId &&
       workspaceRef.current?.rootFolderId === callWorkspaceRootId &&
@@ -9739,6 +9785,7 @@ export function HealthDashboard({
     setIsPttPressed(false);
     setVoiceAudioLevel(0);
     setVoiceNotice('');
+    setVoiceProgress('');
 
     const finalizeAssistantTurn = () => {
       const { assistantMsgId, citations } = voiceTurnIdsRef.current;
@@ -9855,72 +9902,104 @@ export function HealthDashboard({
           if (!isCurrentVoiceSession()) return;
           finalizeAssistantTurn();
         },
+        onLookupProgress: (message, periodic) => {
+          if (!isCurrentVoiceSession()) return;
+          if (!message) {
+            setVoiceProgress('');
+            clearVoiceProgressAnnouncement();
+            return;
+          }
+          setVoiceProgress(message);
+          if (voiceProgressSpeechTimeoutRef.current !== null) {
+            window.clearTimeout(voiceProgressSpeechTimeoutRef.current);
+            voiceProgressSpeechTimeoutRef.current = null;
+          }
+          if (periodic) {
+            speakVoiceProgress(message);
+          } else {
+            voiceProgressSpeechTimeoutRef.current = window.setTimeout(() => {
+              voiceProgressSpeechTimeoutRef.current = null;
+              if (isCurrentVoiceSession()) speakVoiceProgress(message);
+            }, 1_000);
+          }
+        },
         onLookupFamilyDetails: async (args) => {
-          const familyMembers = membersRef.current;
-          const requestedMember = args.memberQuery?.trim()
-            ? findReferencedFamilyMembers(args.memberQuery, familyMembers, [])[0]
-            : familyMembers.find((item) => item.id === selectedMemberIdRef.current);
-          if (!requestedMember) {
-            return executeFamilyHealthLookup({
+          setVoiceProgress('Đang tra cứu hồ sơ và tài liệu gốc...');
+          try {
+            const familyMembers = membersRef.current;
+            const requestedMember = args.memberQuery?.trim()
+              ? findReferencedFamilyMembers(args.memberQuery, familyMembers, [])[0]
+              : familyMembers.find((item) => item.id === selectedMemberIdRef.current);
+            if (!requestedMember) {
+              return executeFamilyHealthLookup({
+                members: familyMembers,
+                profiles: profilesRef.current,
+                selectedMemberId: selectedMemberIdRef.current,
+                memberQuery: args.memberQuery,
+                topic: args.topic,
+              });
+            }
+
+            let targetProfile = profilesRef.current[requestedMember.id];
+            if (
+              !targetProfile &&
+              requestedMember.profileFileId &&
+              !isLocalProfileFileId(requestedMember.profileFileId) &&
+              authIdentityRef.current.driveAuthorized
+            ) {
+              try {
+                const remote = await loadHealthProfile(requestedMember.profileFileId);
+                targetProfile = parseHealthProfile(remote, requestedMember);
+                profilesRef.current = { ...profilesRef.current, [requestedMember.id]: targetProfile };
+                setProfiles((previous) => ({ ...previous, [requestedMember.id]: targetProfile! }));
+              } catch (error) {
+                return {
+                  found: false,
+                  memberName: requestedMember.name,
+                  reason: error instanceof Error
+                    ? `Không tải được hồ sơ thành viên từ Google Drive: ${error.message}`
+                    : 'Không tải được hồ sơ thành viên từ Google Drive.',
+                };
+              }
+            }
+            const prepared = targetProfile
+              ? await prepareHealthAssistantProfiles(
+                  args.topic || '',
+                  [{ member: requestedMember, profile: targetProfile }],
+                  {
+                    canReadDriveSources:
+                      authIdentityRef.current.driveAuthorized &&
+                      (typeof navigator === 'undefined' || navigator.onLine),
+                    localSourceOwnerKey: offlineOwnerKey || 'apk-local-device',
+                    onProgress: ({ memberName, fileName, current, total }) => {
+                      if (!isCurrentVoiceSession()) return;
+                      setVoiceProgress(
+                        `Đang đọc tài liệu gốc ${current}/${total}: ${fileName} (${memberName})...`,
+                      );
+                    },
+                  },
+                )
+              : { entries: [], failures: [] };
+            const preparedProfiles = { ...profilesRef.current };
+            for (const entry of prepared.entries) {
+              preparedProfiles[entry.member.id] = entry.profile;
+            }
+            const lookup = executeFamilyHealthLookup({
               members: familyMembers,
-              profiles: profilesRef.current,
+              profiles: preparedProfiles,
               selectedMemberId: selectedMemberIdRef.current,
               memberQuery: args.memberQuery,
               topic: args.topic,
             });
+            return {
+              ...lookup,
+              documentReadNotices: prepared.failures.map(
+                (failure) => `${failure.fileName}: ${failure.message}`,
+              ),
+            };
+          } finally {
+            if (isCurrentVoiceSession()) setVoiceProgress('');
           }
-
-          let targetProfile = profilesRef.current[requestedMember.id];
-          if (
-            !targetProfile &&
-            requestedMember.profileFileId &&
-            !isLocalProfileFileId(requestedMember.profileFileId) &&
-            authIdentityRef.current.driveAuthorized
-          ) {
-            try {
-              const remote = await loadHealthProfile(requestedMember.profileFileId);
-              targetProfile = parseHealthProfile(remote, requestedMember);
-              profilesRef.current = { ...profilesRef.current, [requestedMember.id]: targetProfile };
-              setProfiles((previous) => ({ ...previous, [requestedMember.id]: targetProfile! }));
-            } catch (error) {
-              return {
-                found: false,
-                memberName: requestedMember.name,
-                reason: error instanceof Error
-                  ? `Không tải được hồ sơ thành viên từ Google Drive: ${error.message}`
-                  : 'Không tải được hồ sơ thành viên từ Google Drive.',
-              };
-            }
-          }
-          const prepared = targetProfile
-            ? await prepareHealthAssistantProfiles(
-                args.topic || '',
-                [{ member: requestedMember, profile: targetProfile }],
-                {
-                  canReadDriveSources:
-                    authIdentityRef.current.driveAuthorized &&
-                    (typeof navigator === 'undefined' || navigator.onLine),
-                  localSourceOwnerKey: offlineOwnerKey || 'apk-local-device',
-                },
-              )
-            : { entries: [], failures: [] };
-          const preparedProfiles = { ...profilesRef.current };
-          for (const entry of prepared.entries) {
-            preparedProfiles[entry.member.id] = entry.profile;
-          }
-          const lookup = executeFamilyHealthLookup({
-            members: familyMembers,
-            profiles: preparedProfiles,
-            selectedMemberId: selectedMemberIdRef.current,
-            memberQuery: args.memberQuery,
-            topic: args.topic,
-          });
-          return {
-            ...lookup,
-            documentReadNotices: prepared.failures.map(
-              (failure) => `${failure.fileName}: ${failure.message}`,
-            ),
-          };
         },
         onError: (friendlyMessage) => {
           if (!isCurrentVoiceSession()) return;
@@ -9933,7 +10012,9 @@ export function HealthDashboard({
           );
         },
         onClosed: () => {
+          clearVoiceProgressAnnouncement();
           finalizeAssistantTurn();
+          setVoiceProgress('');
           voiceControllerRef.current = null;
           setVoiceState('idle');
           setIsVoiceMuted(false);
@@ -9948,6 +10029,8 @@ export function HealthDashboard({
       }
       voiceControllerRef.current = controller;
     } catch (error) {
+      clearVoiceProgressAnnouncement();
+      setVoiceProgress('');
       voiceControllerRef.current = null;
       setVoiceState('idle');
       setIsVoiceMuted(false);
@@ -12411,7 +12494,7 @@ export function HealthDashboard({
                     {isChatting && chatMessages[chatMessages.length - 1]?.role !== 'assistant' && (
                       <div role="status" className="flex w-full items-center gap-2 py-2 text-xs text-slate-500">
                         <LoaderCircle className="h-4 w-4 animate-spin text-emerald-600" />
-                        <span>Trợ lý đang tổng hợp câu trả lời...</span>
+                        <span>{chatProgress || 'Trợ lý đang tổng hợp câu trả lời...'}</span>
                       </div>
                     )}
                   </div>
@@ -12442,6 +12525,17 @@ export function HealthDashboard({
                       >
                         <X className="h-3.5 w-3.5" />
                       </button>
+                    </div>
+                  )}
+
+                  {voiceProgress && (
+                    <div
+                      role="status"
+                      aria-live="polite"
+                      className="flex shrink-0 items-center gap-2 border-t border-sky-100 bg-sky-50/80 px-3 py-2 text-xs text-sky-800 sm:px-5"
+                    >
+                      <LoaderCircle className="h-4 w-4 animate-spin text-sky-600" />
+                      <span>{voiceProgress}</span>
                     </div>
                   )}
 

@@ -5,6 +5,7 @@ export interface HealthAssistantEvidence {
   memberName: string;
   sourceType: 'profile' | 'document';
   sourceTitle: string;
+  eventTitle?: string;
   date?: string;
   field?: string;
   excerpt: string;
@@ -23,6 +24,7 @@ export interface UnindexedHealthSource {
 
 const MAX_EXCERPT_LENGTH = 900;
 const MAX_EVIDENCE_RESULTS = 12;
+const MAX_EVIDENCE_PER_SOURCE = 3;
 const STOP_WORDS = new Set([
   'cua', 'la', 'va', 'co', 'khong', 'nhu', 'the', 'nao', 'gi', 'bao', 'nhieu',
   'toi', 'minh', 'ban', 'nay', 'do', 've', 'trong', 'voi', 'cho', 'duoc',
@@ -33,6 +35,7 @@ interface SearchDocument {
   memberName: string;
   sourceType: 'profile' | 'document';
   sourceTitle: string;
+  eventTitle?: string;
   date?: string;
   field?: string;
   text: string;
@@ -138,7 +141,7 @@ function buildSearchDocuments(
       profileDocuments.push({
         ...document,
         normalizedText: normalizeVietnamese(
-          `${document.sourceTitle} ${document.field || ''} ${document.text}`,
+          `${document.sourceTitle} ${document.eventTitle || ''} ${document.field || ''} ${document.text}`,
         ),
       });
     };
@@ -149,6 +152,7 @@ function buildSearchDocuments(
       date?: string,
       prefix = '',
       completeness?: SearchDocument['completeness'],
+      eventTitle?: string,
     ) => {
       collectLeafDocuments(value, (field, text) => {
         for (const chunk of splitIntoSearchableChunks(text)) {
@@ -156,6 +160,7 @@ function buildSearchDocuments(
             memberName: member.name,
             sourceType,
             sourceTitle,
+            ...(eventTitle ? { eventTitle } : {}),
             date,
             field: prefix ? `${prefix}.${field}` : field,
             text: chunk,
@@ -187,8 +192,9 @@ function buildSearchDocuments(
             memberName: member.name,
             sourceType: 'document',
             sourceTitle: source.fileName || event?.sourceFileName || 'Tài liệu y tế',
+            ...(event?.title ? { eventTitle: event.title } : {}),
             date: event?.documentIssuedDate || event?.date || source.digitizedAt || source.uploadedAt,
-            field: `Nội dung OCR, trang ${pageIndex + 1}`,
+            field: `Nội dung OCR, trang ${pageIndex + 1}${event?.title ? ` · Sự kiện ${event.title}` : ''}`,
             text: chunk,
             completeness: source.contentIndexComplete ? 'complete' : 'partial',
           });
@@ -202,6 +208,8 @@ function buildSearchDocuments(
         source.fileName || 'Tài liệu y tế',
         event?.documentIssuedDate || event?.date || source.uploadedAt,
         'Thông tin tài liệu',
+        undefined,
+        event?.title,
       );
     }
     profileDocumentCache.set(profile, profileDocuments);
@@ -220,11 +228,15 @@ function scoreDocument(document: SearchDocument, normalizedQuestion: string, tok
   const titleMatches = tokens.filter((token) =>
     normalizeVietnamese(document.sourceTitle).includes(token),
   ).length;
+  const eventTitleMatches = tokens.filter((token) =>
+    normalizeVietnamese(document.eventTitle || '').includes(token),
+  ).length;
   const fieldMatches = tokens.filter((token) =>
     normalizeVietnamese(document.field || '').includes(token),
   ).length;
   const completenessBoost = document.completeness === 'complete' ? 1 : 0;
-  return coverage * 12 + matches.length * 2 + titleMatches * 2 + fieldMatches + (exactPhrase ? 8 : 0) + completenessBoost;
+  return coverage * 12 + matches.length * 2 + titleMatches * 8 + eventTitleMatches * 3 +
+    fieldMatches + (exactPhrase ? 8 : 0) + completenessBoost;
 }
 
 export function retrieveHealthAssistantEvidence(
@@ -233,34 +245,48 @@ export function retrieveHealthAssistantEvidence(
   limit = MAX_EVIDENCE_RESULTS,
 ): HealthAssistantEvidence[] {
   const tokens = queryTokens(question);
-  if (tokens.length === 0 || entries.length === 0) return [];
+  if (tokens.length === 0 || entries.length === 0 || limit <= 0) return [];
   const normalizedQuestion = normalizeVietnamese(question).trim();
 
   const scored = buildSearchDocuments(entries)
     .map((document) => ({ document, score: scoreDocument(document, normalizedQuestion, tokens) }))
     .filter((item) => item.score > 0)
     .sort((left, right) => right.score - left.score);
+  const groupedBySource = new Map<string, typeof scored>();
+  for (const item of scored) {
+    const sourceKey = `${item.document.memberName}\u0000${item.document.sourceTitle}`;
+    const sourceItems = groupedBySource.get(sourceKey) || [];
+    sourceItems.push(item);
+    groupedBySource.set(sourceKey, sourceItems);
+  }
+  const sourceGroups = [...groupedBySource.entries()].sort(
+    (left, right) =>
+      right[1][0].score - left[1][0].score ||
+      left[1][0].document.sourceTitle.localeCompare(right[1][0].document.sourceTitle),
+  );
   const results: HealthAssistantEvidence[] = [];
   const seen = new Set<string>();
-  const perSource = new Map<string, number>();
 
-  for (const { document } of scored) {
-    const sourceKey = `${document.memberName}\u0000${document.sourceTitle}`;
-    if ((perSource.get(sourceKey) || 0) >= 3) continue;
-    const identity = `${sourceKey}\u0000${document.field}\u0000${document.text}`;
-    if (seen.has(identity)) continue;
-    seen.add(identity);
-    perSource.set(sourceKey, (perSource.get(sourceKey) || 0) + 1);
-    results.push({
-      memberName: document.memberName,
-      sourceType: document.sourceType,
-      sourceTitle: document.sourceTitle,
-      ...(document.date ? { date: document.date } : {}),
-      ...(document.field ? { field: document.field } : {}),
-      excerpt: document.text,
-      ...(document.completeness ? { completeness: document.completeness } : {}),
-    });
-    if (results.length >= limit) break;
+  for (let sourceRank = 0; sourceRank < MAX_EVIDENCE_PER_SOURCE; sourceRank++) {
+    for (const [sourceKey, sourceItems] of sourceGroups) {
+      const item = sourceItems[sourceRank];
+      if (!item) continue;
+      const { document } = item;
+      const identity = `${sourceKey}\u0000${document.field}\u0000${document.text}`;
+      if (seen.has(identity)) continue;
+      seen.add(identity);
+      results.push({
+        memberName: document.memberName,
+        sourceType: document.sourceType,
+        sourceTitle: document.sourceTitle,
+        ...(document.eventTitle ? { eventTitle: document.eventTitle } : {}),
+        ...(document.date ? { date: document.date } : {}),
+        ...(document.field ? { field: document.field } : {}),
+        excerpt: document.text,
+        ...(document.completeness ? { completeness: document.completeness } : {}),
+      });
+      if (results.length >= limit) return results;
+    }
   }
   return results;
 }
