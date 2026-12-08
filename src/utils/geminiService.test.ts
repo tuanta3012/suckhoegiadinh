@@ -49,7 +49,9 @@ import {
   askHealthAssistant,
   extractHealthEventWithProgress,
   isOcrCancelledError,
+  resetGeminiGatewayCircuitBreaker,
   streamHealthAssistant,
+  summarizeHealthProfile,
 } from './geminiService';
 import { getSharedGeminiKeysForRequest } from './geminiSharedResources';
 import { getFirebaseIdToken } from './googleDriveService';
@@ -74,6 +76,7 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
 
   afterEach(() => {
     globalThis.fetch = originalFetch;
+    resetGeminiGatewayCircuitBreaker();
     generateContentMock.mockReset();
     generateContentStreamMock.mockReset();
     vi.mocked(getSharedGeminiKeysForRequest).mockResolvedValue([]);
@@ -1191,5 +1194,68 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
     ).rejects.toThrow();
 
     expect(generateContentStreamMock).not.toHaveBeenCalled();
+  });
+
+  it('opens 3-minute APK gateway circuit breaker on 503 so follow-up analysis skips gateway and falls back from gemini-4-hydrogen to gemini-3.8-flash', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+      vi.stubEnv('VITE_APP_MODE', 'apk');
+      vi.stubEnv('VITE_BACKEND_URL', 'https://api.example.com');
+      vi.mocked(getSharedGeminiKeysForRequest).mockResolvedValue(['AIzaSy-circuit-key-01234567890123456789012345']);
+
+      // First call hits gateway 503 -> APK skips gateway retry, opens circuit breaker, falls back to direct SDK
+      // Direct SDK: gemini-4-hydrogen fails with 503 -> automatic fallback to gemini-3.8-flash succeeds
+      globalThis.fetch = vi.fn().mockResolvedValue(new Response('Service Unavailable', { status: 503 }));
+      const err503 = Object.assign(
+        new Error('{"error":{"code":503,"message":"UNAVAILABLE","status":"UNAVAILABLE"}}'),
+        { status: 503 },
+      );
+      const validDeepPayload = JSON.stringify({
+        healthScore: 84,
+        overallAssessment: 'Tổng hợp ổn định qua fallback.',
+        crossCorrelations: [],
+        velocityTrends: [],
+        chronicSurveillance: [],
+        roadmap: {
+          criticalAlerts: [],
+          specialistReferrals: [],
+          timeBoundPlan: { next3Months: [], next6Months: [], next12Months: [] },
+        },
+      });
+      generateContentMock
+        .mockRejectedValueOnce(err503) // gemini-4-hydrogen pass 1
+        .mockRejectedValueOnce(err503) // gemini-4-hydrogen pass 2 (maxPoolPasses: 2)
+        .mockResolvedValueOnce({ text: validDeepPayload }); // gemini-3.8-flash succeeds
+
+      const progressMessages: string[] = [];
+      const firstPromise = analyzeComprehensiveHealth(member, profile, 'gemini-4-hydrogen', {
+        onProgress: (msg) => progressMessages.push(msg),
+      });
+      await vi.runAllTimersAsync();
+      const first = await firstPromise;
+
+      expect(first.modelUsed).toBe('gemini-3.8-flash');
+      expect(first.result.healthScore).toBe(84);
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1); // No wasted retry on APK 503 gateway
+      expect(generateContentMock.mock.calls.map(([, args]) => (args as { model: string }).model)).toEqual([
+        'gemini-4-hydrogen',
+        'gemini-4-hydrogen',
+        'gemini-3.8-flash',
+      ]);
+      expect(progressMessages.some((m) => m.includes('gemini-3.8-flash'))).toBe(true);
+
+      // Second call (summarizeHealthProfile) within 3-minute cooldown skips gateway fetch and stays on gemini-3.5-flash-lite
+      generateContentMock.mockResolvedValueOnce({ text: JSON.stringify({ summary: 'Tóm tắt nhanh.' }) });
+      const summaryPromise = summarizeHealthProfile(member, profile);
+      await vi.runAllTimersAsync();
+      const summaryText = await summaryPromise;
+
+      expect(summaryText).toBe('Tóm tắt nhanh.');
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1); // Gateway was skipped completely
+      expect((generateContentMock.mock.calls[3][1] as { model: string }).model).toBe('gemini-3.5-flash-lite');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

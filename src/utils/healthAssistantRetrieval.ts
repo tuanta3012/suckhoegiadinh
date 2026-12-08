@@ -1,5 +1,6 @@
 import type { FamilyMember, HealthEvent, HealthProfile, HealthSource } from '../types';
 import { normalizeVietnamese } from './formatters';
+import { isBillingOrTechnicalNoiseKey, stripClinicalTextNoise } from './timelineDisplayFilter';
 
 export interface HealthAssistantEvidence {
   memberName: string;
@@ -30,7 +31,7 @@ export interface RelevantHealthEvent {
 
 export type HealthAssistantRetrievalMode = 'chat' | 'voice';
 
-const MAX_EXCERPT_LENGTH = 900;
+const MAX_EXCERPT_LENGTH = 700;
 const MAX_EVIDENCE_RESULTS = 12;
 const MAX_EVIDENCE_PER_SOURCE = 3;
 export const MAX_ASSISTANT_EVENT_CHARACTERS = 5_500;
@@ -138,7 +139,8 @@ function collectLeafDocuments(
   path: string,
 ): void {
   if (typeof value === 'string') {
-    if (value.trim()) add(path, value);
+    const cleaned = stripClinicalTextNoise(value);
+    if (cleaned) add(path, cleaned);
     return;
   }
   if (typeof value === 'number' || typeof value === 'boolean') {
@@ -153,7 +155,8 @@ function collectLeafDocuments(
 
   for (const [key, nestedValue] of Object.entries(value)) {
     if (
-      /^(?:id|sourceFileId|driveFileId|localFileId|sourceDriveFileId|fileHash|originalFileHash|createdAt|updatedAt|recordedAt|syncPending)$/i.test(key)
+      /^(?:id|sourceFileId|driveFileId|localFileId|sourceDriveFileId|fileHash|originalFileHash|createdAt|updatedAt|recordedAt|syncPending)$/i.test(key) ||
+      isBillingOrTechnicalNoiseKey(key)
     ) {
       continue;
     }
@@ -255,7 +258,9 @@ function buildSearchDocuments(
       const { contentIndexPages: _pages, ...sourceMetadata } = source;
       for (const event of relatedEvents) {
         pageTexts.forEach((pageText, pageIndex) => {
-          for (const chunk of splitIntoSearchableChunks(pageText)) {
+          const cleanedPageText = stripClinicalTextNoise(pageText);
+          if (!cleanedPageText) return;
+          for (const chunk of splitIntoSearchableChunks(cleanedPageText)) {
             pushDocument({
               memberId: member.id,
               memberName: member.name,
@@ -308,7 +313,10 @@ function scoreDocument(document: SearchDocument, normalizedQuestion: string, tok
 }
 
 function sanitizeAssistantValue(value: unknown, depth = 0): unknown {
-  if (typeof value === 'string') return value.replace(/\s+/g, ' ').trim().slice(0, 320);
+  if (typeof value === 'string') {
+    const cleaned = stripClinicalTextNoise(value, 320);
+    return cleaned || undefined;
+  }
   if (typeof value === 'number' || typeof value === 'boolean' || value === null) return value;
   if (depth >= 4) return undefined;
   if (Array.isArray(value)) {
@@ -320,7 +328,8 @@ function sanitizeAssistantValue(value: unknown, depth = 0): unknown {
 
   const entries = Object.entries(value)
     .filter(([key]) =>
-      !/^(?:id|driveFileId|localFileId|sourceDriveFileId|fileHash|originalFileHash|createdAt|updatedAt|recordedAt|syncPending)$/i.test(key),
+      !/^(?:id|driveFileId|localFileId|sourceDriveFileId|fileHash|originalFileHash|createdAt|updatedAt|recordedAt|syncPending)$/i.test(key) &&
+      !isBillingOrTechnicalNoiseKey(key),
     )
     .slice(0, 16);
   return Object.fromEntries(entries.flatMap(([key, item]) => {
@@ -479,6 +488,7 @@ function summarizeHealthEventForVoice(event: HealthEvent, question: string): Rec
 
   const sanitizedExtracted = event.extractedData && isRecord(event.extractedData)
     ? Object.entries(event.extractedData)
+        .filter(([key]) => !isBillingOrTechnicalNoiseKey(key))
         .sort(([keyA, valA], [keyB, valB]) => {
           const matchA = queryMatchesText(tokens, `${keyA} ${JSON.stringify(valA)}`) ? 1 : 0;
           const matchB = queryMatchesText(tokens, `${keyB} ${JSON.stringify(valB)}`) ? 1 : 0;

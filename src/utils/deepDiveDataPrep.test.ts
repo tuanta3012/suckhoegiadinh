@@ -522,4 +522,70 @@ describe('prepareDataForDeepDive', () => {
     expect(coagMetrics.map((m) => m.key)).toContain('APTT_RATIO');
     expect(coagMetrics.find((m) => m.name.includes('chưa có khoảng'))?.st).toBe('unknown');
   });
+
+  it('includes currentHealthSnapshot, strips billing/consumable/ID noise, and deduplicates unchanging normal series while preserving >=15% fluctuations', () => {
+    const profile: HealthProfile = {
+      schemaVersion: 2,
+      member: femaleMember,
+      timeline: [
+        {
+          id: 'visit-1',
+          sourceFileId: 'drive-1',
+          sourceFileName: 'kham1.pdf',
+          type: 'test_result',
+          title: 'Khám định kỳ 1',
+          date: '2025-05-01',
+          diagnoses: [],
+          medications: [],
+          metrics: [
+            // Unchanging normal metric (100 -> 102, ~2% variation) -> kept only on latest visit
+            { name: 'ALP', value: 100, unit: 'U/L', refRange: '35 - 104', status: 'normal' },
+            // Normal metric with >= 15% fluctuation (50 -> 80, 60% change) -> kept on both visits
+            { name: 'GGT', value: 50, unit: 'U/L', refRange: '0 - 100', status: 'normal' },
+          ],
+          notes: 'Bơm kim tiêm 5ml và găng tay y tế 150.000 d [123e4567-e89b-12d3-a456-426614174000]. Theo dõi men gan.',
+          extractedData: {
+            vatTuTieuHao: 'Bơm kim tiêm 5ml, găng tay',
+            bangKeChiPhi: 'Tổng thanh toán 1.250.000 VND',
+            fileId: 'drive_file_123456',
+            pathologicalDiagnosis: 'Viêm dạ dày mạn nhẹ',
+          },
+          recordedAt: '2025-05-01T08:00:00.000Z',
+        },
+        {
+          id: 'visit-2',
+          sourceFileId: 'drive-2',
+          sourceFileName: 'kham2.pdf',
+          type: 'test_result',
+          title: 'Khám định kỳ 2',
+          date: '2026-06-01',
+          diagnoses: [],
+          medications: [],
+          metrics: [
+            { name: 'ALP', value: 102, unit: 'U/L', refRange: '35 - 104', status: 'normal' },
+            { name: 'GGT', value: 80, unit: 'U/L', refRange: '0 - 100', status: 'normal' },
+          ],
+          advice: 'Tổng thanh toán 500.000 VND tại quầy thu ngân. Uống đủ nước và tái khám sau 3 tháng.',
+          recordedAt: '2026-06-01T08:00:00.000Z',
+        },
+      ],
+      sources: [],
+      summary: { latestDiagnoses: [], latestMetrics: {} },
+      createdAt: '2025-05-01T00:00:00.000Z',
+      updatedAt: '2026-06-01T08:00:00.000Z',
+    };
+
+    const prepared = prepareDataForDeepDive(femaleMember, profile);
+    expect(prepared.currentHealthSnapshot).toBeDefined();
+    expect(prepared.currentHealthSnapshot?.member.name).toBe('Chị Lan');
+
+    // Noise removed, pathology kept
+    expect(prepared.tm[0].ext).toEqual({ pathologicalDiagnosis: 'Viêm dạ dày mạn nhẹ' });
+    expect(prepared.tm[0].notes).toBe('Theo dõi men gan.');
+    expect(prepared.tm[1].adv).toBe('Uống đủ nước và tái khám sau 3 tháng.');
+
+    // Unchanging normal ALP omitted from older visit-1, kept on latest visit-2; >=15% fluctuating GGT kept on both
+    expect(prepared.tm[0].metrics?.map((m) => m.key)).toEqual(['GGT']);
+    expect(prepared.tm[1].metrics?.map((m) => m.key)).toEqual(['ALP', 'GGT']);
+  });
 });

@@ -963,6 +963,72 @@ const DEEPDIVE_EXTRA_ADMIN_KEYS = new Set([
   'department',
 ]);
 
+const BILLING_CONSUMABLE_OR_ID_KEY_PATTERN =
+  /^(?:vat tu(?: tieu hao)?|tieu hao|dung cu(?: y te)?|bang ke(?: chi phi)?|chi phi|thanh toan|hoa don|bien lai|tam ung|dong chi tra|bhyt(?: chi tra)?|tien (?:kham|cong|thuoc|xet nghiem)|don gia|thanh tien|tong (?:tien|cong|thanh toan)|so luong|ghi chu hanh chinh|quay(?: thu ngan)?|billing|invoice|receipt|payment|consumables?|supplies|medical supplies|technical id|file id|drive file id|source file id|event id|member id|uuid)\b/i;
+
+const CLINICAL_NON_NOISE_EXTRACTED_KEYS = new Set([
+  'nhom mau',
+  'rhesus factor',
+  'phan loai the luc',
+  'phan loai suc khoe',
+  'phan loai suc khoe chung',
+]);
+
+export function isBillingOrTechnicalNoiseKey(rawKey: string): boolean {
+  const normKey = normalizeExtractedFieldKey(rawKey);
+  if (!normKey) return false;
+  if (
+    CLINICAL_NON_NOISE_EXTRACTED_KEYS.has(normKey) ||
+    isPathologyExtractedKey(rawKey) ||
+    isClinicalProcedureOrDiagnosisExtractedKey(rawKey)
+  ) {
+    return false;
+  }
+  return (
+    NON_MEDICAL_EXTRACTED_KEYS.has(normKey) ||
+    CLINICAL_DISPLAY_EXTRA_ADMIN_KEYS.has(normKey) ||
+    BILLING_CONSUMABLE_OR_ID_KEY_PATTERN.test(normKey) ||
+    /(?:chi phi|thanh toan|hoa don|bien lai|vat tu tieu hao|tieu hao|dong chi tra|file id|drive id|event id)/i.test(normKey)
+  );
+}
+
+export function stripClinicalTextNoise(rawText?: string, maxLength?: number): string {
+  if (!rawText || typeof rawText !== 'string') return '';
+  const withoutIds = rawText
+    .replace(/\[[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\]/gi, ' ')
+    .replace(/\b(?:SID|PID|driveFileId|sourceFileId|localFileId|eventId|memberId|profileFileId)\s*[:=#-]\s*[A-Za-z0-9._-]{4,}/gi, ' ')
+    .replace(/\b(?:event|evt|member|local|source|drive|profile)_[a-z0-9_-]{6,}\b/gi, ' ');
+
+  const segments = withoutIds
+    .split(/\n+|(?<=[.!?;])\s+/)
+    .map((segment) => segment.trim())
+    .filter(Boolean)
+    .filter((segment) => {
+      const norm = normNoAccents(segment);
+      if (!norm) return false;
+      if (
+        /(?:\bvat tu tieu hao\b|\bbom kim tiem\b|\bgang tay y te\b|\bbong con\b|\bday truyen\b|\bkim luon\b|\bong nghiem edta\b|\bbang ke chi phi\b|\btien cong kham\b|\btong thanh toan\b|\bbien lai thu phi\b|\bbien lai thanh toan\b|\bthanh toan tai quay\b|\bquay thu ngan\b|\bbhyt dong chi tra\b|\bdong chi tra\b|\bthanh tien\b|\bdon gia\b|\bmang theo bien lai\b|\bthe bhyt khi tai kham\b)/i.test(
+          norm,
+        )
+      ) {
+        return false;
+      }
+      if (
+        /\b\d{1,3}(?:[.,]\d{3})+\s*(?:d|vnd)\b/i.test(norm) &&
+        /(?:kham|phi|tien|thu|thanh toan|tong|x\s*\d+|ong|bom|gang|bong|day|kim)/i.test(norm)
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+  const joined = segments.join(' ').replace(/\s+/g, ' ').trim();
+  if (!maxLength || joined.length <= maxLength) return joined;
+  const sliced = joined.slice(0, maxLength);
+  const boundary = Math.max(sliced.lastIndexOf('. '), sliced.lastIndexOf('; '), sliced.lastIndexOf(', '));
+  return (boundary > maxLength * 0.6 ? sliced.slice(0, boundary) : sliced).trim();
+}
+
 const CLINICAL_DISPLAY_EXTRA_ADMIN_KEYS = new Set([
   'para',
   'doi tuong group',
@@ -1174,7 +1240,9 @@ function extractFilteredExtractedFields(
     ) {
       continue;
     }
-    if (options?.includeDeepDiveAdminDrops && DEEPDIVE_EXTRA_ADMIN_KEYS.has(normKey)) continue;
+    if (options?.includeDeepDiveAdminDrops && (DEEPDIVE_EXTRA_ADMIN_KEYS.has(normKey) || isBillingOrTechnicalNoiseKey(rawKey))) {
+      continue;
+    }
     // Bỏ qua giá trị chỉ là URL / số điện thoại / mã vạch thuần số >= 6 chữ số
     if (/^https?:\/\//i.test(strVal) || /^\d{6,}$/.test(strVal)) continue;
 

@@ -718,6 +718,9 @@ async function startServer() {
 
       const requestedModel =
         normalizeModelName(req.body.model, TASK_MODELS.analysis[0]);
+      const fallbackModels = TASK_MODELS.analysis
+        .map((model) => normalizeModelName(model))
+        .filter((model) => model !== requestedModel);
 
       let signal = getGeminiRequestSignal(res);
       if (req.body.stream) {
@@ -730,9 +733,13 @@ async function startServer() {
         const requestSignal = signal;
         if (requestSignal) {
           if (requestSignal.aborted) {
-            streamController.abort(requestSignal.reason);
+            streamController.abort(requestSignal.reason || new Error('Client disconnected.'));
           } else {
-            requestSignal.addEventListener('abort', () => streamController?.abort(requestSignal.reason), { once: true });
+            requestSignal.addEventListener(
+              'abort',
+              () => streamController?.abort(requestSignal.reason || new Error('Client disconnected.')),
+              { once: true },
+            );
           }
         }
         signal = streamController.signal;
@@ -764,8 +771,17 @@ async function startServer() {
         responseMimeType: 'application/json',
         responseSchema: COMPREHENSIVE_ANALYSIS_RESPONSE_SCHEMA,
         preferredModel: requestedModel,
+        fallbackModels,
+        maxPoolPasses: 2,
+        attemptTimeoutMs: GEMINI_TIMEOUTS.analysisAttemptMs,
+        timeoutMs: GEMINI_TIMEOUTS.analysisTotalMs,
         signal,
         clientGeminiKeys: resolveServerGeminiKeys(req.body.clientGeminiKeys),
+        onProgress: (message) => {
+          if (req.body.stream || res.headersSent) {
+            writeSse(res, { type: 'progress', message });
+          }
+        },
       });
 
       const parsed = parseJsonSafely(text);

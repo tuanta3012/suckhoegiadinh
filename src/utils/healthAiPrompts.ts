@@ -10,6 +10,7 @@ import {
   normalizeHealthAssistantHistory,
   type HealthAssistantCitation,
 } from './healthAssistantContext';
+import { isBillingOrTechnicalNoiseKey, stripClinicalTextNoise } from './timelineDisplayFilter';
 
 export type AssistantDetailLevel = 'concise' | 'balanced' | 'detailed';
 
@@ -364,7 +365,7 @@ export function buildSummarizePrompt(memberName: string, member: unknown, profil
 Tóm tắt ngắn, dựa duy nhất trên dữ liệu có cấu trúc đã chuẩn hóa. Không dùng hoặc nhắc lại summary AI cũ:
 
 HỒ SƠ MATRIX (Đã tối ưu):
-${JSON.stringify(pruned, null, 2)}
+${JSON.stringify(pruned)}
 
 Chỉ nêu chẩn đoán, kết quả, diễn tiến, lịch hẹn và mục chờ có trong dữ liệu. Ưu tiên tình trạng đang theo dõi, kết quả bất thường có ngày/giá trị, diễn tiến có đủ phép đo và mục chờ; không biến bất thường đơn lẻ cần rà soát thành chẩn đoán. Không tự chẩn đoán, kê thuốc, tạo lịch hẹn hay gán gợi ý cho bác sĩ. Không coi thiếu dữ liệu là bình thường. Viết tiếng Việt trong 3-5 câu, cô đọng, không lặp danh sách.`;
 }
@@ -509,21 +510,20 @@ export const COMPREHENSIVE_ANALYSIS_RESPONSE_SCHEMA = {
 
 export function buildComprehensiveAnalysisPrompt(memberName: string, member: unknown, profile: unknown): string {
   const pruned = prepareDataForDeepDive(member, profile);
-  return `Bạn là Hội đồng Chuyên gia Y khoa Gia đình & AI Deep-Dive cấp cao.
-Nhiệm vụ: Phân tích 4 lớp y khoa chuyên sâu cho thành viên ${memberName} theo nguyên tắc HAI TẦNG DỮ LIỆU:
-- TẦNG TỔNG QUÁT (100% DÒNG THỜI GIAN): Sử dụng toàn bộ 100% các mốc khám trong "tm" (từ "period.from" đến "period.to") cùng tiền sử bệnh ("h") để có cái nhìn tổng quát về nền tảng sức khỏe, thời điểm khởi phát bệnh lý, các đợt điều trị/nhập viện và diễn tiến dài hạn.
-- TẦNG PHÂN TÍCH CHUYÊN SÂU & KHUYẾN NGHỊ CHUYÊN GIA (TRỌNG TÂM 3 NĂM GẦN NHẤT): Tập trung phân tích sâu vào các mốc thuộc 3 năm gần nhất ("focusWindow", các mốc có "inFocus3Y": true) để đánh giá thực trạng hiện tại, xu hướng biến động cận kỳ và đưa ra lời khuyên y khoa chính xác, thiết thực nhất.
+  return `Hội đồng Chuyên gia Y khoa Gia đình & AI Deep-Dive: Phân tích 4 lớp cho ${memberName} theo 2 tầng:
+- TẦNG TỔNG QUÁT: dùng toàn bộ "tm" ("period.from"→"period.to"), "currentHealthSnapshot" và "h" để nắm nền tảng, khởi phát, nhập viện và diễn tiến dài hạn.
+- TẦNG CHUYÊN SÂU (TRỌNG TÂM 3 NĂM): ưu tiên các mốc "inFocus3Y": true trong "focusWindow" để đánh giá thực trạng hiện tại, xu hướng gần đây và khuyến nghị thực tiễn.
 
-DỮ LIỆU HỒ SƠ SỨC KHỎE (100% dòng thời gian đã cô đọng chống trùng lặp & chuẩn hóa lâm sàng):
-${JSON.stringify(pruned, null, 2)}
-(Chú thích: p=patient, n=name, g=gender, b=birthDate, ageYearsNow/ageYearsAtEvent=tuổi tính từ ngày sinh nếu dữ liệu hợp lệ, h=medicalHistory, totalEvents=số mốc gốc, preparedEvents=số mốc sau gộp sự kiện cùng đợt an toàn, episodeConsolidation=số bản ghi đã gộp theo dấu hiệu trùng/lâm sàng bổ trợ, personalContext=các dữ liệu cá nhân được ghi rõ trong hồ sơ; status=not_recorded nghĩa là hồ sơ không ghi nhận chứ không có nghĩa là không có, currentMedicationContext.status=tracked_active (lịch ứng dụng đang theo dõi), latest_prescription_only (chỉ có đơn gần nhất, chưa xác nhận còn dùng) hoặc not_recorded; startDateBasis cho biết ngày bắt đầu theo lịch tường minh hay ngày của đơn, recordedIndication là chẩn đoán cùng sự kiện chứ chưa chắc chỉ định riêng thuốc, actualUseConfirmedToday chỉ phản ánh nhật ký đã đánh dấu hôm nay, không xác nhận tuân thủ đầy đủ, period=toàn bộ khoảng thời gian hồ sơ, focusWindow=khung 3 năm gần nhất để phân tích chuyên sâu, inFocus3Y=mốc thuộc 3 năm gần nhất, cycles=chu kỳ kinh nguyệt gần nhất nếu có, summary.narrative=bản tóm tắt hồ sơ đã lưu gần nhất và narrativeUpdatedAt=thời điểm tạo bản tóm tắt (dùng làm ngữ cảnh tổng hợp, không thay thế dữ kiện chi tiết trong timeline), summary.clinicalPendingItems=các hạng mục lâm sàng đang chờ kết quả hoặc thiếu đối chiếu, dataReviewAlerts=cảnh báo dữ liệu sai lệch hành chính/sinh hiệu/đột biến đơn lẻ cần kiểm tra lại, tm=toàn bộ timeline theo thứ tự thời gian, d=date, t=title, diag=diagnoses đã khử trùng, meds=medications đã gộp trùng [dos=liều, freq=tần suất, dur=thời gian, inst=hướng dẫn], metrics=chỉ số đã quy đổi về 1 đơn vị chuẩn và 1 khoảng tham chiếu chính [st=normal/warning_high/warning_low/critical_high/critical_low/abnormal, val=value, ref=primaryRefRange, needsReview/reviewNote=cờ cần đối chiếu nếu có], img=kết quả hình ảnh đã gộp trùng giữ đủ finding+conclusion, ext=dữ liệu giải phẫu bệnh & chuyên môn đã lọc nhiễu hành chính, phys=physicalExam, bp=bloodPressure, resultExpected=ngày và hạng mục dự kiến trả kết quả (không phải lịch tái khám), hosp=hospitalization, vacc=vaccinations [target=phòng bệnh, lot=số lô], adv=advice, rec=recommendations, followUp=lịch tái khám)
+DỮ LIỆU HỒ SƠ (JSON đã khử trùng lặp & nhiễu):
+${JSON.stringify(pruned)}
+(Khóa: p=bệnh nhân [n,g,b,ageYearsNow/AtEvent]; currentHealthSnapshot=trạng thái lâm sàng hiện tại đã khử trùng; h=tiền sử; personalContext[status=not_recorded chỉ nghĩa là chưa ghi nhận]; currentMedicationContext[status,actualUseConfirmedToday=nhật ký hôm nay, không khẳng định tuân thủ]; cycles=kinh nguyệt; summary[clinicalPendingItems=mục chờ đối chiếu]; dataReviewAlerts=cờ sai lệch cần kiểm tra; tm=timeline [d=ngày,t=tiêu đề,diag=chẩn đoán,meds=thuốc(dos,freq,dur,inst),metrics=chỉ số(st,val,ref,needsReview),img=CĐHA(finding+conclusion),ext=giải phẫu bệnh/chuyên môn,phys=sinh hiệu/khám,resultExpected=ngày trả KQ,hosp=nội trú,vacc=tiêm chủng,adv/rec=lời dặn,followUp=tái khám])
 
 YÊU CẦU PHÂN TÍCH THEO PHONG CÁCH BÁC SĨ GIA ĐÌNH (BẮT BUỘC):
 Trước khi tạo JSON, đối chiếu dữ kiện nguồn, cờ cần rà soát, tính tương thích standardKey/đơn vị/phương pháp, độ đầy đủ theo thời gian và mức ưu tiên bằng chứng. Không xuất chuỗi suy luận nội bộ; chỉ đưa kết luận ngắn gọn có căn cứ.
 QUY TẮC CHỐNG LẶP & ĐỘ DÀI:
 - Mỗi dữ kiện/nhận định chỉ có một mục trình bày chính: overallAssessment là kết luận tổng quát, không chép danh sách bệnh hoặc diễn tiến chi tiết; chronicSurveillance là nơi duy nhất tóm tắt trạng thái từng bệnh/tổn thương; velocityTrends chỉ nêu xu hướng chỉ số; crossCorrelations chỉ nêu mối liên hệ giữa các nhóm dữ kiện; roadmap chỉ nêu việc cần làm.
 - Không chép lại cùng đoạn, chẩn đoán, số đo hay lời khuyên ở nhiều trường. Khi nhiều lớp cùng liên quan một dữ kiện, chỉ nhắc ngắn để nối ý và dẫn về mục trình bày chính, không lặp toàn bộ.
-- Viết theo gạch ý/câu ngắn, mỗi mục tối đa 2 câu: trạng thái hoặc xu hướng hiện tại → dữ kiện then chốt nhất (ngày, giá trị, đơn vị/khoảng tham chiếu nếu có) → lưu ý tiếp theo nếu cần. Chỉ đưa dữ kiện lịch sử khi giúp giải thích diễn tiến hiện tại.
+- Viết theo gạch ý/câu ngắn, mỗi mục tối đa 2 câu: trạng thái hoặc xu hướng hiện tại → dữ kiện then chốt nhất (ngày, giá trị, đơn vị/khoảng tham chiếu nếu có) → lưu ý tiếp theo nếu cần; tối đa 5 mục cho crossCorrelations/velocityTrends/chronicSurveillance và tối đa 3–4 mục ngắn gọn cho mỗi nhóm trong roadmap. Chỉ đưa dữ kiện lịch sử khi giúp giải thích diễn tiến hiện tại.
 - Chỉ chọn điểm nổi bật có ý nghĩa lâm sàng; gộp các diễn biến ổn định tương tự thay vì kể lại từng mốc. Giữ nguyên chi tiết định lượng cần thiết và cờ needsReview, nhưng không nhồi toàn bộ timeline vào đoạn văn.
 1. TỔNG QUAN & ĐIỂM THAM KHẢO: Dựa trên toàn bộ timeline và tiền sử, sau đó nêu riêng tình trạng gần đây. Tối đa 3 câu; chỉ nêu mức ổn định chung, 1–2 ưu tiên lâm sàng quan trọng nhất và giới hạn dữ liệu. Không liệt kê chi tiết bệnh/tổn thương đã dành cho chronicSurveillance. healthScore chỉ là chỉ báo nội bộ hỗ trợ theo dõi; không nhắc lại điểm hay disclaimer về thang điểm trong overallAssessment và không dùng điểm thay cho nhận định dựa trên bằng chứng, chẩn đoán hoặc tiên lượng.
    - Chấm scoreBreakdown thành đúng 3 trụ cột và không trộn vai trò: clinicalData tối đa 40 điểm, chỉ đánh giá chỉ số đo được so với khoảng tham chiếu có sẵn, độ lệch/số lượng bất thường và needsReview; diseaseBurden tối đa 35 điểm, chỉ đánh giá gánh nặng/tính chất của các bệnh lý nền đồng mắc và tổn thương hiện có; trajectoryAndPrevention tối đa 25 điểm, chỉ đánh giá xu hướng theo thời gian, tính liên tục theo dõi và các khoảng trống/mục chờ đối chiếu. Dùng tuổi tại ngày sự kiện và giới tính chỉ khi khoảng tham chiếu tương ứng được ghi rõ/đáng tin cậy; không tự tạo ngưỡng tuổi.
@@ -816,22 +816,29 @@ function buildCompactAssistantHealthProfile(profile: unknown) {
   const timeline = sortedTimeline.slice(-12).map(stripInternalEventIdentifiers);
   const olderTimelineHighlights = sortedTimeline.slice(0, -12).map((evt) => {
     if (!isRecord(evt)) return evt;
+    const filteredExtracted = isRecord(evt.extractedData)
+      ? Object.fromEntries(
+          Object.entries(evt.extractedData).filter(([key]) => !isBillingOrTechnicalNoiseKey(key)),
+        )
+      : undefined;
+    const cleanedNotes = typeof evt.notes === 'string' ? stripClinicalTextNoise(evt.notes, 300) : '';
+    const cleanedAdvice = typeof evt.advice === 'string' ? stripClinicalTextNoise(evt.advice, 300) : '';
     return {
       date: typeof evt.date === 'string' ? evt.date : undefined,
       title: typeof evt.title === 'string' ? evt.title : undefined,
       type: typeof evt.type === 'string' ? evt.type : undefined,
       facility: typeof evt.facility === 'string' ? evt.facility : undefined,
       ...(Array.isArray(evt.diagnoses) && evt.diagnoses.length > 0 ? { diagnoses: evt.diagnoses } : {}),
-      ...(isRecord(evt.extractedData) && Object.keys(evt.extractedData).length > 0
-        ? { extractedData: evt.extractedData }
+      ...(filteredExtracted && Object.keys(filteredExtracted).length > 0
+        ? { extractedData: filteredExtracted }
         : {}),
       ...(isRecord(evt.physicalExam) ? { physicalExam: evt.physicalExam } : {}),
       ...(Array.isArray(evt.vaccinations) && evt.vaccinations.length > 0
         ? { vaccinations: evt.vaccinations }
         : {}),
       ...(isRecord(evt.hospitalization) ? { hospitalization: evt.hospitalization } : {}),
-      ...(typeof evt.notes === 'string' && evt.notes.trim() ? { notes: evt.notes.trim() } : {}),
-      ...(typeof evt.advice === 'string' && evt.advice.trim() ? { advice: evt.advice.trim() } : {}),
+      ...(cleanedNotes ? { notes: cleanedNotes } : {}),
+      ...(cleanedAdvice ? { advice: cleanedAdvice } : {}),
     };
   });
   const latestPhysicalExamEvent = [...sortedTimeline]
@@ -853,10 +860,11 @@ function buildCompactAssistantHealthProfile(profile: unknown) {
     const evtDate = typeof evt.date === 'string' ? evt.date : '';
     const evtTitle = typeof evt.title === 'string' ? evt.title : undefined;
     for (const [k, v] of Object.entries(evt.extractedData)) {
+      if (isBillingOrTechnicalNoiseKey(k)) continue;
       if (v === null || v === undefined || (typeof v === 'string' && !v.trim())) continue;
       fallbackExtractedData[k] = {
         key: k,
-        value: v,
+        value: typeof v === 'string' ? stripClinicalTextNoise(v, 300) : v,
         date: evtDate,
         ...(evtTitle ? { eventTitle: evtTitle } : {}),
       };

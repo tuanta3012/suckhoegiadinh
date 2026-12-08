@@ -6,6 +6,7 @@ import type {
   HealthEvent,
   HealthMetric,
   HealthProfile,
+  HealthSummaryExtractedEntry,
   ImagingResult,
   JsonValue,
   LabMetadata,
@@ -45,6 +46,7 @@ import {
 import {
   executeGeminiStreamWithPool,
   executeGeminiWithPool,
+  GEMINI_TIMEOUTS,
   researchHealthQuestionWithPool,
 } from './geminiUnifiedExecutor';
 import { getOrCreateSharedGeminiRequestContext } from './geminiRequestContext';
@@ -67,6 +69,10 @@ import {
   sanitizeHealthAssistantValue,
   sanitizeHealthEventForAssistant,
 } from './healthAssistantRetrieval';
+import {
+  isBillingOrTechnicalNoiseKey,
+  stripClinicalTextNoise,
+} from './timelineDisplayFilter';
 
 export type { AssistantDetailLevel };
 
@@ -134,21 +140,85 @@ function isBackendUnavailableError(error: unknown): boolean {
   );
 }
 
+function cleanExtractedDataForDeepDive(raw: HealthEvent['extractedData']): HealthEvent['extractedData'] {
+  if (!raw || !isRecord(raw)) return undefined;
+  const cleanedEntries: Array<[string, JsonValue]> = [];
+  for (const [key, val] of Object.entries(raw)) {
+    if (isBillingOrTechnicalNoiseKey(key)) continue;
+    if (typeof val === 'string') {
+      const cleaned = stripClinicalTextNoise(val, 600);
+      if (cleaned) cleanedEntries.push([key, cleaned]);
+    } else if (typeof val === 'number' || typeof val === 'boolean') {
+      cleanedEntries.push([key, val]);
+    } else if (Array.isArray(val)) {
+      const items = val
+        .map((item) => (typeof item === 'string' ? stripClinicalTextNoise(item, 240) : item))
+        .filter((item) => item !== '' && item !== null && item !== undefined);
+      if (items.length > 0) cleanedEntries.push([key, items.slice(0, 12) as JsonValue]);
+    } else if (isRecord(val)) {
+      const nestedEntries = Object.entries(val).filter(([nestedKey]) => !isBillingOrTechnicalNoiseKey(nestedKey));
+      if (nestedEntries.length > 0) {
+        cleanedEntries.push([key, Object.fromEntries(nestedEntries.slice(0, 12)) as JsonValue]);
+      }
+    }
+  }
+  return cleanedEntries.length > 0 ? Object.fromEntries(cleanedEntries) : undefined;
+}
+
+function cleanSummaryLatestExtractedData(
+  raw?: Record<string, HealthSummaryExtractedEntry>,
+): Record<string, HealthSummaryExtractedEntry> | undefined {
+  if (!raw || !isRecord(raw)) return undefined;
+  const cleanedEntries: Array<[string, HealthSummaryExtractedEntry]> = [];
+  for (const [key, entry] of Object.entries(raw)) {
+    if (isBillingOrTechnicalNoiseKey(key) || !entry || typeof entry !== 'object') continue;
+    const cleanedVal =
+      typeof entry.value === 'string'
+        ? stripClinicalTextNoise(entry.value, 600)
+        : entry.value;
+    if (cleanedVal === '' || cleanedVal === null || cleanedVal === undefined) continue;
+    cleanedEntries.push([
+      key,
+      {
+        ...entry,
+        value: cleanedVal,
+      },
+    ]);
+  }
+  return cleanedEntries.length > 0 ? Object.fromEntries(cleanedEntries) : undefined;
+}
+
 function compactProfileForDeepDive(profile: HealthProfile): HealthProfile {
   const timeline = Array.isArray(profile?.timeline)
     ? [...profile.timeline]
         .sort((a, b) => new Date(a.date || a.recordedAt).getTime() - new Date(b.date || b.recordedAt).getTime())
-        .map((evt) => ({
-          ...evt,
-          additionalSources: undefined,
-          imagingResults: Array.isArray(evt.imagingResults)
-            ? evt.imagingResults.map((img) => ({
-                modality: img.modality,
-                findings: String(img.findings || ''),
-                conclusion: img.conclusion,
-              }))
-            : undefined,
-        }))
+        .map((evt) => {
+          const cleanedNotes = evt.notes ? stripClinicalTextNoise(evt.notes, 900) : undefined;
+          const cleanedAdvice = evt.advice ? stripClinicalTextNoise(evt.advice, 900) : undefined;
+          const cleanedRecs = Array.isArray(evt.recommendations)
+            ? evt.recommendations
+                .map((rec) => stripClinicalTextNoise(rec, 300))
+                .filter(Boolean)
+            : undefined;
+          const cleanedExtractedData = cleanExtractedDataForDeepDive(evt.extractedData);
+          return {
+            ...evt,
+            additionalSources: undefined,
+            ...(cleanedNotes !== undefined ? { notes: cleanedNotes || undefined } : {}),
+            ...(cleanedAdvice !== undefined ? { advice: cleanedAdvice || undefined } : {}),
+            ...(cleanedRecs !== undefined ? { recommendations: cleanedRecs } : {}),
+            ...(evt.extractedData !== undefined ? { extractedData: cleanedExtractedData } : {}),
+            imagingResults: Array.isArray(evt.imagingResults)
+              ? evt.imagingResults.map((img) => ({
+                  modality: img.modality,
+                  findings: stripClinicalTextNoise(String(img.findings || ''), 900) || String(img.findings || ''),
+                  conclusion: img.conclusion
+                    ? (stripClinicalTextNoise(String(img.conclusion), 450) || img.conclusion)
+                    : img.conclusion,
+                }))
+              : undefined,
+          };
+        })
     : [];
   const auditedTimeline =
     timeline.length > 0 ? auditProfileAnomalies(timeline, profile?.member) : [];
@@ -156,6 +226,8 @@ function compactProfileForDeepDive(profile: HealthProfile): HealthProfile {
     auditedTimeline.length > 0
       ? summarizeTimeline(auditedTimeline, profile?.summary?.narrative, profile?.member)
       : undefined;
+  const rawLatestExtracted = computedSummary?.latestExtractedData ?? profile?.summary?.latestExtractedData;
+  const cleanedLatestExtracted = cleanSummaryLatestExtractedData(rawLatestExtracted);
   return {
     schemaVersion: profile?.schemaVersion || 2,
     member: profile?.member,
@@ -169,9 +241,7 @@ function compactProfileForDeepDive(profile: HealthProfile): HealthProfile {
         ? (computedSummary?.latestDiagnoses ?? profile?.summary?.latestDiagnoses ?? []).slice(-15)
         : [],
       latestMetrics: computedSummary?.latestMetrics ?? profile?.summary?.latestMetrics ?? {},
-      ...(computedSummary?.latestExtractedData || profile?.summary?.latestExtractedData
-        ? { latestExtractedData: computedSummary?.latestExtractedData ?? profile?.summary?.latestExtractedData }
-        : {}),
+      ...(cleanedLatestExtracted ? { latestExtractedData: cleanedLatestExtracted } : {}),
       ...(computedSummary?.bloodType || profile?.summary?.bloodType
         ? { bloodType: computedSummary?.bloodType ?? profile?.summary?.bloodType }
         : {}),
@@ -382,6 +452,48 @@ function isHtmlGatewayResponse(response: Response): boolean {
   return response.headers.get('content-type')?.toLowerCase().includes('text/html') ?? false;
 }
 
+const GATEWAY_CONNECT_TIMEOUT_MS = 3_500;
+const GATEWAY_UNAVAILABLE_COOLDOWN_MS = 3 * 60_000;
+const gatewayUnavailableUntilByOrigin = new Map<string, number>();
+
+function getGatewayOriginKey(url: string): string {
+  try {
+    return new URL(url, 'http://localhost').origin;
+  } catch {
+    return url;
+  }
+}
+
+function isGatewayCircuitOpen(url: string): boolean {
+  if (!isNativeApkRuntime()) return false;
+  const origin = getGatewayOriginKey(url);
+  const until = gatewayUnavailableUntilByOrigin.get(origin) ?? 0;
+  if (until <= Date.now()) {
+    if (until > 0) gatewayUnavailableUntilByOrigin.delete(origin);
+    return false;
+  }
+  return true;
+}
+
+function markGatewayUnavailable(url: string): void {
+  if (!isNativeApkRuntime()) return;
+  gatewayUnavailableUntilByOrigin.set(
+    getGatewayOriginKey(url),
+    Date.now() + GATEWAY_UNAVAILABLE_COOLDOWN_MS,
+  );
+}
+
+export function resetGeminiGatewayCircuitBreaker(): void {
+  gatewayUnavailableUntilByOrigin.clear();
+}
+
+function getAnalysisFallbackModels(primaryModel: string): string[] {
+  const normalizedPrimary = normalizeModelName(primaryModel, TASK_MODELS.analysis[0]);
+  return TASK_MODELS.analysis
+    .map((model) => normalizeModelName(model))
+    .filter((model) => model !== normalizedPrimary);
+}
+
 function shouldFallbackToDirectGemini(error: unknown): boolean {
   return isNativeApkRuntime() && isBackendUnavailableError(error);
 }
@@ -391,6 +503,7 @@ async function runDirectGeminiFallback<T>(
   body: Record<string, unknown>,
   clientGeminiKeys: string[],
   requestId: string,
+  options: { signal?: AbortSignal; onProgress?: (message: string) => void } = {},
 ): Promise<T> {
   if (clientGeminiKeys.length === 0) {
     throw new Error('Không kết nối được máy chủ AI và chưa có API key trong Tài nguyên AI để chạy trực tiếp trên thiết bị.');
@@ -412,6 +525,8 @@ async function runDirectGeminiFallback<T>(
       responseMimeType: 'application/json',
       requestContext,
       requestId,
+      signal: options.signal,
+      onProgress: options.onProgress,
     });
     const parsed = parseRobustJson(text);
     result = {
@@ -432,6 +547,8 @@ async function runDirectGeminiFallback<T>(
       responseSchema: SUMMARIZE_RESPONSE_SCHEMA,
       requestContext,
       requestId,
+      signal: options.signal,
+      onProgress: options.onProgress,
     });
     const parsed = parseRobustJson(text);
     result = { success: true, summary: parsed.summary || text, modelUsed };
@@ -445,8 +562,14 @@ async function runDirectGeminiFallback<T>(
       responseMimeType: 'application/json',
       responseSchema: COMPREHENSIVE_ANALYSIS_RESPONSE_SCHEMA,
       preferredModel: model,
+      fallbackModels: getAnalysisFallbackModels(model),
+      maxPoolPasses: 2,
+      attemptTimeoutMs: GEMINI_TIMEOUTS.analysisAttemptMs,
+      timeoutMs: GEMINI_TIMEOUTS.analysisTotalMs,
       requestContext,
       requestId,
+      signal: options.signal,
+      onProgress: options.onProgress,
     });
     result = {
       success: true,
@@ -467,6 +590,7 @@ async function runDirectGeminiFallback<T>(
     const research = await researchHealthQuestionWithPool(question, memberName, {
       requestContext,
       requestId,
+      signal: options.signal,
       extraMemberNames: familyContexts.map((ctx) => ctx.memberName),
       history,
     });
@@ -485,6 +609,8 @@ async function runDirectGeminiFallback<T>(
       systemInstruction: HEALTH_ASSISTANT_SYSTEM_INSTRUCTION,
       requestContext,
       requestId,
+      signal: options.signal,
+      onProgress: options.onProgress,
     });
     result = {
       success: true,
@@ -498,7 +624,58 @@ async function runDirectGeminiFallback<T>(
   return result as T;
 }
 
-async function callGemini<T>(endpoint: string, body: Record<string, unknown>): Promise<T> {
+async function fetchGatewayForClient(
+  url: string,
+  init: Omit<RequestInit, 'signal'>,
+  callerSignal?: AbortSignal,
+  isStreaming = false,
+): Promise<Response> {
+  if (callerSignal?.aborted) {
+    throw callerSignal.reason instanceof Error
+      ? callerSignal.reason
+      : new DOMException('Aborted', 'AbortError');
+  }
+  if (!isNativeApkRuntime()) {
+    return fetch(url, {
+      ...init,
+      ...(callerSignal ? { signal: callerSignal } : {}),
+    });
+  }
+
+  const connectController = new AbortController();
+  let connectTimedOut = false;
+  const onCallerAbort = () => connectController.abort(callerSignal?.reason);
+  callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
+  const timeoutMs = isStreaming ? GATEWAY_CONNECT_TIMEOUT_MS : 10_000;
+  const connectTimer = setTimeout(() => {
+    connectTimedOut = true;
+    connectController.abort(new Error(`Kết nối tới máy chủ AI vượt quá ${Math.round(timeoutMs / 1000)}s.`));
+  }, timeoutMs);
+
+  try {
+    return await fetch(url, {
+      ...init,
+      signal: connectController.signal,
+    });
+  } catch (error) {
+    if (callerSignal?.aborted) {
+      throw error;
+    }
+    if (connectTimedOut) {
+      throw new BackendGatewayError('Kết nối tới máy chủ AI vượt quá thời gian chờ.', 504, { cause: error });
+    }
+    throw error;
+  } finally {
+    clearTimeout(connectTimer);
+    callerSignal?.removeEventListener('abort', onCallerAbort);
+  }
+}
+
+async function callGemini<T>(
+  endpoint: string,
+  body: Record<string, unknown>,
+  options: { signal?: AbortSignal; onProgress?: (message: string) => void } = {},
+): Promise<T> {
   const getDuration = digitizationLogger.startTimer();
   const requestId = createApiRequestId();
   let clientGeminiKeys: string[];
@@ -523,8 +700,11 @@ async function callGemini<T>(endpoint: string, body: Record<string, unknown>): P
   } catch (error) {
     if (isNativeApkRuntime()) {
       try {
-        return await runDirectGeminiFallback<T>(endpoint, body, clientGeminiKeys, requestId);
+        return await runDirectGeminiFallback<T>(endpoint, body, clientGeminiKeys, requestId, options);
       } catch (fallbackError) {
+        if (isRequestCancelledError(fallbackError, options.signal)) {
+          throw fallbackError;
+        }
         const rawInfo = getRawErrorDetails(fallbackError);
         const cleaned = cleanErrorMessage(rawInfo.errorMessage);
         digitizationLogger.log(
@@ -557,11 +737,36 @@ async function callGemini<T>(endpoint: string, body: Record<string, unknown>): P
     throw error;
   }
 
+  if (isGatewayCircuitOpen(url)) {
+    digitizationLogger.log('info', 'api_gateway_circuit_open', 'Bỏ qua gateway đang tạm nghỉ trên APK; chạy trực tiếp qua Gemini SDK.', {
+      requestId,
+      endpoint,
+    });
+    try {
+      return await runDirectGeminiFallback<T>(endpoint, body, clientGeminiKeys, requestId, options);
+    } catch (fallbackError) {
+      if (isRequestCancelledError(fallbackError, options.signal)) {
+        throw fallbackError;
+      }
+      const rawInfo = getRawErrorDetails(fallbackError);
+      const cleaned = cleanErrorMessage(rawInfo.errorMessage);
+      if (fallbackError instanceof Error && fallbackError.message === cleaned) {
+        throw fallbackError;
+      }
+      throw new Error(cleaned, { cause: fallbackError });
+    }
+  }
+
   const maxRetries = 2;
   let lastError: unknown;
   let lastHttpStatus: number | undefined;
 
   for (let attempt = 0; attempt < maxRetries; attempt++) {
+    if (options.signal?.aborted) {
+      throw options.signal.reason instanceof Error
+        ? options.signal.reason
+        : new DOMException('Aborted', 'AbortError');
+    }
     const attemptStartedAt = Date.now();
     lastHttpStatus = undefined;
     try {
@@ -579,11 +784,16 @@ async function callGemini<T>(endpoint: string, body: Record<string, unknown>): P
         console.warn('[Gemini Service] Could not attach auth token:', e);
       }
 
-      const response = await fetch(url, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ ...body, clientGeminiKeys }),
-      });
+      const response = await fetchGatewayForClient(
+        url,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ ...body, clientGeminiKeys }),
+        },
+        options.signal,
+        body.stream === true,
+      );
 
       if (!response.ok) {
         const status = response.status;
@@ -596,7 +806,7 @@ async function callGemini<T>(endpoint: string, body: Record<string, unknown>): P
             { isMissingGatewayRoute: true },
           );
         }
-        if ((status === 502 || status === 503 || status === 504) && attempt < maxRetries - 1) {
+        if ((status === 502 || status === 503 || status === 504) && attempt < maxRetries - 1 && !isNativeApkRuntime()) {
           const backoff = (attempt + 1) * 1500;
           digitizationLogger.log('warn', 'api_attempt_retry', 'Gemini gateway trả lỗi tạm thời; sẽ thử lại.', {
             requestId,
@@ -607,7 +817,7 @@ async function callGemini<T>(endpoint: string, body: Record<string, unknown>): P
             backoffMs: backoff,
           });
           await response.text();
-          await sleep(backoff);
+          await sleep(backoff, options.signal);
           continue;
         }
         if (status === 502 || status === 503 || status === 504) {
@@ -645,33 +855,49 @@ async function callGemini<T>(endpoint: string, body: Record<string, unknown>): P
       if (response.headers.get('content-type')?.toLowerCase().includes('text/event-stream')) {
         const reader = response.body?.getReader();
         if (!reader) throw new Error(`Server Gemini (${endpoint}) không thể khởi tạo luồng dữ liệu.`);
+        const cancelReaderOnAbort = () => {
+          void reader.cancel().catch(() => {});
+        };
+        options.signal?.addEventListener('abort', cancelReaderOnAbort, { once: true });
         const decoder = new TextDecoder();
         let buffer = '';
         let completedPayload: T | null = null;
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split('\n');
-          buffer = lines.pop() || '';
-          for (const line of lines) {
-            if (!line.startsWith('data: ')) continue;
-            const raw = line.slice(6).trim();
-            if (!raw || raw === '[DONE]') continue;
-            let event: unknown;
-            try {
-              event = JSON.parse(raw);
-            } catch {
-              continue;
+        try {
+          while (true) {
+            if (options.signal?.aborted) {
+              throw options.signal.reason instanceof Error
+                ? options.signal.reason
+                : new DOMException('Aborted', 'AbortError');
             }
-            if (!isRecord(event)) continue;
-            if (event.type === 'error') {
-              throw new Error(typeof event.error === 'string' ? event.error : 'Lỗi xử lý từ server AI.');
-            }
-            if (event.type === 'complete') {
-              completedPayload = event as unknown as T;
+            const { done, value } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split('\n');
+            buffer = lines.pop() || '';
+            for (const line of lines) {
+              if (!line.startsWith('data: ')) continue;
+              const raw = line.slice(6).trim();
+              if (!raw || raw === '[DONE]') continue;
+              let event: unknown;
+              try {
+                event = JSON.parse(raw);
+              } catch {
+                continue;
+              }
+              if (!isRecord(event)) continue;
+              if (event.type === 'progress' && typeof event.message === 'string') {
+                options.onProgress?.(event.message);
+              }
+              if (event.type === 'error') {
+                throw new Error(typeof event.error === 'string' ? event.error : 'Lỗi xử lý từ server AI.');
+              }
+              if (event.type === 'complete') {
+                completedPayload = event as unknown as T;
+              }
             }
           }
+        } finally {
+          options.signal?.removeEventListener('abort', cancelReaderOnAbort);
         }
         if (!completedPayload) {
           throw new Error(`Server Gemini (${endpoint}) kết thúc luồng nhưng chưa trả về kết quả.`);
@@ -690,6 +916,9 @@ async function callGemini<T>(endpoint: string, body: Record<string, unknown>): P
       );
       return data;
     } catch (error) {
+      if (options.signal?.aborted || isRequestCancelledError(error, options.signal)) {
+        throw error;
+      }
       lastError = error;
       const errInfo = getRawErrorDetails(error);
       digitizationLogger.log(
@@ -707,9 +936,12 @@ async function callGemini<T>(endpoint: string, body: Record<string, unknown>): P
         },
         Date.now() - attemptStartedAt,
       );
+      if (isBackendUnavailableError(error)) {
+        markGatewayUnavailable(url);
+      }
       if (shouldFallbackToDirectGemini(error)) {
         try {
-          return await runDirectGeminiFallback<T>(endpoint, body, clientGeminiKeys, requestId);
+          return await runDirectGeminiFallback<T>(endpoint, body, clientGeminiKeys, requestId, options);
         } catch (fallbackError) {
           lastError = fallbackError;
           break;
@@ -723,7 +955,7 @@ async function callGemini<T>(endpoint: string, body: Record<string, unknown>): P
           'Không kết nối được Gemini gateway; sẽ thử lại.',
           { requestId, endpoint, attempt: attempt + 1, nextAttempt: attempt + 2, backoffMs: backoff },
         );
-        await sleep(backoff);
+        await sleep(backoff, options.signal);
         continue;
       }
       break;
@@ -1326,6 +1558,13 @@ async function callGeminiStream(
   const clientGeminiKeys = await getSharedGeminiKeysForRequest();
   const url = buildApiUrl(`/api/gemini/${endpoint}`);
 
+  if (isGatewayCircuitOpen(url)) {
+    throw new BackendGatewayError(
+      'Máy chủ AI đang tạm gián đoạn; chuyển sang xử lý trực tiếp trên thiết bị.',
+      503,
+    );
+  }
+
   const maxRetries = 2;
   let response: Response | undefined;
   for (let attempt = 0; attempt < maxRetries; attempt++) {
@@ -1347,18 +1586,25 @@ async function callGeminiStream(
     }
 
     try {
-      response = await fetch(url, {
-        method: 'POST',
-        headers,
-        signal: options.signal,
-        body: JSON.stringify({ ...body, stream: true, clientGeminiKeys }),
-      });
+      response = await fetchGatewayForClient(
+        url,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ ...body, stream: true, clientGeminiKeys }),
+        },
+        options.signal,
+        true,
+      );
     } catch (error) {
       if (options.signal?.aborted) {
         throw error;
       }
+      if (isBackendUnavailableError(error)) {
+        markGatewayUnavailable(url);
+      }
       if (isUnreachableBackendError(error) && attempt < maxRetries - 1 && !canFallbackOnMissingGatewayRoute()) {
-        await sleep((attempt + 1) * 1200);
+        await sleep((attempt + 1) * 1200, options.signal);
         continue;
       }
       const errInfo = getRawErrorDetails(error);
@@ -1376,15 +1622,16 @@ async function callGeminiStream(
       const status = response.status;
       if (canFallbackOnMissingGatewayRoute() && (status === 404 || isHtmlGatewayResponse(response))) {
         await response.text().catch(() => '');
+        markGatewayUnavailable(url);
         throw new BackendGatewayError(
           `Không tìm thấy route Gemini backend cho stream (HTTP ${status}).`,
           status,
           { isMissingGatewayRoute: true },
         );
       }
-      if ((status === 502 || status === 503 || status === 504) && attempt < maxRetries - 1) {
+      if ((status === 502 || status === 503 || status === 504) && attempt < maxRetries - 1 && !isNativeApkRuntime()) {
         await response.text().catch(() => '');
-        await sleep((attempt + 1) * 1500);
+        await sleep((attempt + 1) * 1500, options.signal);
         continue;
       }
       const isTransientOrRateLimit = status === 429 || status === 502 || status === 503 || status === 504;
@@ -1401,6 +1648,7 @@ async function callGeminiStream(
         Date.now() - requestStartedAt,
       );
       if (status === 502 || status === 503 || status === 504) {
+        markGatewayUnavailable(url);
         const textBody = await response.text().catch(() => '');
         throw new BackendGatewayError(
           textBody.trim() || `Server Gemini (${endpoint}) gặp sự cố tạm thời (HTTP ${status}).`,
@@ -1723,6 +1971,7 @@ export async function analyzeComprehensiveHealth(
   member: FamilyMember,
   profile: HealthProfile,
   model: string = getPreferredAnalysisModel?.() || 'gemini-4-hydrogen',
+  options: { signal?: AbortSignal; onProgress?: (message: string) => void } = {},
 ): Promise<{ result: AiDeepAnalysisResult; aiAnalysis: AiAnalysisBlock; modelUsed?: string }> {
   if (!isNarrativeSummaryCurrent(profile)) {
     throw new Error('Bản tóm tắt hồ sơ đã cũ hoặc chưa được lưu. Hãy cập nhật tóm tắt trước khi phân tích 4 lớp.');
@@ -1743,12 +1992,16 @@ export async function analyzeComprehensiveHealth(
       result: AiDeepAnalysisResult;
       aiAnalysis?: AiAnalysisBlock;
       modelUsed?: string;
-    }>('analyze-comprehensive', {
-      member,
-      profile: compactedProfile,
-      model,
-      stream: true,
-    });
+    }>(
+      'analyze-comprehensive',
+      {
+        member,
+        profile: compactedProfile,
+        model,
+        stream: true,
+      },
+      options,
+    );
 
     const rawResult: Record<string, unknown> = isRecord(data?.result) ? data.result : {};
     const normalized = normalizeComprehensiveAnalysisPayload({ result: rawResult }, member.name);
@@ -1788,6 +2041,16 @@ export async function analyzeComprehensiveHealth(
     };
   } catch (error) {
     const durationMs = getDuration();
+    if (isRequestCancelledError(error, options.signal)) {
+      digitizationLogger.log(
+        'warn',
+        'deep_analysis_cancelled',
+        `Đã dừng phân tích chuyên sâu cho ${member.name}.`,
+        { memberId: member.id, model },
+        durationMs,
+      );
+      throw error;
+    }
     const errInfo = getRawErrorDetails(error);
     digitizationLogger.log(
       'error',

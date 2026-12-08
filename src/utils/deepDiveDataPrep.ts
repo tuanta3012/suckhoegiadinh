@@ -13,8 +13,12 @@ import { cleanAndNormalizeHealthProfile } from './clinicalProfileNormalizer';
 import {
   distillHealthEventForDisplay,
   distillMedicalExtractedDataForDeepDive,
+  isBillingOrTechnicalNoiseKey,
+  isPathologyExtractedKey,
+  stripClinicalTextNoise,
 } from './timelineDisplayFilter';
 import { buildDailyMedicationSchedule } from './medicationReminderService';
+import { buildCurrentHealthSnapshot } from './healthCurrentSnapshot';
 
 const CORE_INDICATOR_KEYWORDS = [
   'GLUCOSE', 'GLU', 'HBA1C',
@@ -110,16 +114,18 @@ function collectPersonalContext(profile: any, events: HealthEvent[]) {
     value: unknown,
     event?: HealthEvent,
   ) => {
-    const text = contextValueToText(value);
+    if (isBillingOrTechnicalNoiseKey(label)) return;
+    const rawText = contextValueToText(value);
+    const text = stripClinicalTextNoise(rawText, 220);
     if (!text) return;
     const entryKey = `${category}:${normalizeContextKey(label)}:${normalizeContextKey(text)}:${event?.date || ''}`;
-    if (seen.has(entryKey)) return;
+    if (seen.has(entryKey) || entries[category].length >= 5) return;
     seen.add(entryKey);
     entries[category].push({
-      label,
+      label: label.slice(0, 80),
       value: text,
       ...(event?.date ? { date: event.date } : {}),
-      ...(event?.title ? { eventTitle: event.title } : {}),
+      ...(event?.title ? { eventTitle: event.title.slice(0, 100) } : {}),
     });
   };
   const visit = (
@@ -331,16 +337,37 @@ export function prepareDataForDeepDive(member: any, profile: any) {
   let recent3YearsEventCount = 0;
   let historicalBefore3YearsCount = 0;
 
-  const prunedEvents = sortedEvents.map((evt) => {
+  const parseNumericMetricVal = (valText: string): number | undefined => {
+    const cleaned = valText.replace(/,/g, '.').match(/-?\d+(?:\.\d+)?/);
+    if (!cleaned) return undefined;
+    const num = Number(cleaned[0]);
+    return Number.isFinite(num) ? num : undefined;
+  };
+
+  interface PreDistilledMetricEntry {
+    name: string;
+    key: string;
+    seriesKey: string;
+    val: string;
+    unit: string;
+    st: string;
+    isAbnormal: boolean;
+    isCore: boolean;
+    needsReview: boolean;
+    reviewNote?: string;
+    ref?: string;
+    numericVal?: number;
+  }
+
+  const perEventDistilled = sortedEvents.map((evt) => {
     const evtTs = new Date(evt.date || evt.recordedAt || 0).getTime();
     const inFocus3Y = Number.isFinite(evtTs) && evtTs >= focusStartMs;
     if (inFocus3Y) recent3YearsEventCount++;
     else historicalBefore3YearsCount++;
 
     const distilled = distillHealthEventForDisplay(evt);
-
-    const metrics = distilled.metrics
-      .map((m: HealthMetric) => {
+    const candidateMetrics: PreDistilledMetricEntry[] = distilled.metrics
+      .map((m: HealthMetric): PreDistilledMetricEntry | null => {
         const displayOrRaw = distilled.metricDisplayNames.get(m) || String(m.name || '');
         const cleanName = sanitizeMetricName(displayOrRaw);
         const standardKey = getHealthMetricStandardKey(m).toUpperCase();
@@ -352,39 +379,150 @@ export function prepareDataForDeepDive(member: any, profile: any) {
               ? 'abnormal'
               : 'unknown';
         const isCore = isCoreIndicator(standardKey, cleanName);
-
-        // Trong 3 năm gần nhất: giữ toàn bộ chỉ số đã khử trùng; trước 3 năm: giữ toàn bộ chỉ số bất thường thực sự và chỉ số cốt lõi
-        if (inFocus3Y || isAbnormal || isCore || m.needsReview) {
-          const unified = formatUnifiedMetricForDisplay(m, resolvedGender);
-          const refOut = unified.primaryRefRangeText || m.refRange;
-          return {
-            name: cleanName,
-            key: standardKey,
-            val: unified.valueText,
-            unit: unified.unitText,
-            st,
-            ...(refOut ? { ref: refOut } : {}),
-            ...(m.needsReview
-              ? {
-                  needsReview: true,
-                  ...(m.reviewNote ? { reviewNote: m.reviewNote } : {}),
-                }
-              : {}),
-          };
+        if (!(inFocus3Y || isAbnormal || isCore || m.needsReview)) {
+          return null;
         }
-
-        return null;
+        const unified = formatUnifiedMetricForDisplay(m, resolvedGender);
+        const refOut = (unified.primaryRefRangeText || m.refRange || '').trim().slice(0, 80);
+        const seriesKey = standardKey && standardKey !== 'OTHER'
+          ? standardKey
+          : normalizeContextKey(cleanName);
+        return {
+          name: cleanName.slice(0, 80),
+          key: standardKey,
+          seriesKey,
+          val: String(unified.valueText).slice(0, 60),
+          unit: String(unified.unitText || '').slice(0, 32),
+          st,
+          isAbnormal: isAbnormal || (st !== 'normal' && st !== 'unknown'),
+          isCore,
+          needsReview: Boolean(m.needsReview),
+          ...(m.reviewNote ? { reviewNote: stripClinicalTextNoise(m.reviewNote, 160) } : {}),
+          ...(refOut ? { ref: refOut } : {}),
+          numericVal: parseNumericMetricVal(String(unified.valueText)),
+        };
       })
-      .filter((m): m is NonNullable<typeof m> => m !== null);
+      .filter((m): m is PreDistilledMetricEntry => m !== null);
 
-    // Giữ trọn vẹn finding + conclusion sau khi đã gộp bản trùng lặp
+    return { evt, inFocus3Y, distilled, candidateMetrics };
+  });
+
+  // Track which metrics show abnormal values, status transitions, or notable fluctuations across visits
+  const seriesStats = new Map<
+    string,
+    {
+      latestEventIndex: number;
+      hasAbnormalOrReview: boolean;
+      statuses: Set<string>;
+      minVal?: number;
+      maxVal?: number;
+      distinctTextVals: Set<string>;
+    }
+  >();
+
+  perEventDistilled.forEach((entry, eventIdx) => {
+    for (const metric of entry.candidateMetrics) {
+      const existing = seriesStats.get(metric.seriesKey) || {
+        latestEventIndex: eventIdx,
+        hasAbnormalOrReview: false,
+        statuses: new Set<string>(),
+        distinctTextVals: new Set<string>(),
+      };
+      existing.latestEventIndex = eventIdx;
+      if (metric.isAbnormal || metric.needsReview) existing.hasAbnormalOrReview = true;
+      existing.statuses.add(metric.st);
+      if (metric.numericVal !== undefined) {
+        existing.minVal = existing.minVal === undefined ? metric.numericVal : Math.min(existing.minVal, metric.numericVal);
+        existing.maxVal = existing.maxVal === undefined ? metric.numericVal : Math.max(existing.maxVal, metric.numericVal);
+      } else {
+        existing.distinctTextVals.add(normalizeContextKey(metric.val));
+      }
+      seriesStats.set(metric.seriesKey, existing);
+    }
+  });
+
+  const dynamicSeriesKeys = new Set<string>();
+  for (const [seriesKey, stat] of seriesStats.entries()) {
+    const hasNotableNumericChange =
+      stat.minVal !== undefined &&
+      stat.maxVal !== undefined &&
+      stat.maxVal !== stat.minVal &&
+      (Math.abs(stat.minVal) < 1e-6 ? stat.maxVal > 0 : (stat.maxVal - stat.minVal) / Math.max(Math.abs(stat.minVal), 1e-6) >= 0.15);
+    if (
+      stat.hasAbnormalOrReview ||
+      stat.statuses.size > 1 ||
+      hasNotableNumericChange ||
+      stat.distinctTextVals.size > 1
+    ) {
+      dynamicSeriesKeys.add(seriesKey);
+    }
+  }
+
+  const boundExtractedData = (rawExt?: Record<string, JsonValue>): Record<string, JsonValue> | undefined => {
+    if (!rawExt) return undefined;
+    const entries = Object.entries(rawExt)
+      .filter(([key]) => !isBillingOrTechnicalNoiseKey(key))
+      .sort(([keyA], [keyB]) => Number(isPathologyExtractedKey(keyB)) - Number(isPathologyExtractedKey(keyA)));
+    const result: Record<string, JsonValue> = {};
+    let totalChars = 0;
+    for (const [key, val] of entries) {
+      if (Object.keys(result).length >= 12) break;
+      const isPathology = isPathologyExtractedKey(key);
+      const maxFieldChars = isPathology ? 800 : 320;
+      let cleanedVal: JsonValue = val;
+      if (typeof val === 'string') {
+        const cleanedText = stripClinicalTextNoise(val, maxFieldChars);
+        if (!cleanedText) continue;
+        cleanedVal = cleanedText;
+      } else if (Array.isArray(val)) {
+        cleanedVal = val.slice(0, 8).map((item) =>
+          typeof item === 'string' ? stripClinicalTextNoise(item, 180) : item,
+        );
+      }
+      const nextSerializedLen = JSON.stringify(cleanedVal).length + key.length;
+      if (totalChars > 0 && totalChars + nextSerializedLen > 1_600 && !isPathology) {
+        continue;
+      }
+      result[key] = cleanedVal;
+      totalChars += nextSerializedLen;
+    }
+    return Object.keys(result).length > 0 ? result : undefined;
+  };
+
+  const prunedEvents = perEventDistilled.map(({ evt, inFocus3Y, distilled, candidateMetrics }, eventIdx) => {
+    const filteredMetrics = candidateMetrics
+      .filter((m) => {
+        if (m.isAbnormal || m.needsReview || dynamicSeriesKeys.has(m.seriesKey)) {
+          return true;
+        }
+        const stat = seriesStats.get(m.seriesKey);
+        return stat?.latestEventIndex === eventIdx;
+      })
+      .sort((a, b) => Number(b.isAbnormal || b.needsReview) - Number(a.isAbnormal || a.needsReview))
+      .slice(0, inFocus3Y ? 45 : 25)
+      .map((m) => ({
+        name: m.name,
+        key: m.key,
+        val: m.val,
+        unit: m.unit,
+        st: m.st,
+        ...(m.ref ? { ref: m.ref } : {}),
+        ...(m.needsReview
+          ? {
+              needsReview: true,
+              ...(m.reviewNote ? { reviewNote: m.reviewNote } : {}),
+            }
+          : {}),
+      }));
+
+    // Giữ trọn vẹn finding + conclusion (đã làm sạch & giới hạn độ dài hợp lý)
     const imagingResults = distilled.imagingResults
       .map((img) => {
-        const conclusion = String(img.conclusion || '').trim();
-        const finding = String(img.findings || '').trim();
+        const conclusion = stripClinicalTextNoise(String(img.conclusion || ''), 250);
+        const finding = stripClinicalTextNoise(String(img.findings || ''), 450);
         if (!conclusion && !finding) return null;
         return {
-          mod: img.modality || 'Chẩn đoán hình ảnh',
+          mod: (img.modality || 'Chẩn đoán hình ảnh').slice(0, 80),
           ...(finding ? { finding } : {}),
           ...(conclusion ? { conclusion } : {}),
         };
@@ -392,51 +530,54 @@ export function prepareDataForDeepDive(member: any, profile: any) {
       .filter((img): img is NonNullable<typeof img> => img !== null);
 
     const meds = distilled.medications
-      .slice(0, inFocus3Y ? 40 : 20)
-      .map((med) => ({
-        n: med.name.trim(),
-        ...(med.dosage ? { dos: String(med.dosage).trim() } : {}),
-        ...(med.frequency ? { freq: String(med.frequency).trim() } : {}),
-        ...(med.duration ? { dur: String(med.duration).trim() } : {}),
-        ...(med.showInstructions && med.instructions
-          ? { inst: String(med.instructions).trim() }
-          : {}),
-      }));
+      .slice(0, inFocus3Y ? 20 : 12)
+      .map((med) => {
+        const cleanInst = med.showInstructions && med.instructions
+          ? stripClinicalTextNoise(String(med.instructions), 120)
+          : '';
+        return {
+          n: med.name.trim().slice(0, 100),
+          ...(med.dosage ? { dos: String(med.dosage).trim().slice(0, 60) } : {}),
+          ...(med.frequency ? { freq: String(med.frequency).trim().slice(0, 60) } : {}),
+          ...(med.duration ? { dur: String(med.duration).trim().slice(0, 40) } : {}),
+          ...(cleanInst ? { inst: cleanInst } : {}),
+        };
+      });
 
     const vacc = Array.isArray(evt.vaccinations)
       ? evt.vaccinations
           .filter((v) => v && typeof v.vaccineName === 'string' && v.vaccineName.trim())
-          .slice(0, 15)
+          .slice(0, 12)
           .map((v) => ({
-            n: v.vaccineName.trim(),
-            ...(v.targetDisease ? { target: String(v.targetDisease).trim() } : {}),
+            n: v.vaccineName.trim().slice(0, 100),
+            ...(v.targetDisease ? { target: String(v.targetDisease).trim().slice(0, 80) } : {}),
             ...(v.doseNumber !== undefined ? { dose: v.doseNumber } : {}),
-            ...(v.lotNumber ? { lot: String(v.lotNumber).trim() } : {}),
+            ...(v.lotNumber ? { lot: String(v.lotNumber).trim().slice(0, 40) } : {}),
             ...(v.administeredDate ? { d: v.administeredDate } : {}),
           }))
       : [];
 
+    const hospSummary = evt.hospitalization?.treatmentSummary
+      ? stripClinicalTextNoise(String(evt.hospitalization.treatmentSummary), 600)
+      : '';
+    const hospSurgery = evt.hospitalization?.surgicalNotes
+      ? stripClinicalTextNoise(String(evt.hospitalization.surgicalNotes), 600)
+      : '';
     const hosp = evt.hospitalization && typeof evt.hospitalization === 'object'
       ? {
           ...(evt.hospitalization.admissionDate ? { adm: evt.hospitalization.admissionDate } : {}),
           ...(evt.hospitalization.dischargeDate ? { dis: evt.hospitalization.dischargeDate } : {}),
           ...(evt.hospitalization.department
-            ? { dept: String(evt.hospitalization.department).trim() }
+            ? { dept: String(evt.hospitalization.department).trim().slice(0, 80) }
             : {}),
-          ...(evt.hospitalization.treatmentSummary
-            ? { summary: String(evt.hospitalization.treatmentSummary).trim().slice(0, 1500) }
-            : {}),
-          ...(evt.hospitalization.surgicalNotes
-            ? { surgery: String(evt.hospitalization.surgicalNotes).trim().slice(0, 1500) }
-            : {}),
+          ...(hospSummary ? { summary: hospSummary } : {}),
+          ...(hospSurgery ? { surgery: hospSurgery } : {}),
         }
       : undefined;
 
-    const extractedData: Record<string, JsonValue> | undefined =
-      distillMedicalExtractedDataForDeepDive(
-        evt,
-        distilled.advice || '',
-      );
+    const extractedData = boundExtractedData(
+      distillMedicalExtractedDataForDeepDive(evt, distilled.advice || ''),
+    );
 
     const physicalExam = evt.physicalExam;
     const phys = physicalExam || evt.vitals
@@ -476,37 +617,44 @@ export function prepareDataForDeepDive(member: any, profile: any) {
           ...(physicalExam?.needsReview
             ? {
                 needsReview: true,
-                ...(physicalExam.reviewNote ? { reviewNote: physicalExam.reviewNote } : {}),
+                ...(physicalExam.reviewNote ? { reviewNote: stripClinicalTextNoise(physicalExam.reviewNote, 160) } : {}),
               }
             : {}),
         }
       : undefined;
 
+    const cleanAdvice = distilled.advice ? stripClinicalTextNoise(distilled.advice, 500) : '';
+    const cleanNotes = distilled.notes ? stripClinicalTextNoise(distilled.notes, 350) : '';
+    const cleanRecs = distilled.recommendations
+      .map((item) => stripClinicalTextNoise(item, 180))
+      .filter(Boolean)
+      .slice(0, 8);
+
     return {
       d: evt.date,
       inFocus3Y,
-      t: evt.title,
+      t: String(evt.title || '').slice(0, 120),
       type: evt.type,
       ...(calculateAgeAtDate(birthDate, evt.date || evt.recordedAt) !== undefined
         ? { ageYearsAtEvent: calculateAgeAtDate(birthDate, evt.date || evt.recordedAt) }
         : {}),
-      facility: distilled.facility || evt.facility,
-      diag: distilled.diagnoses.slice(0, 40),
+      facility: (distilled.facility || evt.facility || '').slice(0, 100) || undefined,
+      diag: distilled.diagnoses.slice(0, 20).map((d) => d.slice(0, 160)),
       ...(meds.length > 0 ? { meds } : {}),
-      ...(metrics.length > 0 ? { metrics: metrics.slice(0, inFocus3Y ? 200 : 100) } : {}),
-      ...(imagingResults.length > 0 ? { img: imagingResults.slice(0, 30) } : {}),
+      ...(filteredMetrics.length > 0 ? { metrics: filteredMetrics } : {}),
+      ...(imagingResults.length > 0 ? { img: imagingResults.slice(0, 15) } : {}),
       ...(vacc.length > 0 ? { vacc } : {}),
       ...(hosp && Object.keys(hosp).length > 0 ? { hosp } : {}),
       ...(extractedData && Object.keys(extractedData).length > 0 ? { ext: extractedData } : {}),
-      ...(distilled.advice ? { adv: distilled.advice } : {}),
-      ...(distilled.recommendations.length > 0 ? { rec: distilled.recommendations } : {}),
-      ...(distilled.notes ? { notes: distilled.notes } : {}),
-      ...(distilled.followUpText ? { followUp: distilled.followUpText } : {}),
+      ...(cleanAdvice ? { adv: cleanAdvice } : {}),
+      ...(cleanRecs.length > 0 ? { rec: cleanRecs } : {}),
+      ...(cleanNotes ? { notes: cleanNotes } : {}),
+      ...(distilled.followUpText ? { followUp: distilled.followUpText.slice(0, 120) } : {}),
       ...(evt.expectedResultDate || evt.expectedResultDescription
         ? {
             resultExpected: {
               ...(evt.expectedResultDate ? { date: evt.expectedResultDate } : {}),
-              ...(evt.expectedResultDescription ? { item: evt.expectedResultDescription } : {}),
+              ...(evt.expectedResultDescription ? { item: evt.expectedResultDescription.slice(0, 120) } : {}),
             },
           }
         : {}),
@@ -514,7 +662,7 @@ export function prepareDataForDeepDive(member: any, profile: any) {
       ...(evt.needsReview
         ? {
             needsReview: true,
-            ...(evt.reviewNote ? { reviewNote: evt.reviewNote } : {}),
+            ...(evt.reviewNote ? { reviewNote: stripClinicalTextNoise(evt.reviewNote, 160) } : {}),
           }
         : {}),
     };
@@ -542,8 +690,18 @@ export function prepareDataForDeepDive(member: any, profile: any) {
 
   const reviewAlerts = sortedEvents
     .filter((evt) => Boolean(evt.needsReview && evt.reviewNote))
-    .map((evt) => `${evt.date || 'N/A'} (${evt.title}): ${evt.reviewNote}`)
-    .slice(0, 25);
+    .map((evt) => `${evt.date || 'N/A'} (${evt.title}): ${stripClinicalTextNoise(evt.reviewNote, 160)}`)
+    .slice(0, 20);
+
+  const snapshotMember: FamilyMember = (member && typeof member === 'object' ? member : normalizedProfile?.member) || {
+    id: 'member',
+    name: memberName,
+    driveFolderId: '',
+    profileFileId: '',
+  };
+  const currentHealthSnapshot = normalizedProfile && typeof normalizedProfile === 'object'
+    ? buildCurrentHealthSnapshot(snapshotMember, normalizedProfile as HealthProfile)
+    : undefined;
 
   return {
     p: {
@@ -554,6 +712,7 @@ export function prepareDataForDeepDive(member: any, profile: any) {
         ? { ageYearsNow: calculateAgeAtDate(birthDate, new Date().toISOString().slice(0, 10)) }
         : {}),
     },
+    ...(currentHealthSnapshot ? { currentHealthSnapshot } : {}),
     h: medicalHistory,
     totalEvents: originalEventCount,
     preparedEvents: preparedEventCount,
@@ -582,15 +741,17 @@ export function prepareDataForDeepDive(member: any, profile: any) {
           summary: {
             latestEventDate: normalizedProfile.summary.latestEventDate,
             latestDiagnoses: Array.isArray(normalizedProfile.summary.latestDiagnoses)
-              ? normalizedProfile.summary.latestDiagnoses.slice(0, 30)
+              ? normalizedProfile.summary.latestDiagnoses.slice(0, 15)
               : [],
             ...(normalizedProfile.summary.bloodType ? { bloodType: normalizedProfile.summary.bloodType } : {}),
             nextFollowUp: normalizedProfile.summary.nextFollowUp,
             ...(Array.isArray(normalizedProfile.summary.clinicalPendingItems) &&
             normalizedProfile.summary.clinicalPendingItems.length > 0
-              ? { clinicalPendingItems: normalizedProfile.summary.clinicalPendingItems }
+              ? { clinicalPendingItems: normalizedProfile.summary.clinicalPendingItems.slice(0, 15) }
               : {}),
-            ...(normalizedProfile.summary.narrative ? { narrative: normalizedProfile.summary.narrative } : {}),
+            ...(normalizedProfile.summary.narrative
+              ? { narrative: String(normalizedProfile.summary.narrative).slice(0, 700) }
+              : {}),
             ...(normalizedProfile.summary.narrativeUpdatedAt
               ? { narrativeUpdatedAt: normalizedProfile.summary.narrativeUpdatedAt }
               : {}),

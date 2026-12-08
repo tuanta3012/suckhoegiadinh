@@ -658,5 +658,74 @@ describe('Gemini unified executor', () => {
     expect(generateContentMock).toHaveBeenCalledTimes(1);
     expect(generateContentMock.mock.calls[0][0].model).toBe('gemini-3.5-flash-lite');
   });
+
+  it('converts internal attempt AbortError ("signal is aborted without reason") into TimeoutError and falls back to next key/model', async () => {
+    const progressMessages: string[] = [];
+    generateContentMock
+      .mockImplementationOnce(async () => {
+        const abortErr = new Error('signal is aborted without reason');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      })
+      .mockResolvedValueOnce({ text: 'Recovered via gemini-3.8-flash after timeout.' });
+
+    const requestContext = createGeminiRequestContext([
+      'AIzaSy-timeout-key-0123456789012345678901234567890',
+    ]);
+
+    const res = await executeGeminiWithPool({
+      task: 'analysis',
+      preferredModel: 'gemini-4-hydrogen',
+      fallbackModels: ['gemini-3.8-flash'],
+      contents: [{ text: 'Analyze 4 layers' }],
+      requestContext,
+      maxPoolPasses: 1,
+      attemptTimeoutMs: 28_000,
+      timeoutMs: 95_000,
+      onProgress: (msg) => progressMessages.push(msg),
+    });
+
+    expect(res.text).toBe('Recovered via gemini-3.8-flash after timeout.');
+    expect(res.modelUsed).toBe('gemini-3.8-flash');
+    expect(generateContentMock).toHaveBeenCalledTimes(2);
+    expect(progressMessages.some((m) => m.includes('gemini-3.8-flash'))).toBe(true);
+  });
+
+  it('backs off briefly before trying the next key on 503 UNAVAILABLE and succeeds on key 2', async () => {
+    vi.useFakeTimers();
+    try {
+      const err503 = Object.assign(
+        new Error('{"error":{"code":503,"message":"UNAVAILABLE","status":"UNAVAILABLE"}}'),
+        { status: 503 },
+      );
+      generateContentMock
+        .mockRejectedValueOnce(err503)
+        .mockResolvedValueOnce({ text: 'Key 2 succeeded after 503 backoff.' });
+
+      const requestContext = createGeminiRequestContext([
+        'AIzaSy-503-key-1-01234567890123456789012345678901',
+        'AIzaSy-503-key-2-01234567890123456789012345678902',
+      ]);
+
+      const promise = executeGeminiWithPool({
+        task: 'analysis',
+        preferredModel: 'gemini-4-hydrogen',
+        fallbackModels: ['gemini-3.8-flash'],
+        contents: [{ text: 'Analyze' }],
+        requestContext,
+        maxPoolPasses: 1,
+        attemptTimeoutMs: 28_000,
+        timeoutMs: 95_000,
+      });
+
+      await vi.runAllTimersAsync();
+      const result = await promise;
+      expect(result.text).toBe('Key 2 succeeded after 503 backoff.');
+      expect(result.projectId).toBe('account-2');
+      expect(generateContentMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 

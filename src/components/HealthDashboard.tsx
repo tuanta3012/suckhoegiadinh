@@ -10365,7 +10365,13 @@ export function HealthDashboard({
       // Step 2: Comprehensive 4-Layer Analysis
       currentStep = 'analyze-comprehensive';
       showToast('Đang phân tích 4 lớp y khoa chuyên sâu bằng AI...', 'info');
-      const deepRes = await analyzeComprehensiveHealth(selectedMember, analysisProfile, model);
+      const deepRes = await analyzeComprehensiveHealth(selectedMember, analysisProfile, model, {
+        onProgress: (message) => {
+          if (/chuyển sang|lượt|quá tải/i.test(message)) {
+            showToast(message, 'info');
+          }
+        },
+      });
       
       currentStep = 'save';
       const analysisNow = new Date().toISOString();

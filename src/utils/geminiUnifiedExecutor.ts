@@ -23,9 +23,9 @@ import { sleep } from './healthRecordService';
 export { TASK_MODELS } from './geminiModels';
 
 export const GEMINI_TIMEOUTS = {
-  analysisAttemptMs: 180_000,
+  analysisAttemptMs: 28_000,
   digitizationAttemptMs: 300_000,
-  analysisTotalMs: 300_000,
+  analysisTotalMs: 95_000,
   ocrTotalMs: 600_000,
   projectCooldownMs: 3_000,
 } as const;
@@ -43,9 +43,9 @@ function getMinimumAttemptDuration(
 ): number {
   const attemptCap = attemptTimeoutMs || getAttemptTimeout(task);
   if (totalBudgetMs && totalBudgetMs > 0) {
-    return Math.min(attemptCap, Math.max(2_000, Math.floor(totalBudgetMs / 4)), 30_000);
+    return Math.min(attemptCap, Math.max(2_000, Math.floor(totalBudgetMs / 6)), 10_000);
   }
-  return Math.min(30_000, attemptCap);
+  return Math.min(10_000, attemptCap);
 }
 
 function getRawErrorText(error: unknown): { errorName: string; errorMessage: string } {
@@ -82,11 +82,52 @@ function getErrorCategory(details: ReturnType<typeof describeGeminiError>): stri
   return 'provider_or_scheduler_error';
 }
 
+function buildCallerCancellationError(signal?: AbortSignal): Error {
+  const reason = signal?.reason;
+  if (
+    reason instanceof Error &&
+    reason.message &&
+    !/signal is aborted without reason/i.test(reason.message)
+  ) {
+    return reason;
+  }
+  return Object.assign(new Error('Yêu cầu AI đã bị hủy.'), { name: 'AbortError' });
+}
+
+function buildAttemptTimeoutError(model: string, timeoutMs: number, cause?: unknown): Error {
+  return Object.assign(
+    new Error(`Lần gọi ${model} vượt quá thời gian chờ (${Math.max(1, Math.round(timeoutMs / 1000))}s).`),
+    {
+      name: 'TimeoutError',
+      status: 504,
+      ...(cause !== undefined ? { cause } : {}),
+    },
+  );
+}
+
+function isCallerCancellation(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  if (signal && !signal.aborted) {
+    return false;
+  }
+  if (
+    error instanceof Error &&
+    (error.name === 'TimeoutError' ||
+      error.name === 'AbortError' ||
+      /signal is aborted without reason/i.test(error.message))
+  ) {
+    return false;
+  }
+  return isRequestCancelledError(error, signal);
+}
+
 function isNetworkOrTimeoutBeforeProvider(error: unknown): boolean {
   const { errorName, errorMessage } = getRawErrorText(error);
   return (
     errorName === 'TypeError' ||
-    /failed to fetch|networkerror|load failed|network request failed|attempt timed out|stream timed out|econnreset|etimedout|enotfound/i.test(
+    errorName === 'TimeoutError' ||
+    errorName === 'AbortError' ||
+    /failed to fetch|networkerror|load failed|network request failed|attempt timed out|stream timed out|vượt quá thời gian chờ|signal is aborted without reason|econnreset|etimedout|enotfound/i.test(
       errorMessage,
     )
   );
@@ -259,7 +300,7 @@ export function describeGeminiError(error: unknown): {
     !isInternalSchedulerMessage && (
       statusCode === 504 ||
       statusValue === 'DEADLINE_EXCEEDED' ||
-      /DEADLINE_EXCEEDED|504|Deadline expired|deadline/i.test(candidateMessage)
+      /DEADLINE_EXCEEDED|504|Deadline expired|deadline|attempt timed out|stream timed out|vượt quá thời gian chờ/i.test(candidateMessage)
     );
   const isOverloaded =
     !isInternalSchedulerMessage && (
@@ -509,25 +550,24 @@ async function callGeminiSingleAttempt(
   minimumAttemptMs: number,
   signal?: AbortSignal,
 ): Promise<string> {
-  if (signal?.aborted) throw new Error('Gemini request was cancelled.');
+  if (signal?.aborted) throw buildCallerCancellationError(signal);
 
   const remainingTime = deadline - Date.now();
   const requestedAttemptTimeout = options.attemptTimeoutMs || getAttemptTimeout(options.task);
   if (remainingTime < minimumAttemptMs) {
-    throw new Error(
-      `Thời gian xử lý còn lại (${Math.round(remainingTime / 1000)}s) không đủ để gửi request tới Gemini API.`,
-    );
+    throw buildAttemptTimeoutError(model, Math.max(1_000, remainingTime));
   }
 
   const calculatedTimeoutMs = Math.min(requestedAttemptTimeout, remainingTime);
 
   const attemptController = new AbortController();
-  const cancelAttempt = () => attemptController.abort(new Error('Client disconnected.'));
+  let attemptTimedOut = false;
+  const cancelAttempt = () => attemptController.abort(buildCallerCancellationError(signal));
   signal?.addEventListener('abort', cancelAttempt, { once: true });
-  const attemptTimeout = setTimeout(
-    () => attemptController.abort(new Error('Gemini attempt timed out.')),
-    calculatedTimeoutMs,
-  );
+  const attemptTimeout = setTimeout(() => {
+    attemptTimedOut = true;
+    attemptController.abort(buildAttemptTimeoutError(model, calculatedTimeoutMs));
+  }, calculatedTimeoutMs);
 
   try {
     const targetSdkModel = normalizeModelName(model);
@@ -559,6 +599,20 @@ async function callGeminiSingleAttempt(
     const text = response.text || '';
     if (!text.trim()) throw new Error('Gemini returned an empty response.');
     return text;
+  } catch (error) {
+    if (signal?.aborted) {
+      throw buildCallerCancellationError(signal);
+    }
+    if (attemptTimedOut) {
+      throw buildAttemptTimeoutError(model, calculatedTimeoutMs, error);
+    }
+    if (
+      error instanceof Error &&
+      (error.name === 'AbortError' || /signal is aborted without reason/i.test(error.message))
+    ) {
+      throw buildAttemptTimeoutError(model, calculatedTimeoutMs, error);
+    }
+    throw error;
   } finally {
     clearTimeout(attemptTimeout);
     signal?.removeEventListener('abort', cancelAttempt);
@@ -624,7 +678,7 @@ export async function executeGeminiWithPool(
 
   modelLoop:
   for (let modelIdx = 0; modelIdx < candidateModels.length; modelIdx++) {
-    if (options.signal?.aborted) throw new Error('Gemini request was cancelled.');
+    if (options.signal?.aborted) throw buildCallerCancellationError(options.signal);
     if (Date.now() >= deadline - minimumAttemptMs) break;
 
     const targetModel = candidateModels[modelIdx];
@@ -641,18 +695,19 @@ export async function executeGeminiWithPool(
     }
 
     for (let pass = 0; pass < maxPoolPasses; pass++) {
-      if (options.signal?.aborted) throw new Error('Gemini request was cancelled.');
+      if (options.signal?.aborted) throw buildCallerCancellationError(options.signal);
       if (Date.now() >= deadline - minimumAttemptMs) break;
 
       const attemptedProjectIds = new Set<string>();
       let sawRetryableFailureInPass = false;
       let sawAbortForFallback = false;
+      let consecutive503Count = 0;
 
       while (
         new Set([...attemptedProjectIds, ...dailyQuotaExhaustedProjectIds]).size < projects.length &&
         Date.now() < deadline - minimumAttemptMs
       ) {
-        if (options.signal?.aborted) throw new Error('Gemini request was cancelled.');
+        if (options.signal?.aborted) throw buildCallerCancellationError(options.signal);
 
         const remainingAcquireMs = Math.max(1, deadline - Date.now() - minimumAttemptMs);
         const acquireTimeoutMs = remainingAcquireMs;
@@ -703,6 +758,7 @@ export async function executeGeminiWithPool(
           attempt: attemptedProjectIds.size,
         });
 
+        let shouldDelay503Ms = 0;
         try {
           options.onProgress?.(`Đang xử lý bằng ${targetModel} (${project.id})`);
           const text = await callGeminiSingleAttempt(
@@ -742,7 +798,7 @@ export async function executeGeminiWithPool(
           );
           return { text, modelUsed: targetModel, projectId: project.id };
         } catch (error) {
-          if (options.signal?.aborted || isRequestCancelledError(error, options.signal)) {
+          if (isCallerCancellation(error, options.signal)) {
             refundRpm = true;
             digitizationLogger.log('warn', 'gemini_attempt_cancelled', 'Đã hủy lần gọi Gemini.', {
               requestId: options.requestId,
@@ -751,7 +807,7 @@ export async function executeGeminiWithPool(
               projectId: project.id,
               durationMs: Date.now() - attemptStartedAt,
             });
-            throw error;
+            throw options.signal?.aborted ? buildCallerCancellationError(options.signal) : error;
           }
           refundRpm = isNetworkOrTimeoutBeforeProvider(error);
           const details = describeGeminiError(error);
@@ -795,6 +851,20 @@ export async function executeGeminiWithPool(
             if (!shouldRetry) throw lastError;
           }
 
+          if (details.status === 503 && !stopForFallback) {
+            consecutive503Count += 1;
+            const remainingProjectsInPass =
+              projects.length - new Set([...attemptedProjectIds, ...dailyQuotaExhaustedProjectIds]).size;
+            if (remainingProjectsInPass > 0) {
+              const baseDelay = Math.min(1_500, 450 + (consecutive503Count - 1) * 350);
+              const jitter = Math.floor(Math.random() * 250);
+              const maxAffordable = Math.max(0, deadline - Date.now() - minimumAttemptMs - 250);
+              shouldDelay503Ms = Math.min(1_500, baseDelay + jitter, maxAffordable);
+            }
+          } else {
+            consecutive503Count = 0;
+          }
+
           digitizationLogger.log(
             'warn',
             'gemini_attempt_error',
@@ -818,6 +888,10 @@ export async function executeGeminiWithPool(
           options.onProgress?.(`${project.id} gặp sự cố; tự động chuyển sang key khả dụng kế tiếp...`);
         } finally {
           lease.release({ refundRpm });
+        }
+
+        if (shouldDelay503Ms >= 150) {
+          await sleep(shouldDelay503Ms, options.signal);
         }
       }
 
@@ -991,20 +1065,22 @@ export async function executeGeminiStreamWithPool(
         });
 
         const remainingTime = Math.max(1_000, deadline - Date.now());
-        const requestedAttemptTimeout = options.attemptTimeoutMs || GEMINI_TIMEOUTS.analysisAttemptMs;
+        const requestedAttemptTimeout = options.attemptTimeoutMs || getAttemptTimeout(options.task);
         const calculatedTimeoutMs = Math.min(requestedAttemptTimeout, remainingTime);
 
         const attemptController = new AbortController();
-        const cancelAttempt = () => attemptController.abort(new Error('Client disconnected.'));
+        let attemptTimedOut = false;
+        const cancelAttempt = () => attemptController.abort(buildCallerCancellationError(options.signal));
         options.signal?.addEventListener('abort', cancelAttempt, { once: true });
-        const attemptTimeout = setTimeout(
-          () => attemptController.abort(new Error('Gemini stream timed out.')),
-          calculatedTimeoutMs,
-        );
+        const attemptTimeout = setTimeout(() => {
+          attemptTimedOut = true;
+          attemptController.abort(buildAttemptTimeoutError(targetModel, calculatedTimeoutMs));
+        }, calculatedTimeoutMs);
 
         let hasOutput = false;
         let fullText = '';
         let refundRpm = false;
+        let shouldDelay503Ms = 0;
 
         try {
           const targetSdkModel = normalizeModelName(targetModel);
@@ -1027,7 +1103,9 @@ export async function executeGeminiStreamWithPool(
           });
 
           for await (const chunk of streamResult) {
-            if (attemptController.signal.aborted) throw new Error('Gemini stream was cancelled.');
+            if (options.signal?.aborted) throw buildCallerCancellationError(options.signal);
+            if (attemptTimedOut) throw buildAttemptTimeoutError(targetModel, calculatedTimeoutMs);
+            if (attemptController.signal.aborted) throw buildAttemptTimeoutError(targetModel, calculatedTimeoutMs);
             const piece = chunk.text || '';
             if (piece) {
               hasOutput = true;
@@ -1065,8 +1143,16 @@ export async function executeGeminiStreamWithPool(
             Date.now() - requestStartedAt,
           );
           return { text: fullText, modelUsed: targetModel, projectId: lease.project.id };
-        } catch (error) {
-          if (options.signal?.aborted || isRequestCancelledError(error, options.signal)) {
+        } catch (rawError) {
+          const error =
+            !options.signal?.aborted &&
+            (attemptTimedOut || (
+              rawError instanceof Error &&
+              (rawError.name === 'AbortError' || /signal is aborted without reason/i.test(rawError.message))
+            ))
+              ? buildAttemptTimeoutError(targetModel, calculatedTimeoutMs, rawError)
+              : rawError;
+          if (isCallerCancellation(error, options.signal)) {
             refundRpm = true;
             digitizationLogger.log('warn', 'gemini_stream_cancelled', 'Đã hủy luồng Gemini.', {
               requestId: options.requestId,
@@ -1075,7 +1161,7 @@ export async function executeGeminiStreamWithPool(
               projectId: lease.project.id,
               durationMs: Date.now() - attemptStartedAt,
             });
-            throw error;
+            throw options.signal?.aborted ? buildCallerCancellationError(options.signal) : error;
           }
           refundRpm = !hasOutput && isNetworkOrTimeoutBeforeProvider(error);
           const details = describeGeminiError(error);
@@ -1109,6 +1195,15 @@ export async function executeGeminiStreamWithPool(
             sawRetryableFailureInPass = true;
           }
 
+          if (details.status === 503 && !hasOutput) {
+            const remainingProjectsInPass =
+              projects.length - new Set([...attemptedProjectIds, ...dailyQuotaExhaustedProjectIds]).size;
+            if (remainingProjectsInPass > 0) {
+              const maxAffordable = Math.max(0, deadline - Date.now() - minimumAttemptMs - 250);
+              shouldDelay503Ms = Math.min(1_000, 450 + Math.floor(Math.random() * 250), maxAffordable);
+            }
+          }
+
           digitizationLogger.log(
             'warn',
             'gemini_stream_attempt_error',
@@ -1135,6 +1230,10 @@ export async function executeGeminiStreamWithPool(
           clearTimeout(attemptTimeout);
           options.signal?.removeEventListener('abort', cancelAttempt);
           lease.release({ refundRpm });
+        }
+
+        if (shouldDelay503Ms >= 150) {
+          await sleep(shouldDelay503Ms, options.signal);
         }
       }
 

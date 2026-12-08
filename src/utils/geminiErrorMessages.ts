@@ -3,6 +3,7 @@ export function isRequestCancelledError(error: unknown, signal?: AbortSignal): b
   if (!error) return false;
   if (error instanceof DOMException && error.name === 'AbortError') return true;
   if (error instanceof Error) {
+    if (error.name === 'TimeoutError') return false;
     if (error.name === 'AbortError') return true;
     const msg = error.message || '';
     if (
@@ -48,8 +49,11 @@ export function cleanErrorMessage(rawMessage?: string): string {
   if (/is not found for API version|models\/[^\s]+ is not found|model.{0,40}(not found|unsupported|not available)/i.test(msg)) {
     return 'Mô hình AI đã chọn hiện chưa được hỗ trợ hoặc không khả dụng trên API key của bạn (404). Vui lòng chọn model khác trong Tài nguyên AI.';
   }
-  if (/DEADLINE_EXCEEDED|504|Deadline expired|deadline/i.test(msg)) {
-    return 'Yêu cầu AI xử lý bị quá thời gian chờ từ máy chủ Google (504 Deadline Exceeded). Vui lòng thử lại.';
+  if (/DEADLINE_EXCEEDED|504|Deadline expired|deadline|attempt timed out|stream timed out|vượt quá thời gian chờ/i.test(msg)) {
+    return 'Yêu cầu AI xử lý bị quá thời gian chờ phản hồi (504 Timeout). Vui lòng thử lại hoặc hệ thống sẽ tự chuyển mô hình dự phòng.';
+  }
+  if (/signal is aborted without reason|the operation was aborted|client disconnected|gemini request was cancelled|gemini stream was cancelled/i.test(msg)) {
+    return 'Yêu cầu AI đã bị hủy hoặc ngắt kết nối trước khi hoàn tất. Vui lòng thử lại.';
   }
   if (/All configured Gemini API keys have exhausted daily quota/i.test(msg)) {
     return 'Tất cả API key trong Tài nguyên AI đều đã hết quota RPD theo phản hồi từ Gemini API cho mô hình này. Vui lòng kiểm tra quota RPD trên Google AI Studio hoặc bổ sung key khác.';
