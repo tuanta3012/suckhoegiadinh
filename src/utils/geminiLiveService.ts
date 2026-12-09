@@ -15,9 +15,12 @@ import type { HealthAssistantCitation } from './healthAssistantContext';
 import { aiTraceStore } from './aiTraceLogger';
 import {
   buildHealthVoiceSystemInstruction,
+  buildVoiceLookupRecoveryPrompt,
   DEFAULT_GEMINI_LIVE_VOICE_NAME,
+  doesAssistantTextClaimNoData,
   GEMINI_LIVE_VOICE_MODEL,
   HEALTH_VOICE_TOOL_DECLARATIONS,
+  mergeVoiceTranscriptFragment,
   resolveValidatedLiveVoiceName,
   type VoiceConnectionState,
   type VoiceMicMode,
@@ -106,6 +109,86 @@ export function computeAudioRms(samples: Float32Array): number {
     sum += samples[i] * samples[i];
   }
   return Math.min(1, Math.sqrt(sum / samples.length) * 3.5);
+}
+
+export interface VoiceTurnLookupTracker {
+  recordInput: (fragment: string) => void;
+  recordOutput: (fragment: string) => void;
+  markLookupCalled: () => void;
+  markInterrupted: () => void;
+  consumeTurnCompletion: () => {
+    shouldRecover: boolean;
+    question: string;
+    answer: string;
+  };
+  reset: () => void;
+}
+
+export function createVoiceTurnLookupTracker(): VoiceTurnLookupTracker {
+  let turnUserTranscript = '';
+  let turnOutputTranscript = '';
+  let turnOutputStarted = false;
+  let lookupCalledThisTurn = false;
+  let recoveryAttemptedThisTurn = false;
+
+  return {
+    recordInput: (fragment: string) => {
+      if (!fragment) return;
+      if (turnOutputStarted) {
+        turnOutputStarted = false;
+        turnOutputTranscript = '';
+        lookupCalledThisTurn = false;
+        recoveryAttemptedThisTurn = false;
+      }
+      turnUserTranscript = mergeVoiceTranscriptFragment(turnUserTranscript, fragment);
+      if (!turnOutputStarted) {
+        recoveryAttemptedThisTurn = false;
+      }
+    },
+    recordOutput: (fragment: string) => {
+      if (!fragment) return;
+      turnOutputStarted = true;
+      turnOutputTranscript = mergeVoiceTranscriptFragment(turnOutputTranscript, fragment);
+    },
+    markLookupCalled: () => {
+      lookupCalledThisTurn = true;
+    },
+    markInterrupted: () => {
+      turnOutputStarted = false;
+      turnOutputTranscript = '';
+      lookupCalledThisTurn = false;
+      recoveryAttemptedThisTurn = false;
+      turnUserTranscript = '';
+    },
+    consumeTurnCompletion: () => {
+      const question = turnUserTranscript.trim();
+      const answer = turnOutputTranscript.trim();
+      const shouldRecover =
+        !lookupCalledThisTurn &&
+        !recoveryAttemptedThisTurn &&
+        Boolean(question) &&
+        doesAssistantTextClaimNoData(answer);
+
+      turnOutputStarted = false;
+      turnOutputTranscript = '';
+      lookupCalledThisTurn = false;
+      turnUserTranscript = '';
+      recoveryAttemptedThisTurn = shouldRecover;
+
+      return {
+        shouldRecover,
+        question,
+        answer,
+      };
+    },
+    reset: () => {
+      turnUserTranscript = '';
+      turnOutputTranscript = '';
+      turnOutputStarted = false;
+      lookupCalledThisTurn = false;
+      recoveryAttemptedThisTurn = false;
+    },
+  };
 }
 
 export interface LiveVoiceSessionCallbacks {
@@ -466,6 +549,49 @@ export async function startLiveVoiceSession(
     };
   };
 
+  const turnLookupTracker = createVoiceTurnLookupTracker();
+
+  const sendRecoveryText = (text: string) => {
+    if (closed || !text.trim()) return;
+    if (transportMode === 'proxy' && ws?.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'recovery_text', text }));
+    } else if (transportMode === 'direct' && directSession) {
+      directSession.sendRealtimeInput({ text });
+    }
+  };
+
+  const handleTurnCompleteWithLookupGuard = () => {
+    callbacks.onTurnComplete();
+    const completion = turnLookupTracker.consumeTurnCompletion();
+    if (!completion.shouldRecover || closed) return;
+
+    voiceTrace.addMilestone('voice_no_data_auto_recovery_triggered', {
+      questionLength: completion.question.length,
+    });
+    clearOutputAudioQueue();
+
+    void (async () => {
+      try {
+        const lookupResult = await runWithLookupFeedback(
+          'Đang tra cứu toàn bộ hồ sơ để kiểm tra lại...',
+          'Tôi vẫn đang kiểm tra lại toàn bộ hồ sơ...',
+          () => callbacks.onLookupFamilyDetails({ topic: completion.question }),
+        );
+        if (closed) return;
+        const recoveryPrompt = buildVoiceLookupRecoveryPrompt(completion.question, lookupResult);
+        sendRecoveryText(recoveryPrompt);
+      } catch (error) {
+        if (!closed) {
+          const message =
+            error instanceof Error
+              ? error.message
+              : 'Không thể tự động tra cứu lại hồ sơ lúc này.';
+          callbacks.onError(message);
+        }
+      }
+    })();
+  };
+
   const sendRealtimeAudio = (base64Pcm16k: string) => {
     if (closed) return;
     if (transportMode === 'proxy' && ws?.readyState === WebSocket.OPEN) {
@@ -503,6 +629,7 @@ export async function startLiveVoiceSession(
   const cleanupResources = () => {
     if (closed) return;
     closed = true;
+    turnLookupTracker.reset();
     for (const timer of activeLookupTimers) window.clearInterval(timer);
     activeLookupTimers.clear();
     stopHoldMusic();
@@ -641,20 +768,26 @@ export async function startLiveVoiceSession(
         if (msg.type === 'audio' && typeof msg.data === 'string') {
           enqueueOutputAudio(msg.data);
         } else if (msg.type === 'input_transcript' && typeof msg.text === 'string') {
+          turnLookupTracker.recordInput(msg.text);
           callbacks.onInputTranscript(msg.text);
         } else if (msg.type === 'output_transcript' && typeof msg.text === 'string') {
+          turnLookupTracker.recordOutput(msg.text);
           callbacks.onOutputTranscript(msg.text);
         } else if (msg.type === 'sources' && Array.isArray(msg.citations)) {
           callbacks.onCitations(msg.citations as HealthAssistantCitation[]);
         } else if (msg.type === 'interrupted') {
+          turnLookupTracker.markInterrupted();
           clearOutputAudioQueue();
           cancelLookupFeedback();
           callbacks.onInterrupted();
         } else if (msg.type === 'turn_complete') {
-          callbacks.onTurnComplete();
+          handleTurnCompleteWithLookupGuard();
         } else if (msg.type === 'interaction_status' && typeof msg.status === 'string') {
           callbacks.onInteractionStatus?.(msg.status);
         } else if (msg.type === 'tool_request' && typeof msg.id === 'string' && typeof msg.name === 'string') {
+          if (msg.name === 'lookupFamilyHealthDetails') {
+            turnLookupTracker.markLookupCalled();
+          }
           const args = (msg.args && typeof msg.args === 'object' ? msg.args : {}) as {
             memberQuery?: string;
             topic?: string;
@@ -801,9 +934,11 @@ export async function startLiveVoiceSession(
                 }
                 const content = message.serverContent;
                 if (content?.inputTranscription?.text) {
+                  turnLookupTracker.recordInput(content.inputTranscription.text);
                   callbacks.onInputTranscript(content.inputTranscription.text);
                 }
                 if (content?.outputTranscription?.text) {
+                  turnLookupTracker.recordOutput(content.outputTranscription.text);
                   callbacks.onOutputTranscript(content.outputTranscription.text);
                 }
                 for (const part of content?.modelTurn?.parts ?? []) {
@@ -812,12 +947,13 @@ export async function startLiveVoiceSession(
                   }
                 }
                 if (content?.interrupted) {
+                  turnLookupTracker.markInterrupted();
                   clearOutputAudioQueue();
                   cancelLookupFeedback();
                   callbacks.onInterrupted();
                 }
                 if (content?.turnComplete) {
-                  callbacks.onTurnComplete();
+                  handleTurnCompleteWithLookupGuard();
                 }
                 if (content?.interactionStatus) {
                   callbacks.onInteractionStatus?.(String(content.interactionStatus));
@@ -872,6 +1008,7 @@ export async function startLiveVoiceSession(
                       }
                     })();
                   } else if (call.name === 'lookupFamilyHealthDetails') {
+                    turnLookupTracker.markLookupCalled();
                     void (async () => {
                       try {
                         const result = await runWithLookupFeedback(

@@ -3,8 +3,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FamilyMember, HealthProfile } from '../types';
 import {
   buildHealthVoiceSystemInstruction,
+  buildVoiceLookupRecoveryPrompt,
   compactVoiceProfile,
   DEFAULT_GEMINI_LIVE_VOICE_NAME,
+  doesAssistantTextClaimNoData,
   executeFamilyHealthLookup,
   GEMINI_LIVE_VOICE_MODEL,
   HEALTH_VOICE_TOOL_DECLARATIONS,
@@ -406,5 +408,173 @@ describe('healthVoiceAssistant', () => {
     const fallbackVoice = await resolveValidatedLiveVoiceName({ voices: { list: fallbackListMock } } as never);
     expect(fallbackVoice).toBe('Charon');
     warnSpy.mockRestore();
+  });
+
+  it('retains menstrualCycleContext inside 4K voice budget even when snapshot data is dense', async () => {
+    const heavySnapshotEvents = Array.from({ length: 12 }, (_, idx) => ({
+      id: `evt_dense_${idx}`,
+      date: `2026-11-${String(idx + 10).padStart(2, '0')}`,
+      recordedAt: '2026-11-20T08:00:00.000Z',
+      type: 'comprehensive_exam' as const,
+      title: `Khám tổng quát chuyên sâu rất dài lần thứ ${idx + 1}`,
+      sourceFileId: `src_dense_${idx}`,
+      sourceFileName: `kham_tong_quat_${idx}.pdf`,
+      diagnoses: [
+        `Chẩn đoán chi tiết kéo dài số ${idx + 1} về chuyển hóa và tuyến giáp cần theo dõi lâu dài`,
+      ],
+      medications: Array.from({ length: 8 }, (__, medIdx) => ({
+        name: `Thuốc điều trị phối hợp dài số ${medIdx + 1}`,
+        dosage: '500mg',
+        frequency: '2 lần/ngày',
+        timing: 'Sau ăn sáng và tối',
+        instructions: 'Uống nguyên viên với nhiều nước theo đúng hướng dẫn',
+      })),
+      metrics: Array.from({ length: 10 }, (__, metricIdx) => ({
+        name: `Chỉ số sinh hóa bất thường mức độ nhẹ ${metricIdx + 1}`,
+        value: `${150 + metricIdx}`,
+        unit: 'mg/dL',
+        status: 'warning_high' as const,
+        refRange: '70 - 110 mg/dL',
+      })),
+      recommendations: [
+        'Tái khám định kỳ sau 3 tháng để kiểm tra lại toàn bộ chỉ số huyết học và sinh hóa.',
+        'Duy trì chế độ ăn cân bằng, giảm tinh bột tinh chế và tăng cường vận động.',
+      ],
+    }));
+
+    const denseCycleProfile: HealthProfile = {
+      ...sampleProfiles.m1,
+      medicalHistory: {
+        chronicConditions: Array.from({ length: 6 }, (_, idx) => ({
+          condition: `Tình trạng theo dõi mạn tính chi tiết số ${idx + 1}`,
+          diagnosedYear: '2022',
+          status: 'monitored',
+        })),
+        surgeries: [],
+      },
+      timeline: heavySnapshotEvents,
+      cycles: [
+        {
+          id: 'c-1',
+          startDate: '2026-11-05',
+          endDate: '2026-11-09',
+          flowLevel: 'medium',
+          updatedAt: '2026-11-09T08:00:00.000Z',
+        },
+        {
+          id: 'c-2',
+          startDate: '2026-12-03',
+          endDate: '2026-12-07',
+          flowLevel: 'medium',
+          updatedAt: '2026-12-07T08:00:00.000Z',
+        },
+      ],
+    };
+
+    const compacted = compactVoiceProfile(denseCycleProfile);
+    const serialized = JSON.stringify(compacted);
+    expect(serialized.length).toBeLessThanOrEqual(4_000);
+    expect(compacted).toHaveProperty('menstrualCycleContext');
+    expect(serialized).toContain('2026-12-03');
+
+    const instruction = buildHealthVoiceSystemInstruction({
+      memberName: 'Vũ Thị Tú Anh',
+      profile: denseCycleProfile,
+      history: [],
+      familyContexts: [],
+      detailLevel: 'balanced',
+    });
+    expect(instruction).toContain('2026-12-03');
+    expect(instruction).toContain('TUYỆT ĐỐI KHÔNG nói "chưa có dữ liệu"');
+
+    // When asking about menstrual health while viewing male member without memberQuery,
+    // lookupFamilyHealthDetails surfaces other family member cycle data instead of returning empty.
+    const crossFallback = await executeFamilyHealthLookup({
+      members: sampleMembers,
+      profiles: { ...sampleProfiles, m1: denseCycleProfile },
+      selectedMemberId: 'm2',
+      topic: 'Sức khỏe kinh nguyệt thế nào?',
+      mode: 'voice',
+    });
+    expect(crossFallback.otherFamilyMenstrualMatches).toEqual([
+      expect.objectContaining({
+        memberName: 'Vũ Thị Tú Anh',
+        menstrualCycleContext: expect.objectContaining({
+          lastPeriodStart: '2026-12-03',
+        }),
+      }),
+    ]);
+  });
+
+  it('includes recordCoverage inside compactVoiceProfile and performs exhaustive fallback lookup across timeline, medical history, catalogs, and other members', async () => {
+    const profileWithHistoryAndDocs: HealthProfile = {
+      ...sampleProfiles.m1,
+      medicalHistory: {
+        chronicConditions: [
+          { condition: 'Viêm mũi dị ứng theo mùa', diagnosedYear: '2021', status: 'monitored' },
+        ],
+        surgeries: [{ procedure: 'Cắt ruột thừa nội soi', year: '2018', hospital: 'BV Bạch Mai' }],
+      },
+      sources: [
+        {
+          driveFileId: 'doc_unindexed_1',
+          fileName: 'sieu_am_tuyen_giap_2025.pdf',
+          mimeType: 'application/pdf',
+          uploadedAt: '2025-12-01T00:00:00.000Z',
+          status: 'processed',
+        },
+      ],
+    };
+
+    const compacted = compactVoiceProfile(profileWithHistoryAndDocs);
+    expect(compacted).toHaveProperty('recordCoverage', {
+      timelineEventCount: 1,
+      documentSourceCount: 1,
+      ocrIndexedDocumentCount: 0,
+      unindexedDocumentCount: 1,
+      recordedCycleCount: 0,
+      hasMedicalHistory: true,
+    });
+    expect(JSON.stringify(compacted).length).toBeLessThanOrEqual(4_000);
+
+    // Asking an unmatched topic triggers exhaustive fallback catalogs, recent events, medicalHistory & cross-member search
+    const fallbackVoice = await executeFamilyHealthLookup({
+      members: sampleMembers,
+      profiles: { ...sampleProfiles, m1: profileWithHistoryAndDocs },
+      selectedMemberId: 'm1',
+      topic: 'Huyết áp của Tuấn hiện tại bao nhiêu?',
+      mode: 'voice',
+    });
+
+    expect(fallbackVoice.searchAudit).toMatchObject({
+      exhaustiveSearchCompleted: true,
+      checkedTimelineEvents: 1,
+      checkedDocumentSources: 1,
+      unindexedDocumentCount: 1,
+      checkedMedicalHistory: true,
+    });
+    expect(fallbackVoice).toHaveProperty('medicalHistory');
+    expect(fallbackVoice).toHaveProperty('recentEventsFallback');
+    expect(fallbackVoice).toHaveProperty('timelineCatalog');
+    expect(fallbackVoice).toHaveProperty('documentCatalog');
+    expect(fallbackVoice).toHaveProperty('otherFamilyMatches');
+    expect(JSON.stringify(fallbackVoice).length).toBeLessThan(6_000);
+  });
+
+  it('detects missing-data claims accurately and builds voice recovery prompt with lookup payload', () => {
+    expect(doesAssistantTextClaimNoData('Hiện tại hồ sơ chưa có dữ liệu về chỉ số này.')).toBe(true);
+    expect(doesAssistantTextClaimNoData('Hồ sơ không ghi nhận thông tin chu kỳ kinh nguyệt.')).toBe(true);
+    expect(doesAssistantTextClaimNoData('Không tìm thấy kết quả xét nghiệm máu gần đây.')).toBe(true);
+    expect(doesAssistantTextClaimNoData('Chưa thấy dữ liệu huyết áp ở mức bất thường, hiện đang ổn định 120/80 mmHg.')).toBe(true);
+    expect(doesAssistantTextClaimNoData('Kỳ kinh gần nhất bắt đầu ngày 03/12/2026 và huyết áp 120/80 mmHg.')).toBe(false);
+
+    const prompt = buildVoiceLookupRecoveryPrompt('Kỳ kinh gần nhất khi nào?', {
+      found: true,
+      memberName: 'Vũ Thị Tú Anh',
+      menstrualCycleContext: { lastPeriodStart: '2026-12-03' },
+    });
+    expect(prompt).toContain('Kỳ kinh gần nhất khi nào?');
+    expect(prompt).toContain('2026-12-03');
+    expect(prompt).toContain('lookupFamilyHealthDetails');
   });
 });

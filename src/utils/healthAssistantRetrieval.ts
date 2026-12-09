@@ -1,6 +1,7 @@
 import type { FamilyMember, HealthEvent, HealthProfile, HealthSource } from '../types';
 import { normalizeVietnamese } from './formatters';
 import { digitizationLogger } from './digitizationLogger';
+import { buildAssistantMenstrualCycleContext } from './healthAssistantOverview';
 import { hashLocalDataIdentifier } from './secureLocalData';
 import {
   healthAssistantSearchIndexCache,
@@ -57,6 +58,22 @@ const CLINICAL_SYNONYM_GROUPS: string[][] = [
   ['cong thuc mau', 'huyet hoc', 'hong cau', 'bach cau', 'tieu cau', 'hemoglobin', 'rbc', 'wbc', 'plt'],
   ['da day', 'hp', 'h pylori', 'helicobacter pylori'],
   ['huyet ap', 'tang huyet ap', 'cao huyet ap'],
+  [
+    'kinh nguyet',
+    'chu ky',
+    'chu ky kinh nguyet',
+    'hanh kinh',
+    'ky kinh',
+    'rong kinh',
+    'rong huyet',
+    'tre kinh',
+    'cham kinh',
+    'rung trung',
+    'phu khoa',
+    'menstrual',
+    'period',
+    'ovulation',
+  ],
 ];
 
 export interface SearchDocument {
@@ -88,7 +105,7 @@ const documentInvertedIndexCache = new WeakMap<SearchDocument[], InvertedSearchI
 const profileFingerprintCache = new WeakMap<HealthProfile, Promise<string>>();
 const warmedProfileFingerprintCache = new WeakMap<HealthProfile, string>();
 const pendingIndexWarmups = new WeakMap<HealthProfile, Promise<void>>();
-export const SEARCH_INDEX_SCHEMA_VERSION = 2;
+export const SEARCH_INDEX_SCHEMA_VERSION = 3;
 
 const NON_CLINICAL_PROFILE_KEYS = new Set([
   'medicationLogs',
@@ -430,12 +447,133 @@ function buildSearchDocuments(
 
     const otherProfileFields: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(profile as unknown as Record<string, unknown>)) {
-      if (key === 'timeline' || key === 'sources' || NON_CLINICAL_PROFILE_KEYS.has(key)) {
+      if (
+        key === 'timeline' ||
+        key === 'sources' ||
+        key === 'cycles' ||
+        key === 'cycleSettings' ||
+        NON_CLINICAL_PROFILE_KEYS.has(key)
+      ) {
         continue;
       }
       otherProfileFields[key] = value;
     }
     addTree(otherProfileFields, 'profile', 'Hồ sơ sức khỏe');
+
+    const cycleContext = buildAssistantMenstrualCycleContext(profile, 24);
+    if (cycleContext) {
+      const flowLabels: Record<string, string> = {
+        light: 'ít',
+        medium: 'trung bình / vừa',
+        heavy: 'nhiều',
+      };
+      const regularityLabels: Record<string, string> = {
+        regular: 'đều',
+        irregular: 'không đều',
+        insufficient_data: 'chưa đủ dữ liệu đánh giá độ đều',
+      };
+      const summaryText = [
+        'Sức khỏe kinh nguyệt & Chu kỳ kinh nguyệt:',
+        typeof cycleContext.assessment === 'string' ? `Đánh giá: ${cycleContext.assessment}.` : '',
+        typeof cycleContext.lastPeriodStart === 'string'
+          ? `Kỳ kinh gần nhất bắt đầu: ${cycleContext.lastPeriodStart}.`
+          : '',
+        typeof cycleContext.nextPredictedPeriod === 'string'
+          ? `Dự kiến kỳ tiếp theo: ${cycleContext.nextPredictedPeriod}.`
+          : '',
+        typeof cycleContext.currentCycleDay === 'number'
+          ? `Ngày thứ ${cycleContext.currentCycleDay} của chu kỳ hiện tại.`
+          : '',
+        typeof cycleContext.averageCycleLengthDays === 'number'
+          ? `Độ dài chu kỳ trung bình: ${cycleContext.averageCycleLengthDays} ngày.`
+          : '',
+        typeof cycleContext.averagePeriodLengthDays === 'number'
+          ? `Độ dài kỳ hành kinh trung bình: ${cycleContext.averagePeriodLengthDays} ngày.`
+          : '',
+        typeof cycleContext.regularityStatus === 'string'
+          ? `Tính đều đặn: ${regularityLabels[cycleContext.regularityStatus] || cycleContext.regularityStatus}.`
+          : '',
+        cycleContext.isInPeriodToday ? 'Đang trong kỳ hành kinh hôm nay.' : '',
+        cycleContext.isFertileToday ? 'Đang trong giai đoạn dễ thụ thai.' : '',
+        cycleContext.isOverdue ? 'Đang trễ kinh so với dự kiến.' : '',
+        cycleContext.hasMenorrhagia ? 'Có ghi nhận dấu hiệu rong kinh.' : '',
+        typeof cycleContext.recordedCycleCount === 'number'
+          ? `Tổng số chu kỳ đã ghi nhận: ${cycleContext.recordedCycleCount}.`
+          : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
+      const extraDates = [
+        formatSearchableDates(
+          typeof cycleContext.lastPeriodStart === 'string' ? cycleContext.lastPeriodStart : undefined,
+        ),
+        formatSearchableDates(
+          typeof cycleContext.nextPredictedPeriod === 'string'
+            ? cycleContext.nextPredictedPeriod
+            : undefined,
+        ),
+      ]
+        .filter(Boolean)
+        .join(' ');
+      for (const chunk of splitIntoSearchableChunks(summaryText)) {
+        pushDocument(
+          {
+            memberId: member.id,
+            memberName: member.name,
+            sourceType: 'profile',
+            sourceTitle: 'Theo dõi chu kỳ kinh nguyệt',
+            date:
+              typeof cycleContext.lastPeriodStart === 'string'
+                ? cycleContext.lastPeriodStart
+                : undefined,
+            field: 'chu_ky_kinh_nguyet.tong_quan',
+            text: chunk,
+          },
+          `suc khoe kinh nguyet chu ky hanh kinh ky kinh phu khoa ${extraDates}`,
+        );
+      }
+
+      const sortedCycles = [...(profile.cycles || [])].sort((a, b) =>
+        (a.startDate || '').localeCompare(b.startDate || ''),
+      );
+      for (const cycle of sortedCycles) {
+        const symptomsText =
+          Array.isArray(cycle.symptoms) && cycle.symptoms.length > 0
+            ? `Triệu chứng: ${cycle.symptoms
+                .map((symptom) => stripClinicalTextNoise(symptom))
+                .filter(Boolean)
+                .join(', ')}.`
+            : '';
+        const cycleLine = [
+          `Chu kỳ kinh nguyệt bắt đầu ngày ${cycle.startDate}`,
+          cycle.endDate ? `kết thúc ngày ${cycle.endDate}` : 'chưa ghi ngày kết thúc',
+          cycle.flowLevel ? `lượng kinh: ${flowLabels[cycle.flowLevel] || cycle.flowLevel}` : '',
+          symptomsText,
+        ]
+          .filter(Boolean)
+          .join(' · ');
+        const cycleDates = [
+          formatSearchableDates(cycle.startDate),
+          formatSearchableDates(cycle.endDate),
+        ]
+          .filter(Boolean)
+          .join(' ');
+        for (const chunk of splitIntoSearchableChunks(cycleLine)) {
+          pushDocument(
+            {
+              memberId: member.id,
+              memberName: member.name,
+              sourceType: 'profile',
+              sourceTitle: 'Lịch sử chu kỳ kinh nguyệt',
+              date: cycle.startDate,
+              field: 'chu_ky_kinh_nguyet.lich_su',
+              text: chunk,
+            },
+            `suc khoe kinh nguyet chu ky hanh kinh ky kinh ${cycleDates}`,
+          );
+        }
+      }
+    }
 
     for (const event of profile.timeline || []) {
       const eventDate = event.documentIssuedDate || event.date;

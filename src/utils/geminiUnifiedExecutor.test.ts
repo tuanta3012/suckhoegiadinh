@@ -25,6 +25,7 @@ import {
   describeGeminiError,
   executeGeminiStreamWithPool,
   executeGeminiWithPool,
+  GeminiToolCallsPendingError,
   getTaskQuota,
   getModelQuota,
   researchHealthQuestionWithPool,
@@ -726,6 +727,153 @@ describe('Gemini unified executor', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('executes multi-turn function calls via onToolCall and preserves candidate content/thoughtSignature', async () => {
+    const modelContentWithSignature = {
+      role: 'model',
+      parts: [
+        {
+          functionCall: {
+            id: 'fc-1',
+            name: 'lookupFamilyHealthDetails',
+            args: { topic: 'men_gan' },
+          },
+          thoughtSignature: 'sig-abc-123',
+        },
+      ],
+    };
+
+    generateContentMock
+      .mockResolvedValueOnce({
+        text: '',
+        functionCalls: [{ id: 'fc-1', name: 'lookupFamilyHealthDetails', args: { topic: 'men_gan' } }],
+        candidates: [{ content: modelContentWithSignature }],
+      })
+      .mockResolvedValueOnce({ text: 'Men gan AST/ALT đều trong ngưỡng an toàn.' });
+
+    const onToolCall = vi.fn().mockResolvedValue([
+      {
+        id: 'fc-1',
+        name: 'lookupFamilyHealthDetails',
+        response: { found: true, matchedTopicCount: 1 },
+      },
+    ]);
+
+    const requestContext = createGeminiRequestContext([
+      'AIzaSy-tool-key-1-01234567890123456789012345678901',
+    ]);
+
+    const res = await executeGeminiWithPool({
+      task: 'assistant',
+      contents: [{ text: 'Men gan của tôi thế nào?' }],
+      tools: [{ functionDeclarations: [{ name: 'lookupFamilyHealthDetails', description: 'Lookup' }] }],
+      onToolCall,
+      requestContext,
+      maxPoolPasses: 1,
+    });
+
+    expect(res.text).toBe('Men gan AST/ALT đều trong ngưỡng an toàn.');
+    expect(onToolCall).toHaveBeenCalledOnce();
+    expect(generateContentMock).toHaveBeenCalledTimes(2);
+    const secondCallContents = generateContentMock.mock.calls[1][0].contents;
+    expect(secondCallContents[1]).toEqual(modelContentWithSignature);
+    expect(secondCallContents[2]).toEqual({
+      role: 'user',
+      parts: [
+        {
+          functionResponse: {
+            id: 'fc-1',
+            name: 'lookupFamilyHealthDetails',
+            response: { found: true, matchedTopicCount: 1 },
+          },
+        },
+      ],
+    });
+  });
+
+  it('throws GeminiToolCallsPendingError immediately when tools emit functionCalls without onToolCall', async () => {
+    generateContentMock.mockResolvedValueOnce({
+      text: '',
+      functionCalls: [{ id: 'fc-pending', name: 'lookupFamilyHealthDetails', args: { topic: 'huyết áp' } }],
+      candidates: [
+        {
+          content: {
+            role: 'model',
+            parts: [{ functionCall: { id: 'fc-pending', name: 'lookupFamilyHealthDetails', args: { topic: 'huyết áp' } } }],
+          },
+        },
+      ],
+    });
+
+    const requestContext = createGeminiRequestContext([
+      'AIzaSy-pending-tool-key-01234567890123456789012345',
+    ]);
+
+    await expect(
+      executeGeminiWithPool({
+        task: 'assistant',
+        contents: [{ text: 'Huyết áp thế nào?' }],
+        tools: [{ functionDeclarations: [{ name: 'lookupFamilyHealthDetails', description: 'Lookup' }] }],
+        requestContext,
+        maxPoolPasses: 1,
+      }),
+    ).rejects.toBeInstanceOf(GeminiToolCallsPendingError);
+    expect(generateContentMock).toHaveBeenCalledOnce();
+  });
+
+  it('handles mid-stream functionCalls in executeGeminiStreamWithPool and streams follow-up answer', async () => {
+    generateContentStreamMock
+      .mockImplementationOnce(async () => ({
+        async *[Symbol.asyncIterator]() {
+          yield {
+            functionCalls: [{ id: 'fc-stream-1', name: 'lookupFamilyHealthDetails', args: { topic: 'chu kỳ' } }],
+            candidates: [
+              {
+                content: {
+                  role: 'model',
+                  parts: [{ functionCall: { id: 'fc-stream-1', name: 'lookupFamilyHealthDetails', args: { topic: 'chu kỳ' } } }],
+                },
+              },
+            ],
+          };
+        },
+      }))
+      .mockImplementationOnce(async () => ({
+        async *[Symbol.asyncIterator]() {
+          yield { text: 'Kỳ kinh gần nhất bắt đầu ngày 03/12.' };
+        },
+      }));
+
+    const onToolCall = vi.fn().mockResolvedValue([
+      {
+        id: 'fc-stream-1',
+        name: 'lookupFamilyHealthDetails',
+        response: { found: true, lastPeriodStart: '2026-12-03' },
+      },
+    ]);
+
+    const chunks: string[] = [];
+    const requestContext = createGeminiRequestContext([
+      'AIzaSy-stream-tool-key-01234567890123456789012345',
+    ]);
+
+    const res = await executeGeminiStreamWithPool(
+      {
+        task: 'assistant',
+        contents: [{ text: 'Chu kỳ gần nhất?' }],
+        tools: [{ functionDeclarations: [{ name: 'lookupFamilyHealthDetails', description: 'Lookup' }] }],
+        onToolCall,
+        requestContext,
+        maxPoolPasses: 1,
+      },
+      (chunk) => chunks.push(chunk),
+    );
+
+    expect(onToolCall).toHaveBeenCalledOnce();
+    expect(generateContentStreamMock).toHaveBeenCalledTimes(2);
+    expect(chunks.join('')).toBe('Kỳ kinh gần nhất bắt đầu ngày 03/12.');
+    expect(res.text).toBe('Kỳ kinh gần nhất bắt đầu ngày 03/12.');
   });
 });
 

@@ -205,9 +205,11 @@ import {
 import {
   compactHealthAssistantHistory,
   findReferencedFamilyMembers,
+  isMenstrualHealthQuery,
   type HealthAssistantCitation,
 } from '../utils/healthAssistantContext';
 import { ensureHealthAssistantSearchIndex } from '../utils/healthAssistantRetrieval';
+import { acquireScreenWakeLock } from '../utils/screenWakeLock';
 import {
   startLiveVoiceSession,
   type LiveVoiceSessionController,
@@ -1131,7 +1133,7 @@ export function HealthDashboard({
       // their medical profiles are NOT sent initially, and only fetched on-demand when mentioned.
       const otherMemberContexts = membersRef.current
         .filter((m) => m.id !== targetMember.id)
-        .slice(0, 6)
+        .slice(0, 16)
         .map((m) => ({
           memberName: m.name,
           role: m.role,
@@ -1293,6 +1295,12 @@ export function HealthDashboard({
       voiceControllerRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    const isVoiceSessionActive = voiceState !== 'idle' && voiceState !== 'error';
+    if (!isVoiceSessionActive) return;
+    return acquireScreenWakeLock();
+  }, [voiceState, voiceMicMode]);
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
@@ -9798,9 +9806,23 @@ export function HealthDashboard({
       });
     };
 
-    const referencedMembers = findReferencedFamilyMembers(question, members, history).filter(
+    const directReferencedMembers = findReferencedFamilyMembers(question, members, history).filter(
       (member) => member.id !== selectedMember.id,
     );
+    const shouldCheckFamilyMenstrualCandidates =
+      directReferencedMembers.length === 0 &&
+      isMenstrualHealthQuery(question) &&
+      !(selectedProfile.cycles && selectedProfile.cycles.length > 0);
+    const referencedMembers = shouldCheckFamilyMenstrualCandidates
+      ? members
+          .filter(
+            (member) =>
+              member.id !== selectedMember.id &&
+              (Boolean(profilesRef.current[member.id]?.cycles?.length) ||
+                member.gender === 'female'),
+          )
+          .slice(0, 2)
+      : directReferencedMembers;
     const chatTimer = digitizationLogger.startTimer();
     digitizationLogger.log('info', 'assistant_chat_start', `Bắt đầu hỏi Trợ lý AI cho ${selectedMember.name}`, {
       memberId: selectedMember.id,
@@ -9903,6 +9925,143 @@ export function HealthDashboard({
         ),
       ];
 
+      const availableFamilyMembers = membersRef.current.map((member) => ({
+        memberName: member.name,
+        ...(member.role ? { role: member.role } : {}),
+      }));
+
+      const lookupFamilyDetailsForChat = async (lookupArgs: {
+        memberQuery?: string;
+        topic?: string;
+      }): Promise<Record<string, unknown>> => {
+        if (chatAbortController.signal.aborted) {
+          throw chatAbortController.signal.reason instanceof Error
+            ? chatAbortController.signal.reason
+            : new DOMException('Aborted', 'AbortError');
+        }
+        const currentMembers = membersRef.current;
+        const effectiveTopic = lookupArgs.topic?.trim() || question;
+        const requestedMember = lookupArgs.memberQuery?.trim()
+          ? findReferencedFamilyMembers(lookupArgs.memberQuery, currentMembers, history)[0]
+          : selectedMember;
+
+        const workingProfiles: Record<string, HealthProfile> = {
+          ...profilesRef.current,
+          [selectedMember.id]: preparedSelectedProfile,
+        };
+        for (const ctx of preparedFamilyContexts) {
+          workingProfiles[ctx.member.id] = ctx.profile;
+        }
+
+        const extraNotices: string[] = [];
+        const membersToHydrate = requestedMember
+          ? [requestedMember]
+          : currentMembers.slice(0, 8);
+        await Promise.all(
+          membersToHydrate.map(async (targetMember) => {
+            if (
+              !workingProfiles[targetMember.id] &&
+              targetMember.profileFileId &&
+              !isLocalProfileFileId(targetMember.profileFileId) &&
+              driveAuthorized &&
+              isOnline &&
+              !chatAbortController.signal.aborted
+            ) {
+              try {
+                const remote = await loadHealthProfile(targetMember.profileFileId);
+                const parsed = parseHealthProfile(remote, targetMember);
+                workingProfiles[targetMember.id] = parsed;
+                if (isCurrentRequest() && !chatAbortController.signal.aborted) {
+                  profilesRef.current = { ...profilesRef.current, [targetMember.id]: parsed };
+                  setProfiles((previous) => ({ ...previous, [targetMember.id]: parsed }));
+                }
+              } catch (loadErr) {
+                extraNotices.push(
+                  `${targetMember.name}: không tải được hồ sơ từ Google Drive (${loadErr instanceof Error ? loadErr.message : 'lỗi kết nối'}).`,
+                );
+              }
+            }
+          }),
+        );
+
+        const targetEntries = requestedMember
+          ? [{
+              member: requestedMember,
+              profile: workingProfiles[requestedMember.id] || createHealthProfile(requestedMember),
+            }]
+          : [];
+        let readFailures: Array<{ memberName: string; fileName: string; message: string }> = [];
+        if (targetEntries.length > 0 && !chatAbortController.signal.aborted) {
+          try {
+            const prepared = await prepareHealthAssistantProfiles(
+              effectiveTopic,
+              targetEntries,
+              {
+                canReadDriveSources: driveAuthorized && isOnline,
+                autoReadMissingEvidence: true,
+                localSourceOwnerKey: offlineOwnerKey || 'apk-local-device',
+                signal: chatAbortController.signal,
+                onProgress: ({ memberName, fileName, current, total }) => {
+                  if (!isCurrentRequest()) return;
+                  setChatProgress(
+                    `Đang đọc tài liệu gốc ${current}/${total}: ${fileName} (${memberName})...`,
+                  );
+                },
+              },
+            );
+            readFailures = prepared.failures;
+            for (const entry of prepared.entries) {
+              workingProfiles[entry.member.id] = entry.profile;
+            }
+            if (isCurrentRequest() && !chatAbortController.signal.aborted && prepared.entries.length > 0) {
+              const nextProfiles = { ...profilesRef.current };
+              for (const entry of prepared.entries) {
+                const latest = nextProfiles[entry.member.id];
+                nextProfiles[entry.member.id] = latest
+                  ? { ...latest, sources: entry.profile.sources }
+                  : entry.profile;
+              }
+              profilesRef.current = nextProfiles;
+              setProfiles((previous) => {
+                const merged = { ...previous };
+                for (const entry of prepared.entries) {
+                  const existing = merged[entry.member.id];
+                  merged[entry.member.id] = existing
+                    ? { ...existing, sources: entry.profile.sources }
+                    : entry.profile;
+                }
+                return merged;
+              });
+            }
+          } catch (prepareErr) {
+            if (isOcrCancelledError(prepareErr, chatAbortController.signal)) {
+              throw prepareErr;
+            }
+            extraNotices.push(
+              prepareErr instanceof Error
+                ? `Không thể đọc thêm tài liệu gốc: ${prepareErr.message}`
+                : 'Không thể đọc thêm tài liệu gốc lúc này.',
+            );
+          }
+        }
+
+        const lookup = await executeFamilyHealthLookup({
+          members: currentMembers,
+          profiles: workingProfiles,
+          selectedMemberId: selectedMember.id,
+          memberQuery: lookupArgs.memberQuery,
+          topic: effectiveTopic,
+          mode: 'chat',
+        });
+        return {
+          ...lookup,
+          documentReadNotices: [
+            ...extraNotices,
+            ...readFailures.map((failure) => `${failure.memberName}: ${failure.fileName} — ${failure.message}`),
+          ],
+        };
+      };
+
       setChatProgress('Đang tổng hợp câu trả lời...');
       const { answer, citations } = await streamHealthAssistant(
         question,
@@ -9926,6 +10085,8 @@ export function HealthDashboard({
         documentReadNotices,
         {
           signal: chatAbortController.signal,
+          availableFamilyMembers,
+          onLookupFamilyDetails: lookupFamilyDetailsForChat,
           onProgress: (progressMessage) => {
             if (!isCurrentRequest() || !progressMessage) return;
             setChatProgress(progressMessage);
@@ -10168,7 +10329,11 @@ export function HealthDashboard({
           setVoiceProgress(message || '');
         },
         onLookupFamilyDetails: async (args) => {
-          setVoiceProgress('Đang đối chiếu thông tin trong hồ sơ...');
+          setVoiceProgress('Đang đối chiếu toàn bộ thông tin trong hồ sơ...');
+          const lookupAbort = new AbortController();
+          const lookupTimeoutId = window.setTimeout(() => {
+            lookupAbort.abort(new Error('Quá thời gian đọc thêm tài liệu gốc.'));
+          }, 22_000);
           try {
             const familyMembers = membersRef.current;
             const requestedMember = args.memberQuery?.trim()
@@ -10207,14 +10372,54 @@ export function HealthDashboard({
                 };
               }
             }
-            const prepared = targetProfile
-              ? await prepareHealthAssistantProfiles(
+
+            if (
+              !args.memberQuery?.trim() &&
+              authIdentityRef.current.driveAuthorized &&
+              isOnline &&
+              !lookupAbort.signal.aborted
+            ) {
+              const unloadedMembers = familyMembers
+                .filter(
+                  (item) =>
+                    item.id !== requestedMember.id &&
+                    !profilesRef.current[item.id] &&
+                    item.profileFileId &&
+                    !isLocalProfileFileId(item.profileFileId),
+                )
+                .slice(0, 6);
+              if (unloadedMembers.length > 0) {
+                await Promise.all(
+                  unloadedMembers.map(async (otherMember) => {
+                    try {
+                      const remote = await loadHealthProfile(otherMember.profileFileId!);
+                      const parsed = parseHealthProfile(remote, otherMember);
+                      profilesRef.current = { ...profilesRef.current, [otherMember.id]: parsed };
+                      if (isCurrentVoiceSession()) {
+                        setProfiles((previous) => ({ ...previous, [otherMember.id]: parsed }));
+                      }
+                    } catch {
+                      // Non-blocking: cross-member fallback can still inspect loaded members
+                    }
+                  }),
+                );
+              }
+            }
+
+            let prepared: {
+              entries: Array<{ member: FamilyMember; profile: HealthProfile }>;
+              failures: Array<{ memberName: string; fileName: string; message: string }>;
+            } = { entries: [], failures: [] };
+            if (targetProfile) {
+              try {
+                prepared = await prepareHealthAssistantProfiles(
                   args.topic || '',
                   [{ member: requestedMember, profile: targetProfile }],
                   {
-                    canReadDriveSources: false,
-                    autoReadMissingEvidence: false,
+                    canReadDriveSources: authIdentityRef.current.driveAuthorized && isOnline,
+                    autoReadMissingEvidence: true,
                     localSourceOwnerKey: offlineOwnerKey || 'apk-local-device',
+                    signal: lookupAbort.signal,
                     onProgress: ({ memberName, fileName, current, total }) => {
                       if (!isCurrentVoiceSession()) return;
                       setVoiceProgress(
@@ -10222,8 +10427,23 @@ export function HealthDashboard({
                       );
                     },
                   },
-                )
-              : { entries: [], failures: [] };
+                );
+              } catch (prepareError) {
+                prepared = {
+                  entries: [],
+                  failures: [
+                    {
+                      memberName: requestedMember.name,
+                      fileName: 'Tài liệu gốc',
+                      message: prepareError instanceof Error
+                        ? prepareError.message
+                        : 'Không đọc được thêm tài liệu gốc trong thời gian chờ.',
+                    },
+                  ],
+                };
+              }
+            }
+
             const preparedProfiles = { ...profilesRef.current };
             const indexedProfilesByMemberId: Record<string, HealthProfile> = {};
             for (const entry of prepared.entries) {
@@ -10268,6 +10488,7 @@ export function HealthDashboard({
               ),
             };
           } finally {
+            window.clearTimeout(lookupTimeoutId);
             if (isCurrentVoiceSession()) setVoiceProgress('');
           }
         },

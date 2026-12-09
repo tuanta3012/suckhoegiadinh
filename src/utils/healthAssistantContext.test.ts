@@ -5,6 +5,7 @@ import {
   filterMedicalAssistantCitations,
   findReferencedFamilyMembers,
   isExplicitOriginalDocumentRequest,
+  isMenstrualHealthQuery,
   isPersonalHealthHistoryQuery,
   normalizeHealthAssistantHistory,
 } from './healthAssistantContext';
@@ -255,5 +256,20 @@ describe('health assistant context', () => {
     expect(query).not.toContain('Nguyễn An');
     expect(query).not.toContain('27');
     expect(query).not.toContain('2026');
+  });
+
+  it('resolves family members by role phrases and detects menstrual queries without nerve false positives', () => {
+    const membersWithRoles = [
+      { id: 'm1', name: 'Nguyễn Văn Tuấn', role: 'Chồng' },
+      { id: 'm2', name: 'Vũ Thị Tú Anh', role: 'Vợ' },
+    ];
+    expect(
+      findReferencedFamilyMembers('Sức khỏe kinh nguyệt của vợ thế nào?', membersWithRoles).map(
+        (m) => m.id,
+      ),
+    ).toEqual(['m2']);
+    expect(isMenstrualHealthQuery('Sức khỏe kinh nguyệt thế nào?')).toBe(true);
+    expect(isMenstrualHealthQuery('Kỳ gần nhất bắt đầu hôm nào?')).toBe(true);
+    expect(isMenstrualHealthQuery('Đau dây thần kinh tọa uống thuốc gì?')).toBe(false);
   });
 });

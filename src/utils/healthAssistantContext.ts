@@ -214,7 +214,29 @@ function stripNormalizedPhraseFromText(text: string, normalizedPhrase: string): 
   return kept.join(' ');
 }
 
-export function findReferencedFamilyMembers<T extends { id: string; name: string }>(
+function matchMemberRoleInText<T extends { id: string; name: string; role?: string }>(
+  text: string,
+  member: T,
+): boolean {
+  const rawRole = typeof member.role === 'string' ? normalizeVietnamese(member.role.trim()) : '';
+  if (!rawRole || rawRole.length < 2) return false;
+  const normalizedText = normalizeVietnamese(text);
+  if (!normalizedText) return false;
+  const escapedRole = escapeRegExp(rawRole);
+  const rolePatterns = [
+    new RegExp(
+      `(?:^|\\s)(?:cua|cho|ve|ho so(?: cua)?|suc khoe(?: cua)?|kinh nguyet(?: cua)?|chu ky(?: cua)?|ket qua(?: cua)?|don thuoc(?: cua)?|chi so(?: cua)?|huyet ap(?: cua)?)\\s+${escapedRole}(?:\\s+(?:toi|minh|nha))?(?:\\s|$)`,
+      'i',
+    ),
+    new RegExp(
+      `(?:^|\\s)${escapedRole}\\s+(?:toi|minh)\\s+(?:co|bi|dang|da|the nao|ra sao|on khong|kham|uong)(?:\\s|$)`,
+      'i',
+    ),
+  ];
+  return rolePatterns.some((pattern) => pattern.test(normalizedText));
+}
+
+export function findReferencedFamilyMembers<T extends { id: string; name: string; role?: string }>(
   question: string,
   members: readonly T[],
   history: HealthAssistantHistoryMessage[] = [],
@@ -246,9 +268,16 @@ export function findReferencedFamilyMembers<T extends { id: string; name: string
       .filter((entry) => entry.score > 0)
       .sort((a, b) => b.score - a.score);
 
-    return [...multiWordMatches, ...singleTokenMatches]
+    const nameMatches = [...multiWordMatches, ...singleTokenMatches]
       .slice(0, MAX_REFERENCED_MEMBERS)
       .map((entry) => entry.member);
+    if (nameMatches.length > 0) {
+      return nameMatches;
+    }
+
+    return members
+      .filter((member) => matchMemberRoleInText(text, member))
+      .slice(0, MAX_REFERENCED_MEMBERS);
   };
 
   const directMatches = scoreAndSort(question);
@@ -272,6 +301,20 @@ export function findReferencedFamilyMembers<T extends { id: string; name: string
   }
 
   return [];
+}
+
+export function isMenstrualHealthQuery(question: string): boolean {
+  if (!question || !question.trim()) return false;
+  const normalized = normalizeVietnamese(question);
+  if (!normalized) return false;
+  if (
+    /(?:kinh nguyet|chu ky|hanh kinh|ky kinh|co kinh|het kinh|den kinh|luong kinh|rong kinh|rong huyet|tre kinh|cham kinh|mat kinh|dau bung kinh|cuong kinh|thieu kinh|rung trung|cua so thu thai|phu khoa|menstrual|ovulation|period)/.test(
+      normalized,
+    )
+  ) {
+    return true;
+  }
+  return /\bky\b/.test(normalized) && /\b(?:bat dau|gan nhat|den ngay|ngay dau|tiep theo|du kien)\b/.test(normalized);
 }
 
 function buildNameAliasesToStrip(memberNames: string[]): string[] {

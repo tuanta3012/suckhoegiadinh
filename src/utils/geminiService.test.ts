@@ -318,6 +318,19 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
         { startDate: '2026-12-03', flowLevel: 'medium' },
       ],
     });
+
+    const { createHealthAssistantPrompt } = await import('./healthAiPrompts');
+    const serializedPrompt = createHealthAssistantPrompt(
+      'Sức khỏe kinh nguyệt thế nào?',
+      member.name,
+      requestBody.profile,
+      [],
+      { summary: null, citations: [] },
+    );
+    const parsedPrompt = JSON.parse(serializedPrompt) as {
+      healthProfile: { menstrualCycleContext?: { lastPeriodStart?: string } };
+    };
+    expect(parsedPrompt.healthProfile.menstrualCycleContext?.lastPeriodStart).toBe('2026-12-03');
   });
 
   it('streams directly on APK without probing a configured backend', async () => {
@@ -1296,5 +1309,159 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('runs pre-flight exhaustive lookup automatically when initial context lacks matched records', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(false);
+    vi.stubEnv('VITE_BACKEND_URL', 'https://api.example.com');
+    const lookupHandler = vi.fn().mockResolvedValue({
+      found: true,
+      memberName: member.name,
+      matchedTopicCount: 1,
+      events: [{ title: 'Khám mắt định kỳ', date: '2025-11-12', diagnoses: ['Cận nhẹ 0.75D'] }],
+      searchAudit: { exhaustiveSearchCompleted: true },
+    });
+    globalThis.fetch = vi.fn().mockResolvedValue(
+      sseResponse([{ text: 'Hồ sơ ghi nhận cận nhẹ 0.75D ngày 12/11/2025.' }, { type: 'done' }]),
+    );
+
+    const richProfile: HealthProfile = {
+      ...profile,
+      timeline: [
+        {
+          id: 'evt-ferritin-1',
+          date: '2025-11-12',
+          recordedAt: '2025-11-12T08:00:00.000Z',
+          type: 'test_result',
+          title: 'Xét nghiệm Ferritin định kỳ',
+          sourceFileId: 'src-fer',
+          sourceFileName: 'ferritin.pdf',
+          diagnoses: ['Thiếu sắt nhẹ'],
+          medications: [],
+          metrics: [],
+        },
+      ],
+    };
+
+    const result = await streamHealthAssistant(
+      'Hồ sơ có ghi nhận dị ứng thuốc hay phẫu thuật nào trước đây không?',
+      member,
+      richProfile,
+      () => {},
+      [],
+      undefined,
+      [],
+      'balanced',
+      [],
+      { onLookupFamilyDetails: lookupHandler },
+    );
+
+    expect(lookupHandler).toHaveBeenCalledOnce();
+    const fetchBody = JSON.parse(String(vi.mocked(globalThis.fetch).mock.calls[0][1]?.body));
+    expect(fetchBody.enableLookupTool).toBe(true);
+    expect(fetchBody.profile.detailedHealthLookup).toMatchObject({
+      found: true,
+      matchedTopicCount: 1,
+    });
+    expect(result.answer).toContain('0.75D');
+  });
+
+  it('handles Web SSE tool_request continuation rounds and post-answer no-data guard cleanly', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(false);
+    vi.stubEnv('VITE_BACKEND_URL', 'https://api.example.com');
+
+    // Case 1: Web SSE emits tool_request then client runs lookup and posts continuation
+    const matchedProfile: HealthProfile = {
+      ...profile,
+      timeline: [
+        {
+          id: 'evt-bp-1',
+          date: '2026-10-10',
+          recordedAt: '2026-10-10T08:00:00.000Z',
+          type: 'test_result',
+          title: 'Đo huyết áp',
+          sourceFileId: 'src-bp',
+          sourceFileName: 'bp.jpg',
+          diagnoses: [],
+          medications: [],
+          metrics: [{ name: 'Huyết áp', value: '125/80', unit: 'mmHg', status: 'normal' }],
+        },
+      ],
+    };
+
+    const toolLookupHandler = vi.fn().mockResolvedValue({
+      found: true,
+      memberName: member.name,
+      matchedTopicCount: 1,
+      events: [{ title: 'Đo huyết áp', metrics: [{ name: 'Huyết áp', value: '125/80' }] }],
+    });
+
+    globalThis.fetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        sseResponse([
+          {
+            type: 'tool_request',
+            calls: [{ id: 'web-fc-1', name: 'lookupFamilyHealthDetails', args: { topic: 'huyết áp cũ' } }],
+            modelContent: { role: 'model', parts: [{ functionCall: { id: 'web-fc-1', name: 'lookupFamilyHealthDetails' } }] },
+            contentsUsed: [{ text: 'prompt' }],
+          },
+        ]),
+      )
+      .mockResolvedValueOnce(
+        sseResponse([{ text: 'Huyết áp ghi nhận ngày 10/10/2026 là 125/80 mmHg.' }, { type: 'done' }]),
+      );
+
+    const chunksTool: string[] = [];
+    const toolRes = await streamHealthAssistant(
+      'Huyết áp gần nhất bao nhiêu?',
+      member,
+      matchedProfile,
+      (chunk) => chunksTool.push(chunk),
+      [],
+      undefined,
+      [],
+      'balanced',
+      [],
+      { onLookupFamilyDetails: toolLookupHandler },
+    );
+
+    expect(toolLookupHandler).toHaveBeenCalledOnce();
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+    const secondBody = JSON.parse(String(vi.mocked(globalThis.fetch).mock.calls[1][1]?.body));
+    expect(secondBody.toolContinuation.contents).toHaveLength(3);
+    expect(toolRes.answer).toBe('Huyết áp ghi nhận ngày 10/10/2026 là 125/80 mmHg.');
+
+    // Case 2: Model claims "chưa có dữ liệu" despite matched profile without invoking tool -> Layer 3 suppresses false negative and recovers
+    const guardLookupHandler = vi.fn().mockResolvedValue({
+      found: true,
+      memberName: member.name,
+      matchedTopicCount: 1,
+      events: [{ title: 'Đo huyết áp', metrics: [{ name: 'Huyết áp', value: '125/80' }] }],
+    });
+    globalThis.fetch = vi
+      .fn()
+      .mockResolvedValueOnce(sseResponse([{ text: 'Hiện tại hồ sơ chưa có dữ liệu huyết áp.' }, { type: 'done' }]))
+      .mockResolvedValueOnce(sseResponse([{ text: 'Huyết áp đo ngày 10/10/2026 là 125/80 mmHg.' }, { type: 'done' }]));
+
+    const guardChunks: string[] = [];
+    const guardRes = await streamHealthAssistant(
+      'Huyết áp gần nhất bao nhiêu?',
+      member,
+      matchedProfile,
+      (chunk) => guardChunks.push(chunk),
+      [],
+      undefined,
+      [],
+      'balanced',
+      [],
+      { onLookupFamilyDetails: guardLookupHandler },
+    );
+
+    expect(guardLookupHandler).toHaveBeenCalledOnce();
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+    // False-negative text was buffered and NOT streamed to UI
+    expect(guardChunks.join('')).toBe('Huyết áp đo ngày 10/10/2026 là 125/80 mmHg.');
+    expect(guardRes.answer).toBe('Huyết áp đo ngày 10/10/2026 là 125/80 mmHg.');
   });
 });

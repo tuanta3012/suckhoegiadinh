@@ -20,6 +20,7 @@ import {
   executeGeminiStreamWithPool,
   executeGeminiWithPool,
   GEMINI_TIMEOUTS,
+  GeminiToolCallsPendingError,
   getModelQuota,
   getTaskQuota,
   recordLiveProjectFailure,
@@ -35,6 +36,7 @@ import {
   COMPREHENSIVE_ANALYSIS_RESPONSE_SCHEMA,
   createHealthAssistantPrompt,
   HEALTH_ASSISTANT_SYSTEM_INSTRUCTION,
+  HEALTH_CHAT_TOOL_DECLARATIONS,
   normalizeComprehensiveAnalysisPayload,
   SUMMARIZE_RESPONSE_SCHEMA,
   type AssistantDetailLevel,
@@ -856,11 +858,39 @@ async function startServer() {
       const memberName = typeof member?.name === 'string' ? member.name.slice(0, 120) : 'Thành viên';
       const history = normalizeHealthAssistantHistory(req.body.history);
       const familyContexts = normalizeServerFamilyContexts(req.body.familyContexts);
-      const extraMemberNames = familyContexts.map((ctx) => ctx.memberName);
+      const availableFamilyMembers = Array.isArray(req.body.availableFamilyMembers)
+        ? req.body.availableFamilyMembers
+            .filter((item: unknown): item is { memberName: string; role?: string } =>
+              isRecord(item) && typeof item.memberName === 'string' && Boolean(item.memberName.trim()),
+            )
+            .slice(0, 16)
+            .map((item: { memberName: string; role?: string }) => ({
+              memberName: item.memberName.trim().slice(0, 120),
+              ...(typeof item.role === 'string' && item.role.trim() ? { role: item.role.trim().slice(0, 40) } : {}),
+            }))
+        : [];
+      const extraMemberNames = Array.from(
+        new Set([
+          ...familyContexts.map((ctx) => ctx.memberName),
+          ...availableFamilyMembers.map((item) => item.memberName),
+        ]),
+      );
       const detailLevel: AssistantDetailLevel =
         req.body.detailLevel === 'concise' || req.body.detailLevel === 'detailed'
           ? req.body.detailLevel
           : 'balanced';
+      const enableLookupTool = req.body.enableLookupTool === true;
+      const toolContinuation =
+        isRecord(req.body.toolContinuation) &&
+        Array.isArray(req.body.toolContinuation.contents) &&
+        req.body.toolContinuation.contents.length > 0 &&
+        req.body.toolContinuation.contents.length <= 16
+          ? (req.body.toolContinuation as { contents: unknown[]; allowMoreTools?: boolean })
+          : null;
+      const assistantTools =
+        enableLookupTool && (!toolContinuation || toolContinuation.allowMoreTools !== false)
+          ? [{ functionDeclarations: HEALTH_CHAT_TOOL_DECLARATIONS }]
+          : undefined;
       const requestContext = getOrCreateSharedGeminiRequestContext(resolveServerGeminiKeys(req.body.clientGeminiKeys));
 
       if (stream) {
@@ -885,50 +915,74 @@ async function startServer() {
         });
 
         try {
-          const medicalSearchQuery = createMedicalSearchQuery(
-            currentQuestion,
-            memberName,
-            extraMemberNames,
-            history,
-          );
-          if (medicalSearchQuery) {
-            writeSse(res, { type: 'progress', message: 'Đang tra cứu nguồn y khoa uy tín...' });
-          }
-          const research = await researchHealthQuestionWithPool(
-            currentQuestion,
-            memberName,
-            {
-              requestContext,
-              requestId: getGeminiRequestId(res),
-              signal: controller.signal,
+          let contentsToSend: unknown;
+          if (toolContinuation) {
+            contentsToSend = toolContinuation.contents;
+          } else {
+            const medicalSearchQuery = createMedicalSearchQuery(
+              currentQuestion,
+              memberName,
               extraMemberNames,
               history,
-            },
-          );
-          const prompt = createHealthAssistantPrompt(
-            currentQuestion,
-            memberName,
-            profile,
-            history,
-            research,
-            familyContexts,
-            detailLevel,
-          );
-          writeSse(res, { type: 'sources', citations: research.citations });
+            );
+            if (medicalSearchQuery) {
+              writeSse(res, { type: 'progress', message: 'Đang tra cứu nguồn y khoa uy tín...' });
+            }
+            const research = await researchHealthQuestionWithPool(
+              currentQuestion,
+              memberName,
+              {
+                requestContext,
+                requestId: getGeminiRequestId(res),
+                signal: controller.signal,
+                extraMemberNames,
+                history,
+              },
+            );
+            const prompt = createHealthAssistantPrompt(
+              currentQuestion,
+              memberName,
+              profile,
+              history,
+              research,
+              familyContexts,
+              detailLevel,
+              availableFamilyMembers,
+            );
+            writeSse(res, { type: 'sources', citations: research.citations });
+            contentsToSend = prompt;
+          }
 
-          await executeGeminiStreamWithPool(
-            {
-              task: 'assistant',
-              contents: prompt,
-              systemInstruction: HEALTH_ASSISTANT_SYSTEM_INSTRUCTION,
-              requestContext,
-              requestId: getGeminiRequestId(res),
-              signal: controller.signal,
-            },
-            (chunk, modelUsed) => {
-              writeSse(res, { text: chunk, modelUsed });
-            },
-          );
+          try {
+            await executeGeminiStreamWithPool(
+              {
+                task: 'assistant',
+                contents: contentsToSend,
+                systemInstruction: HEALTH_ASSISTANT_SYSTEM_INSTRUCTION,
+                ...(assistantTools ? { tools: assistantTools } : {}),
+                requestContext,
+                requestId: getGeminiRequestId(res),
+                signal: controller.signal,
+              },
+              (chunk, modelUsed) => {
+                writeSse(res, { text: chunk, modelUsed });
+              },
+            );
+          } catch (streamErr) {
+            if (streamErr instanceof GeminiToolCallsPendingError) {
+              writeSse(res, {
+                type: 'tool_request',
+                calls: streamErr.calls,
+                modelContent: streamErr.modelContent,
+                contentsUsed: streamErr.contentsUsed,
+                modelUsed: streamErr.modelUsed,
+              });
+              res.write('data: [DONE]\n\n');
+              res.end();
+              return;
+            }
+            throw streamErr;
+          }
 
           writeSse(res, { type: 'done' });
           res.write('data: [DONE]\n\n');
@@ -946,36 +1000,63 @@ async function startServer() {
       }
 
       const requestSignal = getGeminiRequestSignal(res);
-      const research = await researchHealthQuestionWithPool(
-        currentQuestion,
-        memberName,
-        {
+      let contentsToSend: unknown;
+      let researchCitations: Array<{ title: string; url: string }> = [];
+      if (toolContinuation) {
+        contentsToSend = toolContinuation.contents;
+      } else {
+        const research = await researchHealthQuestionWithPool(
+          currentQuestion,
+          memberName,
+          {
+            requestContext,
+            requestId: getGeminiRequestId(res),
+            signal: requestSignal,
+            extraMemberNames,
+            history,
+          },
+        );
+        researchCitations = research.citations;
+        const prompt = createHealthAssistantPrompt(
+          currentQuestion,
+          memberName,
+          profile,
+          history,
+          research,
+          familyContexts,
+          detailLevel,
+          availableFamilyMembers,
+        );
+        contentsToSend = [{ text: prompt }];
+      }
+
+      try {
+        const { text, modelUsed } = await executeGeminiWithPool({
+          task: 'assistant',
+          contents: contentsToSend,
+          systemInstruction: HEALTH_ASSISTANT_SYSTEM_INSTRUCTION,
+          ...(assistantTools ? { tools: assistantTools } : {}),
           requestContext,
           requestId: getGeminiRequestId(res),
           signal: requestSignal,
-          extraMemberNames,
-          history,
-        },
-      );
-      const prompt = createHealthAssistantPrompt(
-        currentQuestion,
-        memberName,
-        profile,
-        history,
-        research,
-        familyContexts,
-        detailLevel,
-      );
-      const { text, modelUsed } = await executeGeminiWithPool({
-        task: 'assistant',
-        contents: [{ text: prompt }],
-        systemInstruction: HEALTH_ASSISTANT_SYSTEM_INSTRUCTION,
-        requestContext,
-        requestId: getGeminiRequestId(res),
-        signal: requestSignal,
-      });
+        });
 
-      res.json({ success: true, answer: text, citations: research.citations, modelUsed });
+        res.json({ success: true, answer: text, citations: researchCitations, modelUsed });
+      } catch (execError) {
+        if (execError instanceof GeminiToolCallsPendingError) {
+          res.json({
+            success: true,
+            needsToolResponse: true,
+            calls: execError.calls,
+            modelContent: execError.modelContent,
+            contentsUsed: execError.contentsUsed,
+            citations: researchCitations,
+            modelUsed: execError.modelUsed,
+          });
+          return;
+        }
+        throw execError;
+      }
     } catch (error) {
       const details = describeGeminiError(error);
       const httpStatus = toHttpErrorStatus(details.status);
@@ -1339,7 +1420,7 @@ async function startServer() {
                           },
                         ],
                       });
-                    }, 30_000);
+                    }, 45_000);
                     pendingClientToolTimers.set(callId, timeout);
                     sendWsJson(clientWs, {
                       type: 'tool_request',
@@ -1532,6 +1613,13 @@ async function startServer() {
         msg.systemInstruction.length <= 80_000
       ) {
         liveSession.sendContextUpdate({ systemInstruction: msg.systemInstruction });
+      } else if (
+        msg.type === 'recovery_text' &&
+        typeof msg.text === 'string' &&
+        msg.text.trim().length > 0 &&
+        msg.text.length <= 16_000
+      ) {
+        liveSession.sendRealtimeInput({ text: msg.text });
       } else if (
         msg.type === 'tool_result' &&
         typeof msg.id === 'string' &&

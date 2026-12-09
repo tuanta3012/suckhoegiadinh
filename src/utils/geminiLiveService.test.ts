@@ -3,6 +3,7 @@ import {
   base64Pcm16ToFloat32,
   buildLiveWebSocketUrl,
   computeAudioRms,
+  createVoiceTurnLookupTracker,
   downsampleFloat32To16k,
   float32PcmToBase64,
 } from './geminiLiveService';
@@ -54,5 +55,41 @@ describe('geminiLiveService helpers', () => {
     const { available, coolingDown } = ctx.scheduler.getPrioritizedProjects('gemini-4-live');
     expect(available.map((p) => p.id)).toEqual(['account-3']);
     expect(coolingDown.map((p) => p.id)).toEqual(['account-1']);
+  });
+
+  it('triggers voice lookup recovery once when a turn claims no data without calling lookupFamilyHealthDetails', () => {
+    const tracker = createVoiceTurnLookupTracker();
+
+    // Turn 1: AI answers no-data without calling tool -> should recover once
+    tracker.recordInput('Chu kỳ kinh nguyệt gần nhất của vợ tôi khi nào?');
+    tracker.recordOutput('Hiện tại hồ sơ chưa có dữ liệu về chu kỳ kinh nguyệt.');
+    expect(tracker.consumeTurnCompletion()).toEqual({
+      shouldRecover: true,
+      question: 'Chu kỳ kinh nguyệt gần nhất của vợ tôi khi nào?',
+      answer: 'Hiện tại hồ sơ chưa có dữ liệu về chu kỳ kinh nguyệt.',
+    });
+
+    // Follow-up recovery completion must NOT trigger a second recovery loop
+    tracker.recordOutput('Sau khi kiểm tra lại vẫn chưa có dữ liệu.');
+    expect(tracker.consumeTurnCompletion()).toMatchObject({
+      shouldRecover: false,
+    });
+
+    // Turn 2: AI calls lookupFamilyHealthDetails during the turn -> no recovery needed
+    tracker.recordInput('Huyết áp của Tuấn thế nào?');
+    tracker.markLookupCalled();
+    tracker.recordOutput('Không tìm thấy dữ liệu bất thường mới.');
+    expect(tracker.consumeTurnCompletion()).toMatchObject({
+      shouldRecover: false,
+    });
+
+    // Turn 3: Interrupted clears partial state cleanly
+    tracker.recordInput('Đơn thuốc gần nhất');
+    tracker.recordOutput('Hiện chưa có dữ liệu');
+    tracker.markInterrupted();
+    expect(tracker.consumeTurnCompletion()).toMatchObject({
+      shouldRecover: false,
+      question: '',
+    });
   });
 });

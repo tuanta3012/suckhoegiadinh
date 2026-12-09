@@ -39,6 +39,7 @@ import {
   COMPREHENSIVE_ANALYSIS_RESPONSE_SCHEMA,
   createHealthAssistantPrompt,
   HEALTH_ASSISTANT_SYSTEM_INSTRUCTION,
+  HEALTH_CHAT_TOOL_DECLARATIONS,
   normalizeComprehensiveAnalysisPayload,
   SUMMARIZE_RESPONSE_SCHEMA,
   type AssistantDetailLevel,
@@ -49,6 +50,8 @@ import {
   executeGeminiWithPool,
   GEMINI_TIMEOUTS,
   researchHealthQuestionWithPool,
+  type GeminiToolCall,
+  type GeminiToolResponse,
 } from './geminiUnifiedExecutor';
 import { getOrCreateSharedGeminiRequestContext } from './geminiRequestContext';
 import { runUnifiedHealthDocumentOcr } from './healthDocumentOcrRunner';
@@ -59,10 +62,15 @@ import {
 import {
   createMedicalSearchQuery,
   isApprovedMedicalCitationUrl,
+  isMenstrualHealthQuery,
   normalizeHealthAssistantHistory,
   type HealthAssistantCitation,
   type HealthAssistantHistoryMessage,
 } from './healthAssistantContext';
+import {
+  doesAssistantTextClaimNoData,
+  executeFamilyHealthLookup,
+} from './healthVoiceAssistant';
 import { sanitizeAssistantResponseText } from './assistantMessageFormatting';
 import {
   buildCurrentHealthSnapshot,
@@ -300,13 +308,105 @@ type AssistantPromptProfile = Omit<HealthProfile, 'timeline' | 'member'> & {
   member: Pick<FamilyMember, 'name'> & Partial<Pick<FamilyMember, 'birthDate' | 'gender' | 'role'>>;
   timeline: Array<Record<string, unknown>>;
   currentHealthSnapshot: ReturnType<typeof buildCurrentHealthSnapshot>;
+  menstrualCycleContext?: ReturnType<typeof buildAssistantMenstrualCycleContext>;
   assistantOverview: ReturnType<typeof buildAssistantOverviewContext>;
   assistantRetrievedEvidence: ReturnType<typeof retrieveHealthAssistantEvidence>;
   assistantMatchedEvents: Array<Record<string, unknown>>;
   assistantDocumentReadNotices: string[];
+  detailedHealthLookup?: Record<string, unknown>;
 };
 
+export type HealthAssistantLookupHandler = (args: {
+  memberQuery?: string;
+  topic?: string;
+}) => Promise<Record<string, unknown>>;
+
+export interface HealthAssistantCallOptions {
+  signal?: AbortSignal;
+  onProgress?: (message: string) => void;
+  onLookupFamilyDetails?: HealthAssistantLookupHandler;
+  availableFamilyMembers?: Array<{ memberName: string; role?: string }>;
+}
+
 const MAX_ASSISTANT_PROFILE_CHARACTERS = 28_000;
+
+function createFallbackChatLookupHandler(
+  member: FamilyMember,
+  profile: HealthProfile,
+  familyContexts: AssistantFamilyMemberContext[],
+): HealthAssistantLookupHandler {
+  const memberList = [member, ...familyContexts.map((ctx) => ctx.member)];
+  const profileMap: Record<string, HealthProfile> = {
+    [member.id]: profile,
+    ...Object.fromEntries(familyContexts.map((ctx) => [ctx.member.id, ctx.profile])),
+  };
+  return (args) =>
+    executeFamilyHealthLookup({
+      members: memberList,
+      profiles: profileMap,
+      selectedMemberId: member.id,
+      memberQuery: args.memberQuery,
+      topic: args.topic,
+      mode: 'chat',
+    });
+}
+
+function hasSufficientMatchedDataForQuestion(
+  question: string,
+  compactedProfile: AssistantPromptProfile,
+  compactedFamilyContexts: Array<{ profile: AssistantPromptProfile }>,
+): boolean {
+  const hasMatchedPrimary =
+    compactedProfile.assistantMatchedEvents.length > 0 ||
+    compactedProfile.assistantRetrievedEvidence.length > 0;
+  const hasMatchedFamily = compactedFamilyContexts.some(
+    (ctx) =>
+      ctx.profile.assistantMatchedEvents.length > 0 ||
+      ctx.profile.assistantRetrievedEvidence.length > 0,
+  );
+  const hasMenstrualMatch =
+    isMenstrualHealthQuery(question) &&
+    (Boolean(compactedProfile.menstrualCycleContext) ||
+      compactedFamilyContexts.some((ctx) => Boolean(ctx.profile.menstrualCycleContext)));
+  return hasMatchedPrimary || hasMatchedFamily || hasMenstrualMatch;
+}
+
+function attachDetailedLookupWithinBudget(
+  promptProfile: AssistantPromptProfile,
+  lookupResult: Record<string, unknown>,
+): void {
+  const clone: Record<string, unknown> = { ...lookupResult };
+  promptProfile.detailedHealthLookup = clone;
+  while (JSON.stringify(promptProfile).length > MAX_ASSISTANT_PROFILE_CHARACTERS) {
+    if (Array.isArray(clone.recentOcrHighlights) && clone.recentOcrHighlights.length > 0) {
+      clone.recentOcrHighlights = clone.recentOcrHighlights.slice(0, clone.recentOcrHighlights.length - 1);
+    } else if (Array.isArray(clone.evidence) && clone.evidence.length > 1) {
+      clone.evidence = clone.evidence.slice(0, clone.evidence.length - 1);
+    } else if (Array.isArray(clone.recentEventsFallback) && clone.recentEventsFallback.length > 1) {
+      clone.recentEventsFallback = clone.recentEventsFallback.slice(0, clone.recentEventsFallback.length - 1);
+    } else if (Array.isArray(clone.events) && clone.events.length > 1) {
+      clone.events = clone.events.slice(0, clone.events.length - 1);
+    } else if ('assistantOverview' in clone) {
+      delete clone.assistantOverview;
+    } else if ('medicalHistory' in clone) {
+      delete clone.medicalHistory;
+    } else if (Array.isArray(clone.documentCatalog) && clone.documentCatalog.length > 5) {
+      clone.documentCatalog = clone.documentCatalog.slice(0, 5);
+    } else if (Array.isArray(clone.timelineCatalog) && clone.timelineCatalog.length > 5) {
+      clone.timelineCatalog = clone.timelineCatalog.slice(0, 5);
+    } else if (Array.isArray(clone.evidence) && clone.evidence.length > 0) {
+      clone.evidence = [];
+    } else if (Array.isArray(clone.events) && clone.events.length > 0) {
+      clone.events = [];
+    } else if (Array.isArray(clone.documentCatalog) && clone.documentCatalog.length > 0) {
+      delete clone.documentCatalog;
+    } else if (Array.isArray(clone.timelineCatalog) && clone.timelineCatalog.length > 0) {
+      delete clone.timelineCatalog;
+    } else {
+      break;
+    }
+  }
+}
 
 function compactProfileForAssistant(
   profile: HealthProfile,
@@ -436,7 +536,7 @@ function compactProfileForAssistant(
       }
       delete (promptProfile as Partial<AssistantPromptProfile>).assistantOverview;
       if (JSON.stringify(promptProfile).length <= MAX_ASSISTANT_PROFILE_CHARACTERS) break;
-      if (promptProfile.summary.latestMetrics) {
+      if (promptProfile.summary.latestMetrics && Object.keys(promptProfile.summary.latestMetrics).length > 0) {
         promptProfile.summary.latestMetrics = {};
       } else if (promptProfile.assistantRetrievedEvidence.length > 0) {
         promptProfile.assistantRetrievedEvidence.pop();
@@ -600,16 +700,25 @@ async function runDirectGeminiFallback<T>(
     const profile = body.profile as HealthProfile;
     const history = normalizeHealthAssistantHistory(body.history);
     const familyContexts = toPromptFamilyContexts(normalizeAssistantFamilyContextsInput(body.familyContexts));
+    const availableFamilyMembers = Array.isArray(body.availableFamilyMembers)
+      ? (body.availableFamilyMembers as Array<{ memberName: string; role?: string }>)
+      : [];
     const detailLevel =
       body.detailLevel === 'concise' || body.detailLevel === 'detailed'
         ? (body.detailLevel as AssistantDetailLevel)
         : 'balanced';
     const memberName = member?.name || 'Thành viên';
+    const extraMemberNames = Array.from(
+      new Set([
+        ...familyContexts.map((ctx) => ctx.memberName),
+        ...availableFamilyMembers.map((item) => item.memberName),
+      ]),
+    );
     const research = await researchHealthQuestionWithPool(question, memberName, {
       requestContext,
       requestId,
       signal: options.signal,
-      extraMemberNames: familyContexts.map((ctx) => ctx.memberName),
+      extraMemberNames,
       history,
     });
     const prompt = createHealthAssistantPrompt(
@@ -620,11 +729,21 @@ async function runDirectGeminiFallback<T>(
       research,
       familyContexts,
       detailLevel,
+      availableFamilyMembers,
     );
+    const onToolCall = (options as {
+      onToolCall?: (calls: GeminiToolCall[]) => Promise<GeminiToolResponse[]>;
+    }).onToolCall;
     const { text, modelUsed } = await executeGeminiWithPool({
       task: 'assistant',
       contents: [{ text: prompt }],
       systemInstruction: HEALTH_ASSISTANT_SYSTEM_INSTRUCTION,
+      ...(onToolCall
+        ? {
+            tools: [{ functionDeclarations: HEALTH_CHAT_TOOL_DECLARATIONS }],
+            onToolCall,
+          }
+        : {}),
       requestContext,
       requestId,
       signal: options.signal,
@@ -692,7 +811,11 @@ async function fetchGatewayForClient(
 async function callGemini<T>(
   endpoint: string,
   body: Record<string, unknown>,
-  options: { signal?: AbortSignal; onProgress?: (message: string) => void } = {},
+  options: {
+    signal?: AbortSignal;
+    onProgress?: (message: string) => void;
+    onToolCall?: (calls: GeminiToolCall[]) => Promise<GeminiToolResponse[]>;
+  } = {},
 ): Promise<T> {
   const getDuration = digitizationLogger.startTimer();
   const requestId = createApiRequestId();
@@ -1530,6 +1653,7 @@ export async function askHealthAssistant(
   familyContexts: AssistantFamilyMemberContext[] = [],
   detailLevel: AssistantDetailLevel = 'balanced',
   documentReadNotices: string[] = [],
+  options: HealthAssistantCallOptions = {},
 ): Promise<{ answer: string; citations: HealthAssistantCitation[] }> {
   const trace = aiTraceStore.startTrace({
     category: 'chat',
@@ -1562,40 +1686,167 @@ export async function askHealthAssistant(
         documentReadNotices.filter((notice) => notice.startsWith(`${ctx.member.name}:`)),
       ),
     }));
-    const data = await callGemini<{
+
+    const runLookup =
+      options.onLookupFamilyDetails ||
+      createFallbackChatLookupHandler(member, profile, familyContexts);
+    let lookupExecuted = false;
+    const executeToolCalls = async (calls: GeminiToolCall[]): Promise<GeminiToolResponse[]> => {
+      const responses: GeminiToolResponse[] = [];
+      for (const call of calls) {
+        if (call.name === 'lookupFamilyHealthDetails') {
+          options.onProgress?.('Đang tra cứu chi tiết toàn bộ hồ sơ...');
+          const memberQuery = typeof call.args?.memberQuery === 'string' ? call.args.memberQuery : undefined;
+          const topic =
+            typeof call.args?.topic === 'string' && call.args.topic.trim()
+              ? call.args.topic
+              : question;
+          const lookupResult = await runLookup({ memberQuery, topic });
+          lookupExecuted = true;
+          responses.push({
+            ...(call.id ? { id: call.id } : {}),
+            name: call.name,
+            response: lookupResult,
+          });
+        } else {
+          responses.push({
+            ...(call.id ? { id: call.id } : {}),
+            name: call.name,
+            response: { found: false, reason: `Không hỗ trợ công cụ ${call.name}.` },
+          });
+        }
+      }
+      return responses;
+    };
+
+    if (!hasSufficientMatchedDataForQuestion(question, compactedProfile, compactedFamilyContexts)) {
+      options.onProgress?.('Đang tra cứu chi tiết toàn bộ hồ sơ...');
+      const preflightLookup = await runLookup({ topic: question });
+      lookupExecuted = true;
+      attachDetailedLookupWithinBudget(compactedProfile, preflightLookup);
+    }
+
+    type AskAssistantApiResponse = {
       success: boolean;
-      answer: string;
+      answer?: string;
       citations?: unknown;
       modelUsed?: string;
-    }>('ask-assistant', {
-      question,
-      member,
-      profile: compactedProfile,
-      history,
-      ...(compactedFamilyContexts.length > 0 ? { familyContexts: compactedFamilyContexts } : {}),
-      detailLevel,
-      stream: false,
-    });
-    const resolvedModel = data.modelUsed?.replace(/^models\//i, '');
-    if (resolvedModel && resolvedModel !== GEMINI_CHAT_MODEL) {
-      throw new Error(`Chat API trả về model không được phép: ${resolvedModel}.`);
+      needsToolResponse?: boolean;
+      calls?: GeminiToolCall[];
+      modelContent?: { role: string; parts: unknown[] };
+      contentsUsed?: unknown[];
+    };
+
+    const runSingleNonStreamPass = async (
+      profilePayload: AssistantPromptProfile,
+    ): Promise<{ answer: string; citations: HealthAssistantCitation[]; resolvedModel?: string }> => {
+      let currentData = await callGemini<AskAssistantApiResponse>(
+        'ask-assistant',
+        {
+          question,
+          member,
+          profile: profilePayload,
+          history,
+          ...(compactedFamilyContexts.length > 0 ? { familyContexts: compactedFamilyContexts } : {}),
+          ...(options.availableFamilyMembers?.length
+            ? { availableFamilyMembers: options.availableFamilyMembers }
+            : {}),
+          detailLevel,
+          enableLookupTool: true,
+          stream: false,
+        },
+        {
+          signal: options.signal,
+          onProgress: options.onProgress,
+          onToolCall: executeToolCalls,
+        },
+      );
+
+      let initialCitations = normalizeHealthAssistantCitations(currentData.citations);
+      for (
+        let round = 0;
+        round < 2 &&
+        currentData.needsToolResponse &&
+        Array.isArray(currentData.calls) &&
+        currentData.calls.length > 0 &&
+        currentData.modelContent &&
+        Array.isArray(currentData.contentsUsed);
+        round++
+      ) {
+        const toolResponses = await executeToolCalls(currentData.calls);
+        const functionResponseParts = toolResponses.map((item) => ({
+          functionResponse: {
+            ...(item.id ? { id: item.id } : {}),
+            name: item.name,
+            response: item.response,
+          },
+        }));
+        currentData = await callGemini<AskAssistantApiResponse>(
+          'ask-assistant',
+          {
+            question,
+            member,
+            detailLevel,
+            enableLookupTool: true,
+            toolContinuation: {
+              contents: [
+                ...currentData.contentsUsed,
+                currentData.modelContent,
+                { role: 'user', parts: functionResponseParts },
+              ],
+              allowMoreTools: round === 0,
+            },
+            stream: false,
+          },
+          {
+            signal: options.signal,
+            onProgress: options.onProgress,
+            onToolCall: executeToolCalls,
+          },
+        );
+        const nextCitations = normalizeHealthAssistantCitations(currentData.citations);
+        if (nextCitations.length > 0) initialCitations = nextCitations;
+      }
+
+      const resolvedModel = currentData.modelUsed?.replace(/^models\//i, '');
+      if (resolvedModel && resolvedModel !== GEMINI_CHAT_MODEL) {
+        throw new Error(`Chat API trả về model không được phép: ${resolvedModel}.`);
+      }
+      const cleanedAnswer =
+        typeof currentData.answer === 'string' ? sanitizeAssistantResponseText(currentData.answer) : '';
+      if (!cleanedAnswer.trim()) {
+        throw new Error('Trợ lý AI chưa trả về câu trả lời hợp lệ. Vui lòng thử lại.');
+      }
+      return {
+        answer: cleanedAnswer,
+        citations: initialCitations,
+        resolvedModel,
+      };
+    };
+
+    let passResult = await runSingleNonStreamPass(compactedProfile);
+    if (!lookupExecuted && doesAssistantTextClaimNoData(passResult.answer)) {
+      options.onProgress?.('Đang tra cứu toàn bộ hồ sơ để kiểm chứng lại...');
+      const guardLookup = await runLookup({ topic: question });
+      lookupExecuted = true;
+      attachDetailedLookupWithinBudget(compactedProfile, guardLookup);
+      passResult = await runSingleNonStreamPass(compactedProfile);
     }
-    const cleanedAnswer = typeof data.answer === 'string' ? sanitizeAssistantResponseText(data.answer) : '';
-    if (!cleanedAnswer.trim()) {
-      throw new Error('Trợ lý AI chưa trả về câu trả lời hợp lệ. Vui lòng thử lại.');
-    }
-    const citations = normalizeHealthAssistantCitations(data.citations);
-    trace.complete({
-      fullText: cleanedAnswer,
-      citationCount: citations.length,
-      citations,
-    }, {
-      resolvedModel: resolvedModel || GEMINI_CHAT_MODEL,
-      transportMode: isNativeApkRuntime() ? 'direct_sdk' : 'gateway_http',
-    });
+
+    trace.complete(
+      {
+        fullText: passResult.answer,
+        citationCount: passResult.citations.length,
+        citations: passResult.citations,
+      },
+      {
+        resolvedModel: passResult.resolvedModel || GEMINI_CHAT_MODEL,
+        transportMode: isNativeApkRuntime() ? 'direct_sdk' : 'gateway_http',
+      },
+    );
     return {
-      answer: cleanedAnswer,
-      citations,
+      answer: passResult.answer,
+      citations: passResult.citations,
     };
   } catch (err) {
     trace.fail(err);
@@ -1613,6 +1864,12 @@ function normalizeHealthAssistantCitations(value: unknown): HealthAssistantCitat
   }).slice(0, 6);
 }
 
+interface StreamToolRequestPayload {
+  calls: GeminiToolCall[];
+  modelContent: { role: string; parts: unknown[] };
+  contentsUsed: unknown[];
+}
+
 async function callGeminiStream(
   endpoint: string,
   body: Record<string, unknown>,
@@ -1620,7 +1877,7 @@ async function callGeminiStream(
   onSources?: (citations: HealthAssistantCitation[]) => void,
   requestId = createApiRequestId(),
   options: { signal?: AbortSignal; onProgress?: (message: string) => void } = {},
-): Promise<{ answer: string; citations: HealthAssistantCitation[] }> {
+): Promise<{ answer: string; citations: HealthAssistantCitation[]; toolRequest?: StreamToolRequestPayload }> {
   const requestStartedAt = Date.now();
   const clientGeminiKeys = await getSharedGeminiKeysForRequest();
   if (isNativeApkRuntime()) {
@@ -1763,6 +2020,7 @@ async function callGeminiStream(
   let buffer = '';
   let fullText = '';
   let citations: HealthAssistantCitation[] = [];
+  let toolRequest: StreamToolRequestPayload | undefined;
 
   try {
     while (true) {
@@ -1798,6 +2056,18 @@ async function callGeminiStream(
           }
           if (event.type === 'progress' && typeof event.message === 'string') {
             options.onProgress?.(event.message);
+          }
+          if (
+            event.type === 'tool_request' &&
+            Array.isArray(event.calls) &&
+            isRecord(event.modelContent) &&
+            Array.isArray(event.contentsUsed)
+          ) {
+            toolRequest = {
+              calls: event.calls as GeminiToolCall[],
+              modelContent: event.modelContent as { role: string; parts: unknown[] },
+              contentsUsed: event.contentsUsed,
+            };
           }
           if (typeof event.text === 'string') {
             onChunk(event.text);
@@ -1839,7 +2109,7 @@ async function callGeminiStream(
     citationCount: citations.length,
     answerLength: fullText.length,
   }, Date.now() - requestStartedAt);
-  return { answer: fullText, citations };
+  return { answer: fullText, citations, ...(toolRequest ? { toolRequest } : {}) };
 }
 
 function createIncrementalSafeChunkEmitter(onChunk: (chunk: string) => void) {
@@ -1890,7 +2160,7 @@ export async function streamHealthAssistant(
   familyContexts: AssistantFamilyMemberContext[] = [],
   detailLevel: AssistantDetailLevel = 'balanced',
   documentReadNotices: string[] = [],
-  options: { signal?: AbortSignal; onProgress?: (message: string) => void } = {},
+  options: HealthAssistantCallOptions = {},
 ): Promise<{ answer: string; citations: HealthAssistantCitation[] }> {
   if (options.signal?.aborted) {
     throw options.signal.reason instanceof Error ? options.signal.reason : new DOMException('Aborted', 'AbortError');
@@ -1932,6 +2202,48 @@ export async function streamHealthAssistant(
     ),
   }));
 
+  const runLookup =
+    options.onLookupFamilyDetails ||
+    createFallbackChatLookupHandler(member, profile, familyContexts);
+  let lookupExecuted = false;
+  let onLookupToolInvokedHook: (() => void) | undefined;
+
+  const executeToolCalls = async (calls: GeminiToolCall[]): Promise<GeminiToolResponse[]> => {
+    onLookupToolInvokedHook?.();
+    const responses: GeminiToolResponse[] = [];
+    for (const call of calls) {
+      if (call.name === 'lookupFamilyHealthDetails') {
+        options.onProgress?.('Đang tra cứu chi tiết toàn bộ hồ sơ...');
+        const memberQuery = typeof call.args?.memberQuery === 'string' ? call.args.memberQuery : undefined;
+        const topic =
+          typeof call.args?.topic === 'string' && call.args.topic.trim()
+            ? call.args.topic
+            : question;
+        const lookupResult = await runLookup({ memberQuery, topic });
+        lookupExecuted = true;
+        responses.push({
+          ...(call.id ? { id: call.id } : {}),
+          name: call.name,
+          response: lookupResult,
+        });
+      } else {
+        responses.push({
+          ...(call.id ? { id: call.id } : {}),
+          name: call.name,
+          response: { found: false, reason: `Không hỗ trợ công cụ ${call.name}.` },
+        });
+      }
+    }
+    return responses;
+  };
+
+  if (!hasSufficientMatchedDataForQuestion(question, compactedProfile, compactedFamilyContexts)) {
+    options.onProgress?.('Đang tra cứu chi tiết toàn bộ hồ sơ...');
+    const preflightLookup = await runLookup({ topic: question });
+    lookupExecuted = true;
+    attachDetailedLookupWithinBudget(compactedProfile, preflightLookup);
+  }
+
   let firstTokenEmitted = false;
   const instrumentedChunk = (chunk: string) => {
     if (!firstTokenEmitted && chunk.length > 0) {
@@ -1945,69 +2257,124 @@ export async function streamHealthAssistant(
     onSources?.(citations);
   };
 
-  const proxyEmitter = createIncrementalSafeChunkEmitter(instrumentedChunk);
-
-  try {
-    const streamResult = await callGeminiStream(
-      'ask-assistant',
-      {
-        question,
-        member,
-        profile: compactedProfile,
-        history,
-        ...(compactedFamilyContexts.length > 0 ? { familyContexts: compactedFamilyContexts } : {}),
-        detailLevel,
-      },
-      proxyEmitter.pushChunk,
-      instrumentedSources,
-      requestId,
-      options,
-    );
-    const flushedAnswer = proxyEmitter.flush();
-    const finalAnswer = flushedAnswer || sanitizeAssistantResponseText(streamResult.answer);
-    trace.complete({
-      fullText: finalAnswer,
-      citationCount: streamResult.citations.length,
-      citations: streamResult.citations,
-    }, {
-      resolvedModel: GEMINI_CHAT_MODEL,
-      transportMode: 'gateway_sse',
-    });
-    return {
-      ...streamResult,
-      answer: finalAnswer,
-    };
-  } catch (error) {
-    if (options.signal?.aborted || isRequestCancelledError(error, options.signal)) {
-      trace.cancel('Người dùng đã hủy phản hồi trợ lý AI.');
-      throw error;
-    }
-    if (proxyEmitter.hasEmitted()) {
-      trace.fail(error, { fullText: proxyEmitter.flush() });
-      const cleaned = cleanErrorMessage(getRawErrorDetails(error).errorMessage);
-      throw new Error(cleaned, { cause: error });
-    }
-    if (!shouldFallbackToDirectGemini(error)) {
-      trace.fail(error);
-      const rawInfo = getRawErrorDetails(error);
-      const isUpstreamRateLimitOrTransient =
-        /429|RESOURCE_EXHAUSTED|503|504|502|vượt hạn mức|hết quota|quá tải|giới hạn tần suất/i.test(rawInfo.errorMessage);
-      digitizationLogger.log(
-        isUpstreamRateLimitOrTransient ? 'warn' : 'error',
-        'assistant_stream_error',
-        `Trợ lý AI stream thất bại: ${rawInfo.errorMessage}`,
-        {
-          requestId,
-          errorName: rawInfo.errorName,
-          errorMessage: rawInfo.errorMessage,
-        },
-      );
-      const cleaned = cleanErrorMessage(rawInfo.errorMessage);
-      if (error instanceof Error && error.message === cleaned) throw error;
-      throw new Error(cleaned, { cause: error });
-    }
+  const executeStreamAttempt = async (
+    currentProfile: AssistantPromptProfile,
+    emitChunk: (chunk: string) => void,
+  ): Promise<{
+    answer: string;
+    citations: HealthAssistantCitation[];
+    resolvedModel: string;
+    transportMode: 'gateway_sse' | 'direct_sdk';
+  }> => {
+    const proxyEmitter = createIncrementalSafeChunkEmitter(emitChunk);
 
     try {
+      let streamResult = await callGeminiStream(
+        'ask-assistant',
+        {
+          question,
+          member,
+          profile: currentProfile,
+          history,
+          ...(compactedFamilyContexts.length > 0 ? { familyContexts: compactedFamilyContexts } : {}),
+          ...(options.availableFamilyMembers?.length
+            ? { availableFamilyMembers: options.availableFamilyMembers }
+            : {}),
+          detailLevel,
+          enableLookupTool: true,
+        },
+        proxyEmitter.pushChunk,
+        instrumentedSources,
+        requestId,
+        options,
+      );
+
+      let collectedCitations = [...streamResult.citations];
+      for (
+        let round = 0;
+        round < 2 &&
+        streamResult.toolRequest &&
+        streamResult.toolRequest.calls.length > 0;
+        round++
+      ) {
+        const reqPayload = streamResult.toolRequest;
+        const toolResponses = await executeToolCalls(reqPayload.calls);
+        const functionResponseParts = toolResponses.map((item) => ({
+          functionResponse: {
+            ...(item.id ? { id: item.id } : {}),
+            name: item.name,
+            response: item.response,
+          },
+        }));
+        const nextPass = await callGeminiStream(
+          'ask-assistant',
+          {
+            question,
+            member,
+            detailLevel,
+            enableLookupTool: true,
+            toolContinuation: {
+              contents: [
+                ...reqPayload.contentsUsed,
+                reqPayload.modelContent,
+                { role: 'user', parts: functionResponseParts },
+              ],
+              allowMoreTools: round === 0,
+            },
+          },
+          proxyEmitter.pushChunk,
+          (nextCitations) => {
+            if (nextCitations.length > 0) {
+              collectedCitations = nextCitations;
+              instrumentedSources(nextCitations);
+            }
+          },
+          requestId,
+          options,
+        );
+        streamResult = {
+          ...nextPass,
+          citations: nextPass.citations.length > 0 ? nextPass.citations : collectedCitations,
+        };
+      }
+
+      const flushedAnswer = proxyEmitter.flush();
+      const finalAnswer = flushedAnswer || sanitizeAssistantResponseText(streamResult.answer);
+      return {
+        citations: streamResult.citations.length > 0 ? streamResult.citations : collectedCitations,
+        answer: finalAnswer,
+        resolvedModel: GEMINI_CHAT_MODEL,
+        transportMode: 'gateway_sse',
+      };
+    } catch (error) {
+      if (options.signal?.aborted || isRequestCancelledError(error, options.signal)) {
+        throw error;
+      }
+      if (proxyEmitter.hasEmitted()) {
+        const flushed = proxyEmitter.flush();
+        trace.fail(error, { fullText: flushed });
+        const cleaned = cleanErrorMessage(getRawErrorDetails(error).errorMessage);
+        throw new Error(cleaned, { cause: error });
+      }
+      if (!shouldFallbackToDirectGemini(error)) {
+        const rawInfo = getRawErrorDetails(error);
+        const isUpstreamRateLimitOrTransient =
+          /429|RESOURCE_EXHAUSTED|503|504|502|vượt hạn mức|hết quota|quá tải|giới hạn tần suất/i.test(rawInfo.errorMessage);
+        digitizationLogger.log(
+          isUpstreamRateLimitOrTransient ? 'warn' : 'error',
+          'assistant_stream_error',
+          `Trợ lý AI stream thất bại: ${rawInfo.errorMessage}`,
+          {
+            requestId,
+            errorName: rawInfo.errorName,
+            errorMessage: rawInfo.errorMessage,
+          },
+        );
+        const cleaned = cleanErrorMessage(rawInfo.errorMessage);
+        if (error instanceof Error && error.message === cleaned) throw error;
+        throw new Error(cleaned, { cause: error });
+      }
+
       trace.addMilestone(isNativeApkRuntime() ? 'direct_sdk_selected' : 'fallback_to_direct_sdk');
       const clientGeminiKeys = await getSharedGeminiKeysForRequest();
       if (clientGeminiKeys.length === 0) {
@@ -2021,14 +2388,19 @@ export async function streamHealthAssistant(
           ? 'APK gọi chat stream trực tiếp qua Gemini SDK.'
           : 'Không có route backend; chuyển chat stream sang Gemini SDK trên thiết bị.',
         {
-        requestId,
-        endpoint: 'ask-assistant',
-        keyCount: clientGeminiKeys.length,
+          requestId,
+          endpoint: 'ask-assistant',
+          keyCount: clientGeminiKeys.length,
         },
       );
       const normalizedHistory = normalizeHealthAssistantHistory(history);
       const promptFamilyContexts = toPromptFamilyContexts(compactedFamilyContexts);
-      const extraMemberNames = promptFamilyContexts.map((ctx) => ctx.memberName);
+      const extraMemberNames = Array.from(
+        new Set([
+          ...promptFamilyContexts.map((ctx) => ctx.memberName),
+          ...(options.availableFamilyMembers?.map((item) => item.memberName) || []),
+        ]),
+      );
       if (createMedicalSearchQuery(question, member.name, extraMemberNames, normalizedHistory)) {
         options.onProgress?.('Đang tra cứu nguồn y khoa uy tín...');
       }
@@ -2043,39 +2415,41 @@ export async function streamHealthAssistant(
       const prompt = createHealthAssistantPrompt(
         question,
         member.name,
-        compactedProfile,
+        currentProfile,
         normalizedHistory,
         research,
         promptFamilyContexts,
         detailLevel,
+        options.availableFamilyMembers,
       );
 
-      const directEmitter = createIncrementalSafeChunkEmitter(instrumentedChunk);
+      const directEmitter = createIncrementalSafeChunkEmitter(emitChunk);
       try {
-        const { text, modelUsed } = await executeGeminiStreamWithPool({
-          task: 'assistant',
-          contents: [{ text: prompt }],
-          systemInstruction: HEALTH_ASSISTANT_SYSTEM_INSTRUCTION,
-          clientGeminiKeys,
-          requestContext,
-          requestId,
-          signal: options.signal,
-          maxPoolPasses: 1,
-        }, directEmitter.pushChunk);
+        const { text, modelUsed } = await executeGeminiStreamWithPool(
+          {
+            task: 'assistant',
+            contents: [{ text: prompt }],
+            systemInstruction: HEALTH_ASSISTANT_SYSTEM_INSTRUCTION,
+            tools: [{ functionDeclarations: HEALTH_CHAT_TOOL_DECLARATIONS }],
+            onToolCall: executeToolCalls,
+            clientGeminiKeys,
+            requestContext,
+            requestId,
+            signal: options.signal,
+            maxPoolPasses: 1,
+          },
+          directEmitter.pushChunk,
+        );
         const flushedDirect = directEmitter.flush();
         const finalDirectAnswer = flushedDirect || sanitizeAssistantResponseText(text);
-        trace.complete({
-          fullText: finalDirectAnswer,
-          citationCount: research.citations.length,
+        return {
+          answer: finalDirectAnswer,
           citations: research.citations,
-        }, {
           resolvedModel: modelUsed,
           transportMode: 'direct_sdk',
-        });
-        return { answer: finalDirectAnswer, citations: research.citations };
+        };
       } catch (directStreamError) {
         if (options.signal?.aborted || isRequestCancelledError(directStreamError, options.signal)) {
-          trace.cancel('Người dùng dừng tạo phản hồi.');
           throw directStreamError;
         }
         if (directEmitter.hasEmitted()) {
@@ -2083,44 +2457,126 @@ export async function streamHealthAssistant(
           throw directStreamError;
         }
         const streamErrInfo = getRawErrorDetails(directStreamError);
-        digitizationLogger.log('warn', 'api_direct_non_stream_fallback', `Stream trực tiếp trên thiết bị lỗi (${streamErrInfo.errorMessage}); thử gọi non-stream.`, {
-          requestId,
-          errorName: streamErrInfo.errorName,
-          errorMessage: streamErrInfo.errorMessage,
-        });
+        digitizationLogger.log(
+          'warn',
+          'api_direct_non_stream_fallback',
+          `Stream trực tiếp trên thiết bị lỗi (${streamErrInfo.errorMessage}); thử gọi non-stream.`,
+          {
+            requestId,
+            errorName: streamErrInfo.errorName,
+            errorMessage: streamErrInfo.errorMessage,
+          },
+        );
         const { text, modelUsed } = await executeGeminiWithPool({
           task: 'assistant',
           contents: [{ text: prompt }],
           systemInstruction: HEALTH_ASSISTANT_SYSTEM_INSTRUCTION,
+          tools: [{ functionDeclarations: HEALTH_CHAT_TOOL_DECLARATIONS }],
+          onToolCall: executeToolCalls,
           clientGeminiKeys,
           requestContext,
           requestId,
           signal: options.signal,
         });
         const cleanedText = sanitizeAssistantResponseText(text);
-        if (cleanedText) instrumentedChunk(cleanedText);
-        trace.complete({
-          fullText: cleanedText,
-          citationCount: research.citations.length,
+        if (cleanedText) emitChunk(cleanedText);
+        return {
+          answer: cleanedText,
           citations: research.citations,
-        }, {
           resolvedModel: modelUsed,
           transportMode: 'direct_sdk',
-        });
-        return { answer: cleanedText, citations: research.citations };
+        };
       }
-    } catch (fallbackError) {
-      trace.fail(fallbackError);
-      const errInfo = getRawErrorDetails(fallbackError);
-      digitizationLogger.log('error', 'assistant_direct_fallback_error', `Chạy Trợ lý AI trực tiếp thất bại: ${errInfo.errorMessage}`, {
-        requestId,
-        errorName: errInfo.errorName,
-        errorMessage: errInfo.errorMessage,
-      });
-      const cleaned = cleanErrorMessage(errInfo.errorMessage);
-      if (fallbackError instanceof Error && fallbackError.message === cleaned) throw fallbackError;
-      throw new Error(cleaned, { cause: fallbackError });
     }
+  };
+
+  try {
+    let finalResult: {
+      answer: string;
+      citations: HealthAssistantCitation[];
+      resolvedModel: string;
+      transportMode: 'gateway_sse' | 'direct_sdk';
+    };
+
+    if (lookupExecuted) {
+      finalResult = await executeStreamAttempt(compactedProfile, instrumentedChunk);
+    } else {
+      let probeBuffer = '';
+      let released = false;
+      onLookupToolInvokedHook = () => {
+        if (!released) probeBuffer = '';
+      };
+
+      const bufferedChunk = (delta: string) => {
+        if (!delta) return;
+        if (released || lookupExecuted) {
+          if (probeBuffer) {
+            const toFlush = probeBuffer;
+            probeBuffer = '';
+            released = true;
+            instrumentedChunk(toFlush);
+          } else {
+            released = true;
+          }
+          instrumentedChunk(delta);
+          return;
+        }
+        probeBuffer += delta;
+        if (probeBuffer.length >= 240 && !doesAssistantTextClaimNoData(probeBuffer)) {
+          released = true;
+          const toFlush = probeBuffer;
+          probeBuffer = '';
+          instrumentedChunk(toFlush);
+        }
+      };
+
+      const firstPass = await executeStreamAttempt(compactedProfile, bufferedChunk);
+      if (!lookupExecuted && !released && doesAssistantTextClaimNoData(firstPass.answer)) {
+        probeBuffer = '';
+        options.onProgress?.('Đang tra cứu toàn bộ hồ sơ để kiểm chứng lại...');
+        const guardLookup = await runLookup({ topic: question });
+        lookupExecuted = true;
+        attachDetailedLookupWithinBudget(compactedProfile, guardLookup);
+        finalResult = await executeStreamAttempt(compactedProfile, instrumentedChunk);
+      } else {
+        if (probeBuffer) {
+          released = true;
+          const toFlush = probeBuffer;
+          probeBuffer = '';
+          instrumentedChunk(toFlush);
+        }
+        finalResult = firstPass;
+      }
+    }
+
+    trace.complete(
+      {
+        fullText: finalResult.answer,
+        citationCount: finalResult.citations.length,
+        citations: finalResult.citations,
+      },
+      {
+        resolvedModel: finalResult.resolvedModel,
+        transportMode: finalResult.transportMode,
+      },
+    );
+    return {
+      answer: finalResult.answer,
+      citations: finalResult.citations,
+    };
+  } catch (error) {
+    if (options.signal?.aborted || isRequestCancelledError(error, options.signal)) {
+      trace.cancel('Người dùng đã hủy phản hồi trợ lý AI.');
+      throw error;
+    }
+    const errInfo = getRawErrorDetails(error);
+    const cleaned = cleanErrorMessage(errInfo.errorMessage);
+    if (error instanceof Error && error.message === cleaned) {
+      trace.fail(error);
+      throw error;
+    }
+    trace.fail(error);
+    throw new Error(cleaned, { cause: error });
   }
 }
 

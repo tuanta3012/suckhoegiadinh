@@ -10,6 +10,7 @@ import {
 import {
   compactHealthAssistantHistory,
   findReferencedFamilyMembers,
+  isMenstrualHealthQuery,
   type HealthAssistantHistoryMessage,
 } from './healthAssistantContext';
 import { buildCurrentHealthSnapshot } from './healthCurrentSnapshot';
@@ -25,6 +26,7 @@ import {
   retrieveAssistantMatchedEvents,
   retrieveHealthAssistantEvidence,
   sanitizeHealthAssistantValue,
+  sanitizeHealthEventForAssistant,
 } from './healthAssistantRetrieval';
 
 export const GEMINI_LIVE_VOICE_MODEL = 'gemini-4-live' as const;
@@ -431,9 +433,156 @@ export function compactVoiceProfile(
       }
     : undefined;
 
+  const trimSnapshotForBudget = (
+    rawSnapshot: unknown,
+    maxMetrics: number,
+    maxDiagnoses: number,
+    maxConditions: number,
+  ) => {
+    const trimmed = isRecord(rawSnapshot) ? { ...rawSnapshot } : {};
+    if (Array.isArray(trimmed.trackedConditions)) {
+      trimmed.trackedConditions = trimmed.trackedConditions.slice(0, maxConditions);
+    }
+    if (Array.isArray(trimmed.recentDiagnoses)) {
+      trimmed.recentDiagnoses = trimmed.recentDiagnoses.slice(0, maxDiagnoses);
+    }
+    if (Array.isArray(trimmed.notableMetrics)) {
+      trimmed.notableMetrics = trimmed.notableMetrics.slice(0, maxMetrics);
+    }
+    if (isRecord(trimmed.followUp) && Array.isArray(trimmed.followUp.instructions)) {
+      trimmed.followUp = {
+        ...trimmed.followUp,
+        instructions: trimmed.followUp.instructions.slice(0, 1),
+      };
+    }
+    return trimmed;
+  };
+
+  const ultraCompactMenstrualCycleContext = compactMenstrualCycleContext
+    ? {
+        ...Object.fromEntries(
+          [
+            'asOfDate',
+            'assessment',
+            'lastPeriodStart',
+            'nextPredictedPeriod',
+            'currentCycleDay',
+            'averageCycleLengthDays',
+            'averagePeriodLengthDays',
+            'averagePeriodLengthBasis',
+            'regularityStatus',
+            'isInPeriodToday',
+            'isOverdue',
+            'recordedCycleCount',
+          ].flatMap((key) =>
+            key in compactMenstrualCycleContext ? [[key, compactMenstrualCycleContext[key]]] : [],
+          ),
+        ),
+        ...(Array.isArray(compactMenstrualCycleContext.recentRecordedCycles)
+          ? { recentRecordedCycles: compactMenstrualCycleContext.recentRecordedCycles.slice(-1) }
+          : {}),
+      }
+    : undefined;
+
+  const computeRecordCoverage = (): Record<string, unknown> | undefined => {
+    if (isHealthProfile(profile)) {
+      const timelineCount = Array.isArray(profile.timeline) ? profile.timeline.length : 0;
+      const sources = Array.isArray(profile.sources) ? profile.sources : [];
+      const ocrIndexedCount = sources.filter((src) => Array.isArray(src.contentIndexPages) && src.contentIndexPages.length > 0).length;
+      const recordedCycleCount = Array.isArray(profile.cycles) ? profile.cycles.length : 0;
+      const hasMedicalHistory = Boolean(
+        profile.medicalHistory &&
+        Object.values(profile.medicalHistory).some((val) =>
+          Array.isArray(val) ? val.length > 0 : Boolean(val),
+        ),
+      );
+      return {
+        timelineEventCount: timelineCount,
+        documentSourceCount: sources.length,
+        ocrIndexedDocumentCount: ocrIndexedCount,
+        unindexedDocumentCount: Math.max(0, sources.length - ocrIndexedCount),
+        recordedCycleCount,
+        hasMedicalHistory,
+      };
+    }
+    if (isRecord(profileRecord.recordCoverage)) {
+      return profileRecord.recordCoverage;
+    }
+    return undefined;
+  };
+  const recordCoverage = computeRecordCoverage();
+
+  const fitVoicePayload = (
+    baseSnapshot: unknown,
+    baseOverview: Record<string, unknown> | undefined,
+  ): Record<string, unknown> => {
+    const full = {
+      currentHealthSnapshot: baseSnapshot,
+      ...(recordCoverage ? { recordCoverage } : {}),
+      ...(compactMenstrualCycleContext ? { menstrualCycleContext: compactMenstrualCycleContext } : {}),
+      ...(baseOverview ? { voiceOverview: baseOverview } : {}),
+    };
+    if (JSON.stringify(full).length <= 4_000) return full;
+
+    const compactSnap = trimSnapshotForBudget(baseSnapshot, 3, 3, 3);
+    const withSlimCycle = {
+      currentHealthSnapshot: compactSnap,
+      ...(recordCoverage ? { recordCoverage } : {}),
+      ...(ultraCompactMenstrualCycleContext
+        ? { menstrualCycleContext: ultraCompactMenstrualCycleContext }
+        : {}),
+      ...(baseOverview ? { voiceOverview: baseOverview } : {}),
+    };
+    if (JSON.stringify(withSlimCycle).length <= 4_000) return withSlimCycle;
+
+    const withoutOverview = {
+      currentHealthSnapshot: compactSnap,
+      ...(recordCoverage ? { recordCoverage } : {}),
+      ...(ultraCompactMenstrualCycleContext
+        ? { menstrualCycleContext: ultraCompactMenstrualCycleContext }
+        : {}),
+    };
+    if (JSON.stringify(withoutOverview).length <= 4_000) return withoutOverview;
+
+    const minimalSnap = trimSnapshotForBudget(baseSnapshot, 2, 2, 2);
+    if (isRecord(minimalSnap) && Array.isArray(minimalSnap.dataQualityNotes)) {
+      delete minimalSnap.dataQualityNotes;
+    }
+    if (isRecord(minimalSnap) && isRecord(minimalSnap.latestRegimen) && Array.isArray(minimalSnap.latestRegimen.medications)) {
+      minimalSnap.latestRegimen = {
+        ...minimalSnap.latestRegimen,
+        medications: minimalSnap.latestRegimen.medications.slice(0, 3),
+      };
+    }
+    const minimalWithCycle = {
+      currentHealthSnapshot: minimalSnap,
+      ...(recordCoverage ? { recordCoverage } : {}),
+      ...(ultraCompactMenstrualCycleContext
+        ? { menstrualCycleContext: ultraCompactMenstrualCycleContext }
+        : {}),
+    };
+    if (JSON.stringify(minimalWithCycle).length <= 4_000) return minimalWithCycle;
+
+    const cycleHeadOnly = ultraCompactMenstrualCycleContext
+      ? (() => {
+          const { recentRecordedCycles: _omit, ...head } = ultraCompactMenstrualCycleContext;
+          return head;
+        })()
+      : undefined;
+    const lastResort = {
+      currentHealthSnapshot: trimSnapshotForBudget(minimalSnap, 1, 1, 1),
+      ...(recordCoverage ? { recordCoverage } : {}),
+      ...(cycleHeadOnly ? { menstrualCycleContext: cycleHeadOnly } : {}),
+    };
+    return JSON.stringify(lastResort).length <= 4_000
+      ? lastResort
+      : { currentHealthSnapshot: trimSnapshotForBudget(minimalSnap, 1, 1, 1) };
+  };
+
   if (!options.summaryOnly) {
     const fullPayload = {
       currentHealthSnapshot: snapshot,
+      ...(recordCoverage ? { recordCoverage } : {}),
       ...(compactMenstrualCycleContext ? { menstrualCycleContext: compactMenstrualCycleContext } : {}),
       ...(overviewSummary ? { voiceOverview: overviewSummary } : {}),
     };
@@ -441,34 +590,10 @@ export function compactVoiceProfile(
       return fullPayload;
     }
     const slimOverview = buildOverviewSummary(true);
-    const slimPayload = {
-      currentHealthSnapshot: snapshot,
-      ...(compactMenstrualCycleContext ? { menstrualCycleContext: compactMenstrualCycleContext } : {}),
-      ...(slimOverview ? { voiceOverview: slimOverview } : {}),
-    };
-    return JSON.stringify(slimPayload).length <= 4_000
-      ? slimPayload
-      : { currentHealthSnapshot: snapshot };
+    return fitVoicePayload(snapshot, slimOverview);
   }
 
-  const compactSnapshot = isRecord(snapshot) ? { ...snapshot } : {};
-  if (Array.isArray(compactSnapshot.trackedConditions)) {
-    compactSnapshot.trackedConditions = compactSnapshot.trackedConditions.slice(0, 3);
-  }
-  if (Array.isArray(compactSnapshot.recentDiagnoses)) {
-    compactSnapshot.recentDiagnoses = compactSnapshot.recentDiagnoses.slice(0, 3);
-  }
-  if (Array.isArray(compactSnapshot.notableMetrics)) {
-    compactSnapshot.notableMetrics = compactSnapshot.notableMetrics.slice(0, 3);
-  }
-  const compactResult = {
-    currentHealthSnapshot: compactSnapshot,
-    ...(compactMenstrualCycleContext ? { menstrualCycleContext: compactMenstrualCycleContext } : {}),
-    ...(overviewSummary ? { voiceOverview: overviewSummary } : {}),
-  };
-  return JSON.stringify(compactResult).length <= 4_000
-    ? compactResult
-    : { currentHealthSnapshot: compactSnapshot };
+  return fitVoicePayload(snapshot, overviewSummary);
 }
 
 function isHealthProfile(value: unknown): value is HealthProfile {
@@ -528,7 +653,7 @@ CHẾ ĐỘ ĐỐI THOẠI GIỌNG NÓI 2 CHIỀU (GEMINI LIVE):
   + Giải đáp toàn bộ câu hỏi về hồ sơ thành viên đang xem, hỏi chéo thành viên gia đình, giải thích xét nghiệm, chẩn đoán hình ảnh, đơn thuốc, tiêm chủng, lịch uống thuốc, lịch tái khám và chu kỳ.
   + Hỗ trợ hỏi đáp nối tiếp nhiều lượt: chủ động hỏi lại 1 câu ngắn nếu cần làm rõ triệu chứng, hướng dẫn chuẩn bị danh sách câu hỏi trước khi đi tái khám, giải thích cách uống thuốc/thời điểm dùng/tránh tương tác thực phẩm và tư vấn dinh dưỡng, lối sống, phòng bệnh.
   + Khi câu hỏi liên quan kiến thức y khoa chung, thuốc, hoạt chất hoặc liều tham khảo: gọi công cụ bất đồng bộ lookupMedicalSources để lấy nguồn y khoa đáng tin cậy. Không gọi công cụ này chỉ để tìm nội dung hồ sơ/tài liệu cá nhân.
-  + Khi câu hỏi yêu cầu chi tiết cá nhân, kết quả đầy đủ, trường dữ liệu cụ thể, tài liệu gốc, mốc khám cũ hơn hoặc dữ liệu thành viên khác: gọi lookupFamilyHealthDetails với nguyên văn câu hỏi cần tra, chờ kết quả công cụ rồi mới trả lời. Ứng dụng hiển thị tiến trình và phát nhạc chờ khi tra cứu kéo dài; không tạo thêm giọng đọc hệ thống.
+  + Khi câu hỏi liên quan dữ liệu cá nhân (chu kỳ kinh nguyệt, lịch uống thuốc, chỉ số xét nghiệm, kết quả khám, tiền sử, tài liệu gốc, lịch sử cũ hoặc thành viên khác như vợ/chồng/con/bố/mẹ) mà chi tiết chưa hiện rõ trong NGỮ CẢNH HỒ SƠ ĐANG CHỌN (đặc biệt hãy xem trường recordCoverage: nếu timelineEventCount > 0, documentSourceCount > 0, recordedCycleCount > 0 hoặc hasMedicalHistory = true thì hồ sơ đang có dữ liệu đầy đủ trên thiết bị ngay cả khi danh sách tóm tắt ban đầu còn trống), BẮT BUỘC gọi ngay lookupFamilyHealthDetails với nguyên văn câu hỏi cần tra và chờ kết quả công cụ rồi mới trả lời. TUYỆT ĐỐI KHÔNG nói "chưa có dữ liệu" hoặc "không có dữ liệu" khi chưa kiểm tra qua lookupFamilyHealthDetails. Ứng dụng hiển thị tiến trình và phát nhạc chờ khi tra cứu kéo dài; không tạo thêm giọng đọc hệ thống.
 - ƯU TIÊN TRẢ LỜI NGẮN, TỰ NHIÊN: nói kết luận trước trong 2–4 câu; khi có nhiều chỉ số hoặc thuốc, chỉ nêu tối đa 3 ý liên quan nhất, không đọc cấu trúc JSON hay liệt kê toàn bộ hồ sơ. Kết thúc bằng câu hỏi ngắn xem người dùng có muốn nghe chi tiết còn lại không.
 - ${detailGuidance[payload.detailLevel] || detailGuidance.balanced}
 
@@ -563,6 +688,102 @@ export function mergeVoiceTranscriptFragment(current: string, incoming: string):
   return `${current}${needsSpace ? ' ' : ''}${next}`;
 }
 
+const NO_DATA_CLAIM_PATTERNS = [
+  /\b(?:chua|khong)\s+(?:co|thay|tim\s*thay|ghi\s*nhan|luu|cap\s*nhat|du)\s+(?:du\s*lieu|thong\s*tin|ho\s*so|ket\s*qua|chi\s*so|don\s*thuoc|tai\s*lieu|chu\s*ky|lich\s*su|bang\s*chung|xet\s*nghiem)\b/,
+  /\bho\s*so\s+(?:hien\s+)?(?:chua|khong)\s+(?:co|ghi\s*nhan|the\s*hien|de\s*cap|luu\s*tru)\b/,
+  /\b(?:chua|khong)\s+tim\s+thay\s+(?:du\s*lieu|thong\s*tin|ho\s*so|ket\s*qua|tai\s*lieu|su\s*kien)\b/,
+  /\bkhong\s+co\s+du\s+lieu\b/,
+  /\bchua\s+co\s+du\s+lieu\b/,
+  /\bthieu\s+(?:du\s*lieu|thong\s*tin|can\s*cu)\b/,
+  /\bno\s+(?:data|records?|information|results?)\s+(?:found|available|recorded)\b/,
+];
+
+export function doesAssistantTextClaimNoData(text: string): boolean {
+  const normalized = normalizeVietnamese(text || '');
+  if (!normalized) return false;
+  return NO_DATA_CLAIM_PATTERNS.some((pattern) => pattern.test(normalized));
+}
+
+export function buildVoiceLookupRecoveryPrompt(
+  userQuestion: string,
+  lookupResult: Record<string, unknown>,
+): string {
+  const compactLookup = { ...lookupResult };
+  let serialized = JSON.stringify(compactLookup);
+  if (serialized.length > 6_500) {
+    serialized = serialized.slice(0, 6_500);
+  }
+  return [
+    `LỆNH BẮT BUỘC KIỂM TRA LẠI HỒ SƠ: Bạn vừa trả lời câu hỏi "${userQuestion.trim()}" mà CHƯA gọi công cụ lookupFamilyHealthDetails.`,
+    `Hệ thống đã tự động tra cứu toàn bộ hồ sơ qua lookupFamilyHealthDetails với kết quả:`,
+    serialized,
+    `Hãy đối chiếu kỹ toàn bộ dữ liệu trên (events, recentEventsFallback, evidence, recentOcrHighlights, medicalHistory, menstrualCycleContext, timelineCatalog, documentCatalog, otherFamilyMatches, otherFamilyMenstrualMatches) và nói lại ngay câu trả lời chính xác, tự nhiên bằng giọng nói.`,
+    `Chỉ được phép nói chưa có dữ liệu nếu toàn bộ kết quả tra cứu trên thực sự không có bản ghi liên quan.`,
+  ].join('\n');
+}
+
+const LOOKUP_STOP_WORDS = new Set([
+  'cua', 'la', 'gi', 'nao', 'bao', 'nhieu', 'khong', 'the', 'co', 'du', 'lieu',
+  'thong', 'tin', 've', 'toi', 'cho', 'biet', 'xem', 'hoi', 'nay', 'gan', 'nhat',
+  'trong', 'ho', 'so', 'hay', 'va', 'hoac', 'nhung', 'cac', 'mot', 'nhu', 'khi',
+]);
+
+function extractLookupQueryTokens(topic: string): string[] {
+  const normalized = normalizeVietnamese(topic);
+  if (!normalized) return [];
+  return Array.from(
+    new Set(
+      normalized
+        .split(/[^a-z0-9]+/)
+        .map((t) => t.trim())
+        .filter((t) => t.length >= 2 && !LOOKUP_STOP_WORDS.has(t)),
+    ),
+  );
+}
+
+function isMedicalHistoryLookupTopic(topic: string): boolean {
+  const normalized = normalizeVietnamese(topic);
+  if (!normalized) return false;
+  return /\b(tien\s*su|di\s*ung|phau\s*thuat|benh\s*nen|man\s*tinh|gia\s*dinh|thoi\s*quen|hut\s*thuoc|ruou\s*bia|tong\s*quan|toan\s*bo\s*ho\s*so|tom\s*tat\s*ho\s*so|medical\s*history|chronic|allergy|allergies|surger)/i.test(
+    normalized,
+  );
+}
+
+function findDirectTimelineFallbackMatches(
+  topic: string,
+  timeline: HealthProfile['timeline'],
+  mode: 'voice' | 'chat',
+): Array<Record<string, unknown>> {
+  if (!timeline.length) return [];
+  const tokens = extractLookupQueryTokens(topic);
+  const scored = timeline
+    .map((event) => {
+      const sanitized = sanitizeHealthEventForAssistant(event, {
+        includeSourceIds: mode === 'chat',
+        maxCharacters: mode === 'voice' ? 950 : 2_000,
+      });
+      if (tokens.length === 0) {
+        return { score: 1, event, sanitized };
+      }
+      const haystack = normalizeVietnamese(JSON.stringify(sanitized));
+      let score = 0;
+      for (const token of tokens) {
+        if (haystack.includes(token)) score += 1;
+      }
+      return { score, event, sanitized };
+    })
+    .filter((item) => item.score > 0)
+    .sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      return (
+        new Date(b.event.date || b.event.recordedAt).getTime() -
+        new Date(a.event.date || a.event.recordedAt).getTime()
+      );
+    });
+
+  return scored.slice(0, mode === 'voice' ? 3 : 6).map((item) => item.sanitized);
+}
+
 export async function executeFamilyHealthLookup(params: {
   members: readonly FamilyMember[];
   profiles: Record<string, HealthProfile>;
@@ -573,7 +794,11 @@ export async function executeFamilyHealthLookup(params: {
 }): Promise<Record<string, unknown>> {
   const { members, profiles, selectedMemberId, memberQuery, topic, mode = 'voice' } = params;
   if (!members || members.length === 0) {
-    return { found: false, reason: 'Chưa có danh sách thành viên gia đình.' };
+    return {
+      found: false,
+      reason: 'Chưa có danh sách thành viên gia đình.',
+      searchAudit: { exhaustiveSearchCompleted: true, checkedFamilyMemberCount: 0 },
+    };
   }
 
   let targetMember: FamilyMember | undefined;
@@ -592,6 +817,7 @@ export async function executeFamilyHealthLookup(params: {
       return {
         found: false,
         reason: 'Không xác định được thành viên được hỏi. Cần hỏi lại tên hoặc vai trò thay vì dùng hồ sơ của thành viên khác.',
+        searchAudit: { exhaustiveSearchCompleted: true, checkedFamilyMemberCount: members.length },
       };
     }
   }
@@ -611,32 +837,147 @@ export async function executeFamilyHealthLookup(params: {
       role: targetMember.role,
       hasProfileData: false,
       note: 'Hồ sơ của thành viên này chưa được tải đầy đủ trên thiết bị.',
+      searchAudit: { exhaustiveSearchCompleted: true, checkedTimelineEvents: 0 },
     };
   }
 
   const timeline = [...(profile.timeline || [])].sort((a, b) =>
     new Date(a.date || a.recordedAt).getTime() - new Date(b.date || b.recordedAt).getTime(),
   );
-  const normalizedTopic = normalizeVietnamese(topic || '');
   await ensureHealthAssistantSearchIndex([{ member: targetMember, profile }]);
-  const isMenstrualTopic =
-    /\b(kinh nguyet|chu ky|hanh kinh|rong kinh|rong huyet|rung trung|tre kinh|cham kinh|menstrual|ovulation|period)\b/.test(normalizedTopic) ||
-    (/\bky\b/.test(normalizedTopic) && /\b(bat dau|gan nhat|den ngay|ngay dau)\b/.test(normalizedTopic));
+  const queryTopic = topic || '';
+  const isMenstrualTopic = isMenstrualHealthQuery(queryTopic);
+  const isHistoryTopic = isMedicalHistoryLookupTopic(queryTopic);
   const entry = { member: targetMember, profile };
-  const relevantEvents = retrieveAssistantMatchedEvents(topic || '', [entry], mode);
+  const relevantEvents = retrieveAssistantMatchedEvents(queryTopic, [entry], mode);
+  const directFallbackEvents =
+    relevantEvents.length === 0
+      ? findDirectTimelineFallbackMatches(queryTopic, timeline, mode)
+      : [];
+  const effectiveEvents = relevantEvents.length > 0 ? relevantEvents : directFallbackEvents;
   const evidence = retrieveHealthAssistantEvidence(
-    topic || '',
+    queryTopic,
     [entry],
     mode === 'voice' ? 4 : 8,
     mode === 'voice' ? 320 : 500,
   );
+  const recentOcrHighlights =
+    evidence.length === 0
+      ? (profile.sources || [])
+          .filter((src) => Array.isArray(src.contentIndexPages) && src.contentIndexPages.length > 0)
+          .slice(-(mode === 'voice' ? 2 : 4))
+          .map((src) => ({
+            sourceTitle: src.fileName.slice(0, 140),
+            ...(src.uploadedAt ? { uploadedAt: src.uploadedAt.slice(0, 20) } : {}),
+            excerpt: src.contentIndexPages![0].slice(0, mode === 'voice' ? 240 : 420),
+          }))
+      : [];
+  const recentEventsFallback =
+    effectiveEvents.length === 0 && timeline.length > 0
+      ? timeline.slice(-(mode === 'voice' ? 2 : 4)).map((event) =>
+          sanitizeHealthEventForAssistant(event, {
+            includeSourceIds: mode === 'chat',
+            maxCharacters: mode === 'voice' ? 950 : 1_800,
+          }),
+        )
+      : [];
+
+  const timelineCatalog =
+    effectiveEvents.length === 0 && timeline.length > 0
+      ? timeline.slice(-(mode === 'voice' ? 12 : 30)).map((event) => ({
+          date: typeof event.date === 'string' ? event.date.slice(0, 24) : '',
+          title: typeof event.title === 'string' ? event.title.slice(0, 120) : '',
+          ...(typeof event.type === 'string' ? { type: event.type } : {}),
+          ...(typeof event.facility === 'string' && event.facility.trim()
+            ? { facility: event.facility.slice(0, 80) }
+            : {}),
+        }))
+      : [];
+  const documentCatalog =
+    (profile.sources || []).length > 0 && effectiveEvents.length === 0
+      ? (profile.sources || []).slice(-(mode === 'voice' ? 12 : 30)).map((src) => ({
+          fileName: src.fileName.slice(0, 140),
+          status: src.status,
+          ocrIndexed: Boolean(src.contentIndexPages && src.contentIndexPages.length > 0),
+          ...(mode === 'chat' && src.driveFileId ? { driveFileId: src.driveFileId.slice(0, 120) } : {}),
+        }))
+      : [];
+
+  const shouldIncludeMenstrualContext =
+    Boolean(profile.cycles?.length) && (isMenstrualTopic || relevantEvents.length === 0);
+  const shouldIncludeMedicalHistory =
+    Boolean(profile.medicalHistory) &&
+    (mode === 'chat' || relevantEvents.length === 0 || isHistoryTopic);
+
+  const otherFamilyMenstrualMatches =
+    !memberQuery?.trim() && isMenstrualTopic && !(profile.cycles?.length)
+      ? members
+          .filter((member) => member.id !== targetMember!.id && Boolean(profiles[member.id]?.cycles?.length))
+          .slice(0, 3)
+          .map((member) => ({
+            memberName: member.name,
+            role: member.role,
+            menstrualCycleContext: buildAssistantMenstrualCycleContext(
+              profiles[member.id],
+              mode === 'voice' ? 4 : 12,
+            ),
+          }))
+      : [];
+
+  const otherFamilyMatches =
+    !memberQuery?.trim() &&
+    !isMenstrualTopic &&
+    effectiveEvents.length === 0
+      ? (
+          await Promise.all(
+            members
+              .filter((member) => member.id !== targetMember!.id && Boolean(profiles[member.id]))
+              .map(async (member) => {
+                const otherProfile = profiles[member.id];
+                const otherEntry = { member, profile: otherProfile };
+                await ensureHealthAssistantSearchIndex([otherEntry]);
+                const otherEvents = retrieveAssistantMatchedEvents(queryTopic, [otherEntry], mode);
+                const otherEvidence = retrieveHealthAssistantEvidence(
+                  queryTopic,
+                  [otherEntry],
+                  mode === 'voice' ? 2 : 4,
+                  mode === 'voice' ? 220 : 360,
+                );
+                if (otherEvents.length === 0 && otherEvidence.length === 0) return null;
+                return {
+                  memberName: member.name,
+                  ...(member.role ? { role: member.role } : {}),
+                  matchedEvents: otherEvents.slice(0, mode === 'voice' ? 1 : 3),
+                  matchedEvidence: otherEvidence.slice(0, mode === 'voice' ? 2 : 4),
+                };
+              }),
+          )
+        )
+          .filter((item): item is NonNullable<typeof item> => item !== null)
+          .slice(0, 2)
+      : [];
+
+  const checkedFamilyCount = !memberQuery?.trim()
+    ? members.filter((member) => Boolean(profiles[member.id])).length
+    : 1;
+  const unindexedDocumentCount = (profile.sources || []).filter(
+    (src) => !Array.isArray(src.contentIndexPages) || src.contentIndexPages.length === 0,
+  ).length;
+  const searchStrategy =
+    relevantEvents.length > 0
+      ? 'indexed_topic_match'
+      : directFallbackEvents.length > 0
+        ? 'exhaustive_timeline_scan'
+        : evidence.length > 0
+          ? 'ocr_evidence_match'
+          : 'full_profile_overview_fallback';
 
   const result: Record<string, unknown> = {
     found: true,
     memberName: targetMember.name,
     role: targetMember.role,
     currentHealthSnapshot: buildCurrentHealthSnapshot(targetMember, profile),
-    ...(isMenstrualTopic && profile.cycles?.length
+    ...(shouldIncludeMenstrualContext
       ? {
           menstrualCycleContext: buildAssistantMenstrualCycleContext(
             profile,
@@ -644,26 +985,79 @@ export async function executeFamilyHealthLookup(params: {
           ),
         }
       : {}),
+    ...(otherFamilyMenstrualMatches.length > 0
+      ? {
+          otherFamilyMenstrualMatches,
+          menstrualCrossMemberHint:
+            `Hồ sơ đang chọn (${targetMember.name}) chưa có dữ liệu chu kỳ kinh nguyệt; tìm thấy dữ liệu theo dõi chu kỳ của thành viên gia đình khác trong otherFamilyMenstrualMatches.`,
+        }
+      : {}),
+    ...(otherFamilyMatches.length > 0
+      ? {
+          otherFamilyMatches,
+          crossMemberHint:
+            `Hồ sơ đang chọn (${targetMember.name}) chưa thấy bản ghi khớp trực tiếp; đã tìm thấy dữ liệu liên quan ở thành viên gia đình khác trong otherFamilyMatches.`,
+        }
+      : {}),
     ...(mode === 'chat'
       ? {
           assistantOverview: sanitizeHealthAssistantValue(buildAssistantOverviewContext(profile)),
+        }
+      : {}),
+    ...(shouldIncludeMedicalHistory
+      ? {
           medicalHistory: sanitizeHealthAssistantValue(profile.medicalHistory),
         }
       : {}),
-    matchedTopicCount: relevantEvents.length,
+    matchedTopicCount: effectiveEvents.length,
     totalTimelineEvents: timeline.length,
-    events: relevantEvents,
+    events: effectiveEvents,
     evidence,
+    ...(recentEventsFallback.length > 0 ? { recentEventsFallback } : {}),
+    ...(recentOcrHighlights.length > 0 ? { recentOcrHighlights } : {}),
+    ...(timelineCatalog.length > 0 ? { timelineCatalog } : {}),
+    ...(documentCatalog.length > 0 ? { documentCatalog } : {}),
+    searchAudit: {
+      exhaustiveSearchCompleted: true,
+      searchStrategy,
+      checkedTimelineEvents: timeline.length,
+      checkedDocumentSources: (profile.sources || []).length,
+      unindexedDocumentCount,
+      checkedMenstrualCycles: profile.cycles?.length || 0,
+      checkedMedicalHistory: Boolean(profile.medicalHistory),
+      checkedFamilyMemberCount: checkedFamilyCount,
+    },
   };
 
-  if (mode === 'chat') {
+  if (mode === 'voice') {
+    while (JSON.stringify(result).length >= 5_800) {
+      if (recentOcrHighlights.length > 0) recentOcrHighlights.pop();
+      else if (documentCatalog.length > 0) documentCatalog.pop();
+      else if (timelineCatalog.length > 0) timelineCatalog.pop();
+      else if (recentEventsFallback.length > 0) recentEventsFallback.pop();
+      else if (evidence.length > 1) evidence.pop();
+      else if (effectiveEvents.length > 1) effectiveEvents.pop();
+      else if ('medicalHistory' in result) delete result.medicalHistory;
+      else if (otherFamilyMatches.length > 1) otherFamilyMatches.pop();
+      else if (evidence.length > 0) evidence.pop();
+      else if (effectiveEvents.length > 0) effectiveEvents.pop();
+      else break;
+    }
+  } else {
     while (JSON.stringify(result).length > 28_000) {
-      if (evidence.length > 3) evidence.pop();
-      else if (relevantEvents.length > 1) relevantEvents.pop();
+      if (recentOcrHighlights.length > 0) recentOcrHighlights.pop();
+      else if (documentCatalog.length > 8) documentCatalog.length = 8;
+      else if (timelineCatalog.length > 8) timelineCatalog.length = 8;
+      else if (recentEventsFallback.length > 1) recentEventsFallback.pop();
+      else if (evidence.length > 3) evidence.pop();
+      else if (effectiveEvents.length > 1) effectiveEvents.pop();
       else if ('medicalHistory' in result) delete result.medicalHistory;
       else if ('assistantOverview' in result) delete result.assistantOverview;
+      else if (recentEventsFallback.length > 0) recentEventsFallback.pop();
+      else if (documentCatalog.length > 0) documentCatalog.length = 0;
+      else if (timelineCatalog.length > 0) timelineCatalog.length = 0;
       else if (evidence.length > 0) evidence.pop();
-      else if (relevantEvents.length > 0) relevantEvents.pop();
+      else if (effectiveEvents.length > 0) effectiveEvents.pop();
       else break;
     }
   }

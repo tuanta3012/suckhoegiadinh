@@ -757,4 +757,46 @@ describe('healthAssistantRetrieval', () => {
     );
     expect(ocrMatches).toHaveLength(1);
   });
+
+  it('indexes menstrual cycles with Vietnamese keywords so first-turn menstrual queries succeed', () => {
+    const entry = makeProfile('m-female', 'Vũ Thị Tú Anh');
+    entry.member.gender = 'female';
+    entry.profile.cycles = [
+      {
+        id: 'cycle-1',
+        startDate: '2026-10-10',
+        endDate: '2026-10-14',
+        flowLevel: 'medium',
+        symptoms: ['đau bụng nhẹ'],
+        updatedAt: '2026-10-14T08:00:00.000Z',
+      },
+      {
+        id: 'cycle-2',
+        startDate: '2026-11-08',
+        endDate: '2026-11-12',
+        flowLevel: 'heavy',
+        symptoms: ['mệt mỏi'],
+        updatedAt: '2026-11-12T08:00:00.000Z',
+      },
+    ];
+    entry.profile.cycleSettings = { defaultCycleLength: 29, defaultPeriodLength: 5 };
+
+    const evidence = retrieveHealthAssistantEvidence(
+      'Sức khỏe kinh nguyệt gần đây thế nào?',
+      [entry],
+    );
+    expect(evidence.length).toBeGreaterThan(0);
+    expect(evidence[0]).toMatchObject({
+      sourceTitle: 'Theo dõi chu kỳ kinh nguyệt',
+      date: '2026-11-08',
+    });
+    expect(evidence[0].excerpt).toContain('2026-11-08');
+    expect(
+      evidence.some(
+        (item) =>
+          item.sourceTitle === 'Lịch sử chu kỳ kinh nguyệt' &&
+          item.excerpt.includes('2026-10-10'),
+      ),
+    ).toBe(true);
+  });
 });

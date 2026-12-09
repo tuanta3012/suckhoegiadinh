@@ -517,6 +517,89 @@ export function createGeminiSdkClient(apiKey: string, timeoutMs?: number): Googl
   return new GoogleGenAI({ apiKey });
 }
 
+export interface GeminiToolCall {
+  id?: string;
+  name: string;
+  args: Record<string, unknown>;
+}
+
+export interface GeminiToolResponse {
+  id?: string;
+  name: string;
+  response: Record<string, unknown>;
+}
+
+export class GeminiToolCallsPendingError extends Error {
+  calls: GeminiToolCall[];
+  modelContent: { role: string; parts: unknown[] };
+  contentsUsed: Array<Record<string, unknown>>;
+  modelUsed: string;
+  projectId: string;
+
+  constructor(params: {
+    calls: GeminiToolCall[];
+    modelContent: { role: string; parts: unknown[] };
+    contentsUsed: Array<Record<string, unknown>>;
+    modelUsed: string;
+    projectId: string;
+  }) {
+    super('Gemini requested client tool execution.');
+    this.name = 'GeminiToolCallsPendingError';
+    this.calls = params.calls;
+    this.modelContent = params.modelContent;
+    this.contentsUsed = params.contentsUsed;
+    this.modelUsed = params.modelUsed;
+    this.projectId = params.projectId;
+  }
+}
+
+export function normalizeGeminiContentsForTurn(rawContents: unknown): Array<Record<string, unknown>> {
+  if (typeof rawContents === 'string') {
+    return [{ role: 'user', parts: [{ text: rawContents }] }];
+  }
+  if (Array.isArray(rawContents)) {
+    const looksLikeContentTurns =
+      rawContents.length > 0 &&
+      rawContents.every(
+        (item) =>
+          Boolean(item) &&
+          typeof item === 'object' &&
+          'parts' in (item as Record<string, unknown>) &&
+          Array.isArray((item as Record<string, unknown>).parts),
+      );
+    if (looksLikeContentTurns) {
+      return rawContents as Array<Record<string, unknown>>;
+    }
+    return [{ role: 'user', parts: rawContents }];
+  }
+  if (rawContents && typeof rawContents === 'object') {
+    const record = rawContents as Record<string, unknown>;
+    if (Array.isArray(record.parts)) {
+      return [record];
+    }
+    return [{ role: 'user', parts: [record] }];
+  }
+  return [{ role: 'user', parts: [{ text: String(rawContents ?? '') }] }];
+}
+
+function normalizeModelFunctionCalls(rawCalls: unknown): GeminiToolCall[] {
+  if (!Array.isArray(rawCalls)) return [];
+  return rawCalls
+    .map((call): GeminiToolCall | null => {
+      if (!call || typeof call !== 'object') return null;
+      const obj = call as Record<string, unknown>;
+      if (typeof obj.name !== 'string' || !obj.name.trim()) return null;
+      return {
+        ...(typeof obj.id === 'string' && obj.id ? { id: obj.id } : {}),
+        name: obj.name.trim(),
+        args: obj.args && typeof obj.args === 'object' && !Array.isArray(obj.args)
+          ? (obj.args as Record<string, unknown>)
+          : {},
+      };
+    })
+    .filter((item): item is GeminiToolCall => item !== null);
+}
+
 export interface UnifiedExecuteOptions {
   task: GeminiTask;
   contents: unknown;
@@ -532,6 +615,9 @@ export interface UnifiedExecuteOptions {
   fallbackModels?: string[];
   responseSchema?: unknown;
   generationConfig?: Record<string, unknown>;
+  tools?: unknown[];
+  onToolCall?: (calls: GeminiToolCall[]) => Promise<GeminiToolResponse[]>;
+  maxToolRounds?: number;
   clientGeminiKeys?: string[];
   requestContext?: GeminiRequestContext;
   requestId?: string;
@@ -545,6 +631,7 @@ export interface UnifiedExecuteOptions {
 async function callGeminiSingleAttempt(
   apiKey: string,
   model: string,
+  projectId: string,
   options: UnifiedExecuteOptions,
   deadline: number,
   minimumAttemptMs: number,
@@ -576,6 +663,9 @@ async function callGeminiSingleAttempt(
       ...options.generationConfig,
       abortSignal: attemptController.signal,
     };
+    if (options.tools && options.tools.length > 0 && !config.tools) {
+      config.tools = options.tools;
+    }
     if (options.systemInstruction) config.systemInstruction = options.systemInstruction;
     if (options.responseMimeType) config.responseMimeType = options.responseMimeType;
     if (options.responseSchema) config.responseSchema = options.responseSchema;
@@ -588,18 +678,72 @@ async function callGeminiSingleAttempt(
       };
     }
 
-    const response = await ai.models.generateContent({
-      model: targetSdkModel,
-      contents: options.contents as any,
-      config,
-    });
-    if (options.onGroundingChunks) {
-      options.onGroundingChunks(response.candidates?.[0]?.groundingMetadata?.groundingChunks);
+    const maxToolRounds = options.tools?.length ? (options.maxToolRounds ?? 2) : 0;
+    let currentContents: unknown = options.contents;
+
+    for (let toolRound = 0; toolRound <= maxToolRounds; toolRound++) {
+      const response = await ai.models.generateContent({
+        model: targetSdkModel,
+        contents: currentContents as any,
+        config,
+      });
+      if (options.onGroundingChunks) {
+        options.onGroundingChunks(response.candidates?.[0]?.groundingMetadata?.groundingChunks);
+      }
+
+      const functionCalls = normalizeModelFunctionCalls(response.functionCalls);
+      if (functionCalls.length > 0) {
+        const rawCandidateContent = response.candidates?.[0]?.content as
+          | { role?: string; parts?: unknown[] }
+          | undefined;
+        const modelContent = {
+          role: rawCandidateContent?.role || 'model',
+          parts:
+            Array.isArray(rawCandidateContent?.parts) && rawCandidateContent.parts.length > 0
+              ? rawCandidateContent.parts
+              : functionCalls.map((call) => ({
+                  functionCall: {
+                    ...(call.id ? { id: call.id } : {}),
+                    name: call.name,
+                    args: call.args,
+                  },
+                })),
+        };
+        if (!options.onToolCall || toolRound >= maxToolRounds) {
+          throw new GeminiToolCallsPendingError({
+            calls: functionCalls,
+            modelContent,
+            contentsUsed: normalizeGeminiContentsForTurn(currentContents),
+            modelUsed: model,
+            projectId,
+          });
+        }
+        const toolResponses = await options.onToolCall(functionCalls);
+        const functionResponseParts = toolResponses.map((item) => ({
+          functionResponse: {
+            ...(item.id ? { id: item.id } : {}),
+            name: item.name,
+            response: item.response,
+          },
+        }));
+        currentContents = [
+          ...normalizeGeminiContentsForTurn(currentContents),
+          modelContent,
+          { role: 'user', parts: functionResponseParts },
+        ];
+        continue;
+      }
+
+      const text = response.text || '';
+      if (!text.trim()) throw new Error('Gemini returned an empty response.');
+      return text;
     }
-    const text = response.text || '';
-    if (!text.trim()) throw new Error('Gemini returned an empty response.');
-    return text;
+
+    throw new Error('Gemini exceeded maximum tool call rounds without final answer.');
   } catch (error) {
+    if (error instanceof GeminiToolCallsPendingError) {
+      throw error;
+    }
     if (signal?.aborted) {
       throw buildCallerCancellationError(signal);
     }
@@ -764,6 +908,7 @@ export async function executeGeminiWithPool(
           const text = await callGeminiSingleAttempt(
             project.apiKey,
             targetModel,
+            project.id,
             options,
             deadline,
             minimumAttemptMs,
@@ -798,6 +943,9 @@ export async function executeGeminiWithPool(
           );
           return { text, modelUsed: targetModel, projectId: project.id };
         } catch (error) {
+          if (error instanceof GeminiToolCallsPendingError) {
+            throw error;
+          }
           if (isCallerCancellation(error, options.signal)) {
             refundRpm = true;
             digitizationLogger.log('warn', 'gemini_attempt_cancelled', 'Đã hủy lần gọi Gemini.', {
@@ -1089,6 +1237,9 @@ export async function executeGeminiStreamWithPool(
             ...options.generationConfig,
             abortSignal: attemptController.signal,
           };
+          if (options.tools && options.tools.length > 0 && !config.tools) {
+            config.tools = options.tools;
+          }
           if (options.systemInstruction) config.systemInstruction = options.systemInstruction;
           if (!config.thinkingConfig && (targetSdkModel.includes('gemini-4') || targetSdkModel.includes('gemini-3.8'))) {
             config.thinkingConfig = {
@@ -1096,54 +1247,115 @@ export async function executeGeminiStreamWithPool(
             };
           }
 
-          const streamResult = await ai.models.generateContentStream({
-            model: targetSdkModel,
-            contents: options.contents as any,
-            config,
-          });
+          const maxToolRounds = options.tools?.length ? (options.maxToolRounds ?? 2) : 0;
+          let currentContents: unknown = options.contents;
 
-          for await (const chunk of streamResult) {
-            if (options.signal?.aborted) throw buildCallerCancellationError(options.signal);
-            if (attemptTimedOut) throw buildAttemptTimeoutError(targetModel, calculatedTimeoutMs);
-            if (attemptController.signal.aborted) throw buildAttemptTimeoutError(targetModel, calculatedTimeoutMs);
-            const piece = chunk.text || '';
-            if (piece) {
-              hasOutput = true;
-              fullText += piece;
-              onChunk(piece, targetModel);
+          for (let toolRound = 0; toolRound <= maxToolRounds; toolRound++) {
+            const streamResult = await ai.models.generateContentStream({
+              model: targetSdkModel,
+              contents: currentContents as any,
+              config,
+            });
+
+            const collectedModelParts: unknown[] = [];
+            const collectedCalls: GeminiToolCall[] = [];
+
+            for await (const chunk of streamResult) {
+              if (options.signal?.aborted) throw buildCallerCancellationError(options.signal);
+              if (attemptTimedOut) throw buildAttemptTimeoutError(targetModel, calculatedTimeoutMs);
+              if (attemptController.signal.aborted) throw buildAttemptTimeoutError(targetModel, calculatedTimeoutMs);
+
+              const chunkParts = (chunk.candidates?.[0]?.content as { parts?: unknown[] } | undefined)?.parts;
+              if (Array.isArray(chunkParts) && chunkParts.length > 0) {
+                collectedModelParts.push(...chunkParts);
+              }
+              const chunkCalls = normalizeModelFunctionCalls((chunk as { functionCalls?: unknown }).functionCalls);
+              if (chunkCalls.length > 0) {
+                collectedCalls.push(...chunkCalls);
+              }
+
+              const piece = chunk.text || '';
+              if (piece) {
+                hasOutput = true;
+                fullText += piece;
+                onChunk(piece, targetModel);
+              }
             }
-          }
 
-          if (!hasOutput) throw new Error('Gemini returned an empty stream.');
-          digitizationLogger.log(
-            'info',
-            'gemini_stream_attempt_complete',
-            'Gemini stream hoàn tất.',
-            {
-              requestId: options.requestId,
-              task: options.task,
-              model: targetModel,
-              projectId: lease.project.id,
-              pass: pass + 1,
-              durationMs: Date.now() - attemptStartedAt,
-            },
-            Date.now() - attemptStartedAt,
-          );
-          digitizationLogger.log(
-            'info',
-            'gemini_stream_complete',
-            'Luồng Gemini hoàn tất.',
-            {
-              requestId: options.requestId,
-              task: options.task,
-              model: targetModel,
-              projectId: lease.project.id,
-              durationMs: Date.now() - requestStartedAt,
-            },
-            Date.now() - requestStartedAt,
-          );
-          return { text: fullText, modelUsed: targetModel, projectId: lease.project.id };
+            if (collectedCalls.length > 0) {
+              const modelContent = {
+                role: 'model',
+                parts:
+                  collectedModelParts.length > 0
+                    ? collectedModelParts
+                    : collectedCalls.map((call) => ({
+                        functionCall: {
+                          ...(call.id ? { id: call.id } : {}),
+                          name: call.name,
+                          args: call.args,
+                        },
+                      })),
+              };
+              if (!options.onToolCall || toolRound >= maxToolRounds) {
+                throw new GeminiToolCallsPendingError({
+                  calls: collectedCalls,
+                  modelContent,
+                  contentsUsed: normalizeGeminiContentsForTurn(currentContents),
+                  modelUsed: targetModel,
+                  projectId: lease.project.id,
+                });
+              }
+              const toolResponses = await options.onToolCall(collectedCalls);
+              const functionResponseParts = toolResponses.map((item) => ({
+                functionResponse: {
+                  ...(item.id ? { id: item.id } : {}),
+                  name: item.name,
+                  response: item.response,
+                },
+              }));
+              currentContents = [
+                ...normalizeGeminiContentsForTurn(currentContents),
+                modelContent,
+                { role: 'user', parts: functionResponseParts },
+              ];
+              continue;
+            }
+
+            if (!hasOutput) throw new Error('Gemini returned an empty stream.');
+            digitizationLogger.log(
+              'info',
+              'gemini_stream_attempt_complete',
+              'Gemini stream hoàn tất.',
+              {
+                requestId: options.requestId,
+                task: options.task,
+                model: targetModel,
+                projectId: lease.project.id,
+                pass: pass + 1,
+                durationMs: Date.now() - attemptStartedAt,
+              },
+              Date.now() - attemptStartedAt,
+            );
+            digitizationLogger.log(
+              'info',
+              'gemini_stream_complete',
+              'Luồng Gemini hoàn tất.',
+              {
+                requestId: options.requestId,
+                task: options.task,
+                model: targetModel,
+                projectId: lease.project.id,
+                durationMs: Date.now() - requestStartedAt,
+              },
+              Date.now() - requestStartedAt,
+            );
+            return { text: fullText, modelUsed: targetModel, projectId: lease.project.id };
+          }
+          throw new Error('Gemini exceeded maximum tool call rounds without final stream answer.');
         } catch (rawError) {
+          if (rawError instanceof GeminiToolCallsPendingError) {
+            throw rawError;
+          }
           const error =
             !options.signal?.aborted &&
             (attemptTimedOut || (
