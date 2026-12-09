@@ -10193,9 +10193,7 @@ export function HealthDashboard({
                   args.topic || '',
                   [{ member: requestedMember, profile: targetProfile }],
                   {
-                    canReadDriveSources:
-                      authIdentityRef.current.driveAuthorized &&
-                      (typeof navigator === 'undefined' || navigator.onLine),
+                    canReadDriveSources: false,
                     localSourceOwnerKey: offlineOwnerKey || 'apk-local-device',
                     onProgress: ({ memberName, fileName, current, total }) => {
                       if (!isCurrentVoiceSession()) return;

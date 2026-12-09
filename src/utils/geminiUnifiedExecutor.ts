@@ -25,7 +25,7 @@ export { TASK_MODELS } from './geminiModels';
 export const GEMINI_TIMEOUTS = {
   analysisAttemptMs: 28_000,
   digitizationAttemptMs: 300_000,
-  analysisTotalMs: 95_000,
+  analysisTotalMs: 160_000,
   ocrTotalMs: 600_000,
   projectCooldownMs: 3_000,
 } as const;
@@ -1345,13 +1345,13 @@ export async function researchHealthQuestionWithPool(
       ],
       systemInstruction: HEALTH_RESEARCH_SYSTEM_INSTRUCTION,
       generationConfig: { tools: [{ googleSearch: {} }] },
-      clientGeminiKeys: options.clientGeminiKeys,
+      clientGeminiKeys: options.clientGeminiKeys?.length ? [options.clientGeminiKeys[0]] : undefined,
       requestContext,
       requestId: options.requestId,
       signal: options.signal,
       maxPoolPasses: 1,
-      timeoutMs: 16_000,
-      attemptTimeoutMs: 13_000,
+      timeoutMs: 8_000,
+      attemptTimeoutMs: 7_000,
       skipFailurePenalties: true,
       nonFatal: true,
       onGroundingChunks: (chunks) => {
@@ -1367,7 +1367,7 @@ export async function researchHealthQuestionWithPool(
       requestContext &&
       (details.isRateLimit || details.isInvalidKey || details.status === 429 || details.status === 403 || details.status === 404)
     ) {
-      requestContext.searchGroundingCooldownUntil = Date.now() + 5 * 60_000;
+      requestContext.searchGroundingCooldownUntil = Date.now() + 15 * 60_000;
     }
     digitizationLogger.log(
       'warn',
