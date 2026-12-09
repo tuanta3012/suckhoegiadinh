@@ -1,7 +1,11 @@
 import { Capacitor } from '@capacitor/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ScreenWake } from '../plugins/screenWake';
-import { acquireScreenWakeLock, resetScreenWakeLockForTests } from './screenWakeLock';
+import {
+  acquireScreenWakeLock,
+  resetScreenWakeLockForTests,
+  shouldKeepScreenAwakeForTasks,
+} from './screenWakeLock';
 
 vi.mock('../plugins/screenWake', () => ({
   ScreenWake: {
@@ -17,6 +21,29 @@ describe('screenWakeLock', () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it('keeps the screen awake for voice, analysis, OCR, loading, and sync work only', () => {
+    const idle = {
+      voiceActive: false,
+      chatActive: false,
+      deepAnalysisActive: false,
+      documentOcrActive: false,
+      dataLoading: false,
+      dataSyncing: false,
+    };
+
+    expect(shouldKeepScreenAwakeForTasks(idle)).toBe(false);
+    for (const task of [
+      'voiceActive',
+      'chatActive',
+      'deepAnalysisActive',
+      'documentOcrActive',
+      'dataLoading',
+      'dataSyncing',
+    ] as const) {
+      expect(shouldKeepScreenAwakeForTasks({ ...idle, [task]: true })).toBe(true);
+    }
   });
 
   it('enables native ScreenWake on Capacitor Android and releases when all holders release', async () => {

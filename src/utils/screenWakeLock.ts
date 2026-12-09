@@ -1,5 +1,26 @@
 import { Capacitor } from '@capacitor/core';
+import { digitizationLogger } from './digitizationLogger';
 import { ScreenWake } from '../plugins/screenWake';
+
+export interface ScreenWakeTaskState {
+  voiceActive: boolean;
+  chatActive: boolean;
+  deepAnalysisActive: boolean;
+  documentOcrActive: boolean;
+  dataLoading: boolean;
+  dataSyncing: boolean;
+}
+
+export function shouldKeepScreenAwakeForTasks(state: ScreenWakeTaskState): boolean {
+  return (
+    state.voiceActive ||
+    state.chatActive ||
+    state.deepAnalysisActive ||
+    state.documentOcrActive ||
+    state.dataLoading ||
+    state.dataSyncing
+  );
+}
 
 interface BrowserWakeLockSentinel {
   released?: boolean;
@@ -20,9 +41,21 @@ let visibilityListenerAttached = false;
 async function applyNativeScreenWake(enabled: boolean): Promise<void> {
   if (!Capacitor.isNativePlatform()) return;
   try {
-    await ScreenWake.setKeepScreenOn({ enabled });
-  } catch {
-    // Gracefully ignore when native plugin is unavailable (e.g. web preview)
+    const result = await ScreenWake.setKeepScreenOn({ enabled });
+    if (enabled && !result.enabled) {
+      digitizationLogger.log(
+        'warn',
+        'screen_wake_lock_unavailable',
+        'Không thể giữ màn hình sáng vì Activity Android chưa sẵn sàng.',
+      );
+    }
+  } catch (error) {
+    digitizationLogger.log(
+      'warn',
+      'screen_wake_lock_error',
+      'Không thể cập nhật trạng thái giữ màn hình sáng trên thiết bị.',
+      { error: error instanceof Error ? error.message : String(error) },
+    );
   }
 }
 

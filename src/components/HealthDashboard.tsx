@@ -209,7 +209,10 @@ import {
   type HealthAssistantCitation,
 } from '../utils/healthAssistantContext';
 import { ensureHealthAssistantSearchIndex } from '../utils/healthAssistantRetrieval';
-import { acquireScreenWakeLock } from '../utils/screenWakeLock';
+import {
+  acquireScreenWakeLock,
+  shouldKeepScreenAwakeForTasks,
+} from '../utils/screenWakeLock';
 import {
   startLiveVoiceSession,
   type LiveVoiceSessionController,
@@ -1297,12 +1300,6 @@ export function HealthDashboard({
   }, []);
 
   useEffect(() => {
-    const isVoiceSessionActive = voiceState !== 'idle' && voiceState !== 'error';
-    if (!isVoiceSessionActive) return;
-    return acquireScreenWakeLock();
-  }, [voiceState, voiceMicMode]);
-
-  useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
       const target = event.target as Node;
       if (memberMenuRef.current && !memberMenuRef.current.contains(target)) {
@@ -1479,6 +1476,18 @@ export function HealthDashboard({
   const [uploadQueue, setUploadQueue] = useState<File[]>([]);
   const [sourceQueue, setSourceQueue] = useState<QueuedSourceItem[]>([]);
   const [queueStatus, setQueueStatus] = useState<{ current: number; total: number } | null>(null);
+  const shouldKeepScreenAwake = shouldKeepScreenAwakeForTasks({
+    voiceActive: voiceState !== 'idle' && voiceState !== 'error',
+    chatActive: isChatting,
+    deepAnalysisActive: isSummarizing || isRefining,
+    documentOcrActive: isUploading || Boolean(queueStatus),
+    dataLoading: isLoading,
+    dataSyncing: isSyncing,
+  });
+  useEffect(() => {
+    if (!shouldKeepScreenAwake) return;
+    return acquireScreenWakeLock();
+  }, [shouldKeepScreenAwake]);
   const queueStatusRef = useRef<{ current: number; total: number } | null>(null);
   const queueStagingRef = useRef(false);
   const batchFailureCountRef = useRef(0);
