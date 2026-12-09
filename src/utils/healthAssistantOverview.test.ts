@@ -127,4 +127,49 @@ describe('health assistant overview context', () => {
 
     expect(buildAssistantOverviewContext(profile).previousAiAssessment?.isCurrent).toBe(false);
   });
+
+  it('includes compact documentCatalog and timelineCatalog in assistantOverview', () => {
+    const todayIso = formatToIsoDate(new Date());
+    const event = createOverviewEvent(todayIso);
+    const profile = createHealthProfile(member);
+    profile.timeline = [event];
+    profile.sources = [
+      {
+        driveFileId: 'source-overview',
+        fileName: 'don-thuoc.jpg',
+        mimeType: 'image/jpeg',
+        uploadedAt: `${todayIso}T08:00:00.000Z`,
+        status: 'processed',
+        totalPages: 2,
+        processedPages: 2,
+        contentIndexPages: ['Đơn thuốc Losartan 50mg'],
+        contentIndexComplete: true,
+      },
+    ];
+
+    const overview = buildAssistantOverviewContext(profile);
+    expect(overview.documentCatalog).toEqual({
+      totalDocuments: 1,
+      items: [
+        expect.objectContaining({
+          fileName: 'don-thuoc.jpg',
+          status: 'processed',
+          ocrIndexed: true,
+          pageCount: 2,
+          linkedEvents: ['Đơn thuốc khám nội'],
+        }),
+      ],
+    });
+    expect(overview.timelineCatalog).toEqual({
+      totalEvents: 1,
+      items: [
+        expect.objectContaining({
+          date: todayIso,
+          title: 'Đơn thuốc khám nội',
+          diagnoses: ['Tăng huyết áp'],
+          fileName: 'don-thuoc.jpg',
+        }),
+      ],
+    });
+  });
 });

@@ -423,6 +423,17 @@ function compactProfileForAssistant(
     } else if (promptProfile.cycles) {
       delete promptProfile.cycles;
     } else {
+      const overviewRecord = (promptProfile as { assistantOverview?: Record<string, unknown> }).assistantOverview;
+      const timelineCatalog = overviewRecord?.timelineCatalog as { items?: unknown[] } | undefined;
+      const documentCatalog = overviewRecord?.documentCatalog as { items?: unknown[] } | undefined;
+      if (Array.isArray(timelineCatalog?.items) && timelineCatalog.items.length > 10) {
+        timelineCatalog.items.length = Math.max(10, Math.floor(timelineCatalog.items.length / 2));
+        continue;
+      }
+      if (Array.isArray(documentCatalog?.items) && documentCatalog.items.length > 10) {
+        documentCatalog.items.length = Math.max(10, Math.floor(documentCatalog.items.length / 2));
+        continue;
+      }
       delete (promptProfile as Partial<AssistantPromptProfile>).assistantOverview;
       if (JSON.stringify(promptProfile).length <= MAX_ASSISTANT_PROFILE_CHARACTERS) break;
       if (promptProfile.summary.latestMetrics) {

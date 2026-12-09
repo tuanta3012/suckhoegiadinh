@@ -46,10 +46,17 @@ const STOP_WORDS = new Set([
   'toi', 'minh', 'ban', 'nay', 'do', 've', 'trong', 'voi', 'cho', 'duoc',
   'gan', 'nhat', 'xem', 'ho', 'so', 'thanh', 'vien', 'ket', 'qua',
 ]);
-const CLINICAL_TERM_SYNONYMS = [
-  { phrase: 'sinh thiet', synonyms: ['mo benh hoc', 'giai phau benh'] },
-  { phrase: 'mo benh hoc', synonyms: ['sinh thiet', 'giai phau benh'] },
-  { phrase: 'giai phau benh', synonyms: ['sinh thiet', 'mo benh hoc'] },
+const CLINICAL_SYNONYM_GROUPS: string[][] = [
+  ['sinh thiet', 'mo benh hoc', 'giai phau benh'],
+  ['tieu duong', 'dai thao duong', 'duong huyet', 'hba1c', 'glucose'],
+  ['men gan', 'ast', 'alt', 'ggt', 'sgot', 'sgpt'],
+  ['mo mau', 'roi loan mo mau', 'cholesterol', 'triglyceride', 'triglycerid', 'ldl', 'hdl'],
+  ['chuc nang than', 'creatinin', 'creatinine', 'egfr', 'ure'],
+  ['axit uric', 'acid uric', 'gout', 'gut'],
+  ['tuyen giap', 'tsh', 'ft3', 'ft4'],
+  ['cong thuc mau', 'huyet hoc', 'hong cau', 'bach cau', 'tieu cau', 'hemoglobin', 'rbc', 'wbc', 'plt'],
+  ['da day', 'hp', 'h pylori', 'helicobacter pylori'],
+  ['huyet ap', 'tang huyet ap', 'cao huyet ap'],
 ];
 
 export interface SearchDocument {
@@ -66,11 +73,43 @@ export interface SearchDocument {
   normalizedText: string;
 }
 
+interface InvertedSearchIndex {
+  documents: SearchDocument[];
+  normalizedTitles: string[];
+  normalizedEventTitles: string[];
+  normalizedFields: string[];
+  normalizedPlainTexts: string[];
+  tokenSets: Set<string>[];
+  inverted: Map<string, number[]>;
+}
+
 const profileDocumentCache = new WeakMap<HealthProfile, SearchDocument[]>();
+const documentInvertedIndexCache = new WeakMap<SearchDocument[], InvertedSearchIndex>();
 const profileFingerprintCache = new WeakMap<HealthProfile, Promise<string>>();
 const warmedProfileFingerprintCache = new WeakMap<HealthProfile, string>();
 const pendingIndexWarmups = new WeakMap<HealthProfile, Promise<void>>();
-const SEARCH_INDEX_SCHEMA_VERSION = 1;
+export const SEARCH_INDEX_SCHEMA_VERSION = 2;
+
+const NON_CLINICAL_PROFILE_KEYS = new Set([
+  'medicationLogs',
+  'medicationOverrides',
+  'medicationSettings',
+  'syncPending',
+  'deletedEvents',
+  'deletedSources',
+  'deletedSourceContributions',
+  'deletedCycles',
+  'createdAt',
+  'updatedAt',
+  'dataUpdatedAt',
+  'timelineUpdatedAt',
+  'cyclesUpdatedAt',
+  'cycleSettingsUpdatedAt',
+  'medicalHistoryUpdatedAt',
+  'lastOcrCompletedAt',
+  'aiAnalysisInvalidatedAt',
+  'aiAnalysis',
+]);
 
 function logSearchIndexCacheWarning(message: string, error?: unknown): void {
   digitizationLogger.log(
@@ -87,13 +126,49 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
 }
 
+function tokenizeNormalizedText(normalized: string): string[] {
+  if (!normalized) return [];
+  return normalized.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+}
+
+function formatSearchableDates(dateValue?: string): string {
+  if (!dateValue || typeof dateValue !== 'string') return '';
+  const trimmed = dateValue.trim();
+  if (!trimmed) return '';
+  const isoMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (isoMatch) {
+    const [, year, month, day] = isoMatch;
+    const monthNum = String(Number(month));
+    const dayNum = String(Number(day));
+    return `${year}-${month}-${day} ${day}/${month}/${year} ${dayNum}/${monthNum}/${year} ${month}/${year} ${monthNum}/${year} thang ${monthNum} ${year} thang ${month} ${year}`;
+  }
+  const vnMatch = trimmed.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})/);
+  if (vnMatch) {
+    const [, d, m, year] = vnMatch;
+    const month = m.padStart(2, '0');
+    const day = d.padStart(2, '0');
+    return `${year}-${month}-${day} ${day}/${month}/${year} ${Number(d)}/${Number(m)}/${year} ${month}/${year} thang ${Number(m)} ${year}`;
+  }
+  return trimmed;
+}
+
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function textMatchesToken(normalizedHaystack: string, token: string): boolean {
+function textMatchesToken(normalizedHaystack: string, token: string, tokenSet?: Set<string>): boolean {
   if (!token || !normalizedHaystack) return false;
-  if (token.length === 1) {
+  if (tokenSet) {
+    if (tokenSet.has(token)) return true;
+    if (token.length <= 3) return false;
+    for (const candidate of tokenSet) {
+      if (candidate.startsWith(token) || (token.length >= 5 && candidate.includes(token))) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (token.length <= 3) {
     return new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(token)}(?:$|[^a-z0-9])`).test(normalizedHaystack);
   }
   return normalizedHaystack.includes(token);
@@ -121,10 +196,13 @@ function queryTokens(question: string): string[] {
     tokens.add(code);
     if (code === 'k') tokens.add('kali');
   }
-  for (const { phrase, synonyms } of CLINICAL_TERM_SYNONYMS) {
-    if (!new RegExp(`(?:^|\\s)${phrase}(?:\\s|$)`).test(normalizedQuestion)) continue;
-    for (const synonym of synonyms) {
-      for (const token of synonym.split(' ')) {
+  for (const group of CLINICAL_SYNONYM_GROUPS) {
+    const matchedPhrase = group.some((phrase) =>
+      new RegExp(`(?:^|[^\\p{L}\\p{N}])${escapeRegExp(phrase)}(?:$|[^\\p{L}\\p{N}])`, 'u').test(normalizedQuestion),
+    );
+    if (!matchedPhrase) continue;
+    for (const phrase of group) {
+      for (const token of phrase.split(' ')) {
         if (token.length > 1 && !STOP_WORDS.has(token)) tokens.add(token);
       }
     }
@@ -207,6 +285,89 @@ function eventsForSource(
   );
 }
 
+function formatEventMetricLine(metric: NonNullable<HealthEvent['metrics']>[number]): string {
+  const parts = [`${metric.name}: ${metric.value}${metric.unit ? ` ${metric.unit}` : ''}`];
+  const metaParts: string[] = [];
+  if (metric.status) metaParts.push(metric.status);
+  if (metric.needsAttention) metaParts.push('cần chú ý');
+  if (metric.refRange) metaParts.push(`tham chiếu ${metric.refRange}`);
+  if (metaParts.length > 0) parts.push(`(${metaParts.join(', ')})`);
+  if (metric.interpretationNote) parts.push(`- ${stripClinicalTextNoise(metric.interpretationNote)}`);
+  if (metric.reviewNote) parts.push(`- ${stripClinicalTextNoise(metric.reviewNote)}`);
+  return parts.join(' ').trim();
+}
+
+function formatEventMedicationLine(med: NonNullable<HealthEvent['medications']>[number]): string {
+  const details = [
+    med.dosage ? `liều ${med.dosage}` : '',
+    med.frequency || '',
+    med.timing || '',
+    med.duration ? `trong ${med.duration}` : '',
+    med.quantity ? `SL ${med.quantity}` : '',
+    med.instructions ? stripClinicalTextNoise(med.instructions) : '',
+  ].filter(Boolean);
+  return details.length > 0 ? `${med.name}: ${details.join(', ')}` : med.name;
+}
+
+function getOrCreateInvertedIndex(documents: SearchDocument[]): InvertedSearchIndex {
+  const cached = documentInvertedIndexCache.get(documents);
+  if (cached) return cached;
+
+  const normalizedTitles: string[] = new Array(documents.length);
+  const normalizedEventTitles: string[] = new Array(documents.length);
+  const normalizedFields: string[] = new Array(documents.length);
+  const normalizedPlainTexts: string[] = new Array(documents.length);
+  const tokenSets: Set<string>[] = new Array(documents.length);
+  const inverted = new Map<string, number[]>();
+
+  for (let i = 0; i < documents.length; i++) {
+    const doc = documents[i];
+    normalizedTitles[i] = normalizeVietnamese(doc.sourceTitle);
+    normalizedEventTitles[i] = normalizeVietnamese(doc.eventTitle || '');
+    normalizedFields[i] = normalizeVietnamese(doc.field || '');
+    normalizedPlainTexts[i] = normalizeVietnamese(doc.text);
+
+    const tokens = new Set(tokenizeNormalizedText(doc.normalizedText));
+    tokenSets[i] = tokens;
+    for (const token of tokens) {
+      const list = inverted.get(token);
+      if (list) list.push(i);
+      else inverted.set(token, [i]);
+    }
+  }
+
+  const index: InvertedSearchIndex = {
+    documents,
+    normalizedTitles,
+    normalizedEventTitles,
+    normalizedFields,
+    normalizedPlainTexts,
+    tokenSets,
+    inverted,
+  };
+  documentInvertedIndexCache.set(documents, index);
+  return index;
+}
+
+function findCandidateIndices(index: InvertedSearchIndex, tokens: string[]): Set<number> {
+  const candidates = new Set<number>();
+  for (const token of tokens) {
+    const exact = index.inverted.get(token);
+    if (exact) {
+      for (const idx of exact) candidates.add(idx);
+    }
+    if (token.length >= 4) {
+      for (const [vocabKey, indices] of index.inverted.entries()) {
+        if (vocabKey === token) continue;
+        if (vocabKey.startsWith(token) || (token.length >= 5 && vocabKey.includes(token))) {
+          for (const idx of indices) candidates.add(idx);
+        }
+      }
+    }
+  }
+  return candidates;
+}
+
 function buildSearchDocuments(
   entries: readonly HealthAssistantProfileInput[],
   forceRebuild = false,
@@ -219,11 +380,19 @@ function buildSearchDocuments(
       continue;
     }
     const profileDocuments: SearchDocument[] = [];
-    const pushDocument = (document: Omit<SearchDocument, 'normalizedText'>) => {
+    const pushDocument = (
+      document: Omit<SearchDocument, 'normalizedText'>,
+      extraSearchableText = '',
+      includeTitleInSearch = true,
+    ) => {
+      const dateTokens = formatSearchableDates(document.date);
+      const titleForSearch = includeTitleInSearch
+        ? `${document.sourceTitle} ${document.eventTitle || ''}`
+        : '';
       profileDocuments.push({
         ...document,
         normalizedText: normalizeVietnamese(
-          `${document.sourceTitle} ${document.eventTitle || ''} ${document.field || ''} ${document.text}`,
+          `${titleForSearch} ${document.field || ''} ${dateTokens} ${document.text} ${extraSearchableText}`,
         ),
       });
     };
@@ -236,81 +405,267 @@ function buildSearchDocuments(
       completeness?: SearchDocument['completeness'],
       eventTitle?: string,
       eventId?: string,
+      extraSearchableText = '',
     ) => {
       collectLeafDocuments(value, (field, text) => {
         for (const chunk of splitIntoSearchableChunks(text)) {
-          pushDocument({
-            memberId: member.id,
-            memberName: member.name,
-            sourceType,
-            sourceTitle,
-            ...(eventId ? { eventId } : {}),
-            ...(eventTitle ? { eventTitle } : {}),
-            date,
-            field: prefix ? `${prefix}.${field}` : field,
-            text: chunk,
-            completeness,
-          });
+          pushDocument(
+            {
+              memberId: member.id,
+              memberName: member.name,
+              sourceType,
+              sourceTitle,
+              ...(eventId ? { eventId } : {}),
+              ...(eventTitle ? { eventTitle } : {}),
+              date,
+              field: prefix ? `${prefix}.${field}` : field,
+              text: chunk,
+              completeness,
+            },
+            extraSearchableText,
+          );
         }
       }, '');
     };
 
-    const { timeline, sources, ...otherProfileFields } = profile;
+    const otherProfileFields: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(profile as unknown as Record<string, unknown>)) {
+      if (key === 'timeline' || key === 'sources' || NON_CLINICAL_PROFILE_KEYS.has(key)) {
+        continue;
+      }
+      otherProfileFields[key] = value;
+    }
     addTree(otherProfileFields, 'profile', 'Hồ sơ sức khỏe');
 
-    for (const event of timeline || []) {
-      addTree(
-        event,
-        'profile',
-        event.title || 'Sự kiện y tế',
-        event.date,
-        'timeline',
-        undefined,
-        undefined,
-        event.id,
-      );
-    }
+    for (const event of profile.timeline || []) {
+      const eventDate = event.documentIssuedDate || event.date;
+      const eventTitle = event.title || 'Sự kiện y tế';
+      const eventContextExtra = `${eventTitle} ${event.facility || ''} ${event.doctorName || ''} ${event.sourceFileName || ''}`;
 
-    for (const source of sources || []) {
-      const linkedEvents = eventsForSource(profile, source);
-      const relatedEvents: Array<HealthEvent | undefined> = linkedEvents.length > 0
-        ? linkedEvents
-        : [undefined];
-      const pageTexts = source.contentIndexPages || [];
-      const { contentIndexPages: _pages, ...sourceMetadata } = source;
-      for (const event of relatedEvents) {
-        pageTexts.forEach((pageText, pageIndex) => {
-          const cleanedPageText = stripClinicalTextNoise(pageText);
-          if (!cleanedPageText) return;
-          for (const chunk of splitIntoSearchableChunks(cleanedPageText)) {
-            pushDocument({
+      const headerParts = [
+        `[${event.type}] ${eventTitle}`,
+        eventDate ? `Ngày: ${eventDate}` : '',
+        event.facility ? `Cơ sở: ${event.facility}` : '',
+        event.doctorName ? `Bác sĩ: ${event.doctorName}` : '',
+        event.customCategory ? `Nhóm: ${event.customCategory}` : '',
+        event.diagnoses?.length ? `Chẩn đoán: ${event.diagnoses.join('; ')}` : '',
+        event.nextFollowUp ? `Tái khám: ${event.nextFollowUp}` : '',
+        event.expectedResultDate ? `Hẹn trả kết quả: ${event.expectedResultDate}` : '',
+        event.expectedResultDescription ? stripClinicalTextNoise(event.expectedResultDescription) : '',
+        event.advice ? `Lời dặn: ${stripClinicalTextNoise(event.advice)}` : '',
+        event.recommendations?.length ? `Khuyến nghị: ${event.recommendations.map((r) => stripClinicalTextNoise(r)).join('; ')}` : '',
+        event.notes ? `Ghi chú: ${stripClinicalTextNoise(event.notes)}` : '',
+        event.reviewNote ? `Lưu ý rà soát: ${stripClinicalTextNoise(event.reviewNote)}` : '',
+      ].filter(Boolean);
+      if (headerParts.length > 0) {
+        for (const chunk of splitIntoSearchableChunks(headerParts.join(' · '))) {
+          pushDocument(
+            {
               memberId: member.id,
               memberName: member.name,
-              sourceType: 'document',
-              sourceTitle: source.fileName || event?.sourceFileName || 'Tài liệu y tế',
-              ...(event?.id ? { eventId: event.id } : {}),
-              ...(event?.title ? { eventTitle: event.title } : {}),
-              date: event?.documentIssuedDate || event?.date || source.digitizedAt || source.uploadedAt,
-              field: `Nội dung OCR, trang ${pageIndex + 1}${event?.title ? ` · Sự kiện ${event.title}` : ''}`,
+              sourceType: 'profile',
+              sourceTitle: eventTitle,
+              eventId: event.id,
+              date: eventDate,
+              field: 'timeline.tong_quan',
               text: chunk,
-              completeness: source.contentIndexComplete ? 'complete' : 'partial',
-            });
-          }
-        });
+            },
+            eventContextExtra,
+          );
+        }
+      }
 
+      if (event.metrics?.length) {
+        for (const metric of event.metrics) {
+          const line = formatEventMetricLine(metric);
+          if (!line) continue;
+          pushDocument(
+            {
+              memberId: member.id,
+              memberName: member.name,
+              sourceType: 'profile',
+              sourceTitle: eventTitle,
+              eventId: event.id,
+              date: eventDate,
+              field: `timeline.chi_so.${metric.name}`,
+              text: line,
+            },
+            `${metric.standardKey || ''} ${metric.category || ''}`,
+            false,
+          );
+        }
+      }
+
+      if (event.medications?.length) {
+        for (const med of event.medications) {
+          const line = formatEventMedicationLine(med);
+          if (!line) continue;
+          pushDocument(
+            {
+              memberId: member.id,
+              memberName: member.name,
+              sourceType: 'profile',
+              sourceTitle: eventTitle,
+              eventId: event.id,
+              date: eventDate,
+              field: `timeline.thuoc.${med.name}`,
+              text: line,
+            },
+            '',
+            false,
+          );
+        }
+      }
+
+      if (event.imagingResults?.length) {
+        for (const img of event.imagingResults) {
+          const line = `${img.modality}: ${stripClinicalTextNoise(img.findings)}${img.conclusion ? ` · Kết luận: ${stripClinicalTextNoise(img.conclusion)}` : ''}`;
+          for (const chunk of splitIntoSearchableChunks(line)) {
+            pushDocument(
+              {
+                memberId: member.id,
+                memberName: member.name,
+                sourceType: 'profile',
+                sourceTitle: eventTitle,
+                eventId: event.id,
+                date: eventDate,
+                field: `timeline.chan_doan_hinh_anh.${img.modality}`,
+                text: chunk,
+              },
+              eventContextExtra,
+            );
+          }
+        }
+      }
+
+      if (event.vaccinations?.length) {
+        for (const vac of event.vaccinations) {
+          const line = [
+            vac.vaccineName,
+            vac.targetDisease ? `phòng ${vac.targetDisease}` : '',
+            vac.doseNumber !== undefined ? `mũi ${vac.doseNumber}` : '',
+            vac.administeredDate ? `ngày tiêm ${vac.administeredDate}` : '',
+            vac.nextDoseDate ? `mũi tiếp ${vac.nextDoseDate}` : '',
+          ].filter(Boolean).join(', ');
+          pushDocument(
+            {
+              memberId: member.id,
+              memberName: member.name,
+              sourceType: 'profile',
+              sourceTitle: eventTitle,
+              eventId: event.id,
+              date: vac.administeredDate || eventDate,
+              field: `timeline.tiem_chung.${vac.vaccineName}`,
+              text: line,
+            },
+            eventContextExtra,
+          );
+        }
+      }
+
+      if (event.hospitalization) {
+        const hosp = event.hospitalization;
+        const line = [
+          hosp.department ? `Khoa ${hosp.department}` : '',
+          hosp.admissionDate ? `Nhập viện ${hosp.admissionDate}` : '',
+          hosp.dischargeDate ? `Ra viện ${hosp.dischargeDate}` : '',
+          hosp.treatmentSummary ? stripClinicalTextNoise(hosp.treatmentSummary) : '',
+          hosp.surgicalNotes ? `Phẫu thuật/thủ thuật: ${stripClinicalTextNoise(hosp.surgicalNotes)}` : '',
+        ].filter(Boolean).join(' · ');
+        if (line) {
+          for (const chunk of splitIntoSearchableChunks(line)) {
+            pushDocument(
+              {
+                memberId: member.id,
+                memberName: member.name,
+                sourceType: 'profile',
+                sourceTitle: eventTitle,
+                eventId: event.id,
+                date: eventDate,
+                field: 'timeline.noi_tru',
+                text: chunk,
+              },
+              eventContextExtra,
+            );
+          }
+        }
+      }
+
+      const structuredExtras = {
+        ...(event.vitals ? { vitals: event.vitals } : {}),
+        ...(event.physicalExam ? { physicalExam: event.physicalExam } : {}),
+        ...(event.labMetadata ? { labMetadata: event.labMetadata } : {}),
+        ...(event.patientInfo ? { patientInfo: event.patientInfo } : {}),
+        ...(event.extractedData ? { extractedData: event.extractedData } : {}),
+      };
+      if (Object.keys(structuredExtras).length > 0) {
         addTree(
-          sourceMetadata,
-          'document',
-          source.fileName || 'Tài liệu y tế',
-          event?.documentIssuedDate || event?.date || source.uploadedAt,
-          'Thông tin tài liệu',
+          structuredExtras,
+          'profile',
+          eventTitle,
+          eventDate,
+          'timeline',
           undefined,
-          event?.title,
-          event?.id,
+          undefined,
+          event.id,
+          eventContextExtra,
         );
       }
     }
+
+    const seenSourceIds = new Set<string>();
+    for (const source of profile.sources || []) {
+      if (source.driveFileId && seenSourceIds.has(source.driveFileId)) continue;
+      if (source.driveFileId) seenSourceIds.add(source.driveFileId);
+
+      const linkedEvents = eventsForSource(profile, source);
+      const primaryEvent = linkedEvents[0];
+      const allEventTitles = linkedEvents.map((e) => e.title).filter(Boolean).join(' · ');
+      const allEventDatesExtra = linkedEvents
+        .map((e) => formatSearchableDates(e.documentIssuedDate || e.date))
+        .filter(Boolean)
+        .join(' ');
+      const primaryDate = primaryEvent?.documentIssuedDate || primaryEvent?.date || source.digitizedAt || source.uploadedAt;
+      const pageTexts = source.contentIndexPages || [];
+      const { contentIndexPages: _pages, ...sourceMetadata } = source;
+
+      pageTexts.forEach((pageText, pageIndex) => {
+        const cleanedPageText = stripClinicalTextNoise(pageText);
+        if (!cleanedPageText) return;
+        for (const chunk of splitIntoSearchableChunks(cleanedPageText)) {
+          pushDocument(
+            {
+              memberId: member.id,
+              memberName: member.name,
+              sourceType: 'document',
+              sourceTitle: source.fileName || primaryEvent?.sourceFileName || 'Tài liệu y tế',
+              ...(primaryEvent?.id ? { eventId: primaryEvent.id } : {}),
+              ...(primaryEvent?.title ? { eventTitle: primaryEvent.title } : {}),
+              date: primaryDate,
+              field: `Nội dung OCR, trang ${pageIndex + 1}${allEventTitles ? ` · Sự kiện ${allEventTitles}` : ''}`,
+              text: chunk,
+              completeness: source.contentIndexComplete ? 'complete' : 'partial',
+            },
+            `${allEventTitles} ${allEventDatesExtra}`,
+          );
+        }
+      });
+
+      addTree(
+        sourceMetadata,
+        'document',
+        source.fileName || 'Tài liệu y tế',
+        primaryDate,
+        'Thông tin tài liệu',
+        undefined,
+        primaryEvent?.title,
+        primaryEvent?.id,
+        `${allEventTitles} ${allEventDatesExtra}`,
+      );
+    }
+
     profileDocumentCache.set(profile, profileDocuments);
+    getOrCreateInvertedIndex(profileDocuments);
     documents.push(...profileDocuments);
   }
   return documents;
@@ -355,13 +710,30 @@ function parsePersistedSearchIndex(
   return value.documents;
 }
 
+function extractClinicalFingerprintPayload(entry: HealthAssistantProfileInput): Record<string, unknown> {
+  const clinicalProfile: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(entry.profile as unknown as Record<string, unknown>)) {
+    if (NON_CLINICAL_PROFILE_KEYS.has(key)) continue;
+    clinicalProfile[key] = value;
+  }
+  return {
+    member: {
+      id: entry.member.id,
+      name: entry.member.name,
+      birthDate: entry.member.birthDate,
+      gender: entry.member.gender,
+      role: entry.member.role,
+    },
+    profile: clinicalProfile,
+  };
+}
+
 async function getProfileFingerprint(entry: HealthAssistantProfileInput): Promise<string> {
   const cached = profileFingerprintCache.get(entry.profile);
   if (cached) return cached;
-  const fingerprintPromise = hashLocalDataIdentifier(JSON.stringify({
-    member: entry.member,
-    profile: entry.profile,
-  }));
+  const fingerprintPromise = hashLocalDataIdentifier(
+    JSON.stringify(extractClinicalFingerprintPayload(entry)),
+  );
   profileFingerprintCache.set(entry.profile, fingerprintPromise);
   return fingerprintPromise;
 }
@@ -398,6 +770,7 @@ async function warmProfileSearchIndex(
 
     if (restoredDocuments) {
       profileDocumentCache.set(profile, restoredDocuments);
+      getOrCreateInvertedIndex(restoredDocuments);
     } else {
       buildSearchDocuments([entry], true);
       const documents = profileDocumentCache.get(profile) || [];
@@ -426,22 +799,58 @@ export async function ensureHealthAssistantSearchIndex(
   await Promise.all(entries.map((entry) => warmProfileSearchIndex(entry, cache)));
 }
 
-function scoreDocument(document: SearchDocument, normalizedQuestion: string, tokens: string[]): number {
+function scoreDocumentIndexed(
+  index: InvertedSearchIndex,
+  docIdx: number,
+  normalizedQuestion: string,
+  tokens: string[],
+): number {
   if (tokens.length === 0) return 0;
-  const matches = tokens.filter((token) => textMatchesToken(document.normalizedText, token));
+  const document = index.documents[docIdx];
+  const docTokenSet = index.tokenSets[docIdx];
+  const matches = tokens.filter((token) => textMatchesToken(document.normalizedText, token, docTokenSet));
   if (matches.length === 0) return 0;
 
+  const isLeafItem =
+    Boolean(document.field?.startsWith('timeline.chi_so.')) ||
+    Boolean(document.field?.startsWith('timeline.thuoc.'));
   const coverage = matches.length / tokens.length;
-  const exactPhrase = normalizeVietnamese(document.text).includes(normalizedQuestion);
-  const normalizedTitle = normalizeVietnamese(document.sourceTitle);
-  const normalizedEventTitle = normalizeVietnamese(document.eventTitle || '');
-  const normalizedField = normalizeVietnamese(document.field || '');
-  const titleMatches = tokens.filter((token) => textMatchesToken(normalizedTitle, token)).length;
-  const eventTitleMatches = tokens.filter((token) => textMatchesToken(normalizedEventTitle, token)).length;
+  const exactPhrase = normalizedQuestion.length > 0 && index.normalizedPlainTexts[docIdx].includes(normalizedQuestion);
+  const normalizedTitle = index.normalizedTitles[docIdx];
+  const normalizedEventTitle = index.normalizedEventTitles[docIdx];
+  const normalizedField = index.normalizedFields[docIdx];
+  const titleMatches = isLeafItem
+    ? 0
+    : tokens.filter((token) => textMatchesToken(normalizedTitle, token)).length;
+  const eventTitleMatches = isLeafItem
+    ? 0
+    : tokens.filter((token) => textMatchesToken(normalizedEventTitle, token)).length;
   const fieldMatches = tokens.filter((token) => textMatchesToken(normalizedField, token)).length;
+  const normalizedMember = normalizeVietnamese(document.memberName);
+  const memberMatches = tokens.filter((token) => textMatchesToken(normalizedMember, token)).length;
   const completenessBoost = document.completeness === 'complete' ? 1 : 0;
   return coverage * 12 + matches.length * 2 + titleMatches * 8 + eventTitleMatches * 3 +
-    fieldMatches + (exactPhrase ? 8 : 0) + completenessBoost;
+    fieldMatches + memberMatches * 4 + (exactPhrase ? 8 : 0) + completenessBoost;
+}
+
+function queryIndexedDocuments(
+  entries: readonly HealthAssistantProfileInput[],
+  normalizedQuestion: string,
+  tokens: string[],
+): Array<{ document: SearchDocument; score: number }> {
+  const scored: Array<{ document: SearchDocument; score: number }> = [];
+  for (const entry of entries) {
+    const profileDocs = buildSearchDocuments([entry]);
+    const index = getOrCreateInvertedIndex(profileDocs);
+    const candidateIndices = findCandidateIndices(index, tokens);
+    for (const docIdx of candidateIndices) {
+      const score = scoreDocumentIndexed(index, docIdx, normalizedQuestion, tokens);
+      if (score > 0) {
+        scored.push({ document: index.documents[docIdx], score });
+      }
+    }
+  }
+  return scored;
 }
 
 function sanitizeAssistantValue(value: unknown, depth = 0): unknown {
@@ -749,9 +1158,7 @@ export function retrieveHealthAssistantEvidence(
   if (tokens.length === 0 || entries.length === 0 || limit <= 0) return [];
   const normalizedQuestion = normalizeVietnamese(question).trim();
 
-  const scored = buildSearchDocuments(entries)
-    .map((document) => ({ document, score: scoreDocument(document, normalizedQuestion, tokens) }))
-    .filter((item) => item.score > 0)
+  const scored = queryIndexedDocuments(entries, normalizedQuestion, tokens)
     .sort((left, right) => right.score - left.score);
   const groupedBySource = new Map<string, typeof scored>();
   for (const item of scored) {
@@ -801,15 +1208,18 @@ export function retrieveRelevantHealthEvents(
   if (tokens.length === 0 || entries.length === 0 || limit <= 0) return [];
 
   const entryByMemberId = new Map(entries.map((entry) => [entry.member.id, entry]));
+  const normalizedQuestion = normalizeVietnamese(question).trim();
   const scores = new Map<string, { memberId: string; eventId: string; score: number }>();
-  for (const document of buildSearchDocuments(entries)) {
-    if (!document.eventId || document.sourceType !== 'profile') continue;
-    const score = scoreDocument(document, normalizeVietnamese(question).trim(), tokens);
-    if (score <= 0) continue;
+  for (const { document, score } of queryIndexedDocuments(entries, normalizedQuestion, tokens)) {
+    const isOcrChunk =
+      document.sourceType === 'document' &&
+      Boolean(document.field?.startsWith('Nội dung OCR'));
+    if (!document.eventId || (document.sourceType !== 'profile' && !isOcrChunk)) continue;
+    const adjustedScore = document.sourceType === 'profile' ? score : score * 0.8;
     const key = `${document.memberId}\u0000${document.eventId}`;
     const current = scores.get(key);
-    if (current) current.score = Math.max(current.score, score);
-    else scores.set(key, { memberId: document.memberId, eventId: document.eventId, score });
+    if (current) current.score = Math.max(current.score, adjustedScore);
+    else scores.set(key, { memberId: document.memberId, eventId: document.eventId, score: adjustedScore });
   }
 
   return [...scores.values()]
@@ -870,9 +1280,12 @@ export function findRelevantUnindexedHealthSources(
         source.uploadedAt,
         ...(source.sourceContributions || []).map((contribution) => contribution.uploadedAt),
         ...(source.sourceContributions || []).map((contribution) => contribution.ocrCompletedAt),
-      ].filter((date): date is string => Boolean(date));
+      ]
+        .filter((date): date is string => Boolean(date))
+        .flatMap((date) => [date, formatSearchableDates(date)]);
+      const normalizedSourceDates = normalizeVietnamese(indexedSourceDates.join(' '));
       const fileDateMatches = tokens.filter((token) =>
-        normalizeVietnamese(indexedSourceDates.join(' ')).includes(token),
+        textMatchesToken(normalizedSourceDates, token),
       ).length;
       const minimumDirectFilenameMatches = Math.min(2, filenameTokens.length);
 

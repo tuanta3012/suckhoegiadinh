@@ -8,10 +8,14 @@ import {
 } from './healthAssistantDocumentCache';
 import {
   findRelevantUnindexedHealthSources,
+  retrieveHealthAssistantEvidence,
   type HealthAssistantProfileInput,
 } from './healthAssistantRetrieval';
 import { normalizeVietnamese } from './formatters';
-import { isExplicitOriginalDocumentRequest } from './healthAssistantContext';
+import {
+  isExplicitOriginalDocumentRequest,
+  isPersonalHealthHistoryQuery,
+} from './healthAssistantContext';
 
 export interface HealthAssistantDocumentReadFailure {
   memberName: string;
@@ -72,6 +76,7 @@ export async function prepareHealthAssistantProfiles(
   entries: readonly HealthAssistantProfileInput[],
   options: {
     canReadDriveSources: boolean;
+    autoReadMissingEvidence?: boolean;
     localSourceOwnerKey?: string;
     signal?: AbortSignal;
     onProgress?: (progress: {
@@ -85,20 +90,42 @@ export async function prepareHealthAssistantProfiles(
   if (options.signal?.aborted) {
     throw options.signal.reason instanceof Error ? options.signal.reason : new DOMException('Aborted', 'AbortError');
   }
-  if (!isExplicitOriginalDocumentRequest(question)) {
+  const isExplicitRequest = isExplicitOriginalDocumentRequest(question);
+  if (!isExplicitRequest && !options.autoReadMissingEvidence) {
     return { entries: [...entries], failures: [] };
   }
 
-  const normalizedQuestion = normalizeVietnamese(question);
-  const asksForAllDocuments =
-    /(?:tat ca|toan bo|danh sach|moi|cac)\b/.test(normalizedQuestion) &&
-    /(?:tai lieu|file|phieu)/.test(normalizedQuestion);
-  const candidates = findRelevantUnindexedHealthSources(
-    question,
-    entries,
-    asksForAllDocuments ? 8 : 3,
-    asksForAllDocuments,
-  );
+  let candidates: ReturnType<typeof findRelevantUnindexedHealthSources> = [];
+  if (isExplicitRequest) {
+    const normalizedQuestion = normalizeVietnamese(question);
+    const asksForAllDocuments =
+      /(?:tat ca|toan bo|danh sach|moi|cac)\b/.test(normalizedQuestion) &&
+      /(?:tai lieu|file|phieu)/.test(normalizedQuestion);
+    candidates = findRelevantUnindexedHealthSources(
+      question,
+      entries,
+      asksForAllDocuments ? 8 : 3,
+      asksForAllDocuments,
+    );
+  } else {
+    const memberNames = entries.map((entry) => entry.member.name).filter(Boolean);
+    if (!isPersonalHealthHistoryQuery(question, memberNames)) {
+      return { entries: [...entries], failures: [] };
+    }
+    const indexedEvidence = retrieveHealthAssistantEvidence(question, entries, 6);
+    const hasCompleteDocumentEvidence = indexedEvidence.some(
+      (item) => item.sourceType === 'document' && item.completeness === 'complete',
+    );
+    if (!hasCompleteDocumentEvidence) {
+      candidates = findRelevantUnindexedHealthSources(question, entries, 2, false);
+      if (candidates.length === 0 && indexedEvidence.length === 0) {
+        candidates = findRelevantUnindexedHealthSources(question, entries, 2, true);
+      }
+      if (!options.canReadDriveSources) {
+        candidates = candidates.filter(({ source }) => isLocalSource(source));
+      }
+    }
+  }
   if (candidates.length === 0) return { entries: [...entries], failures: [] };
 
   const preparedEntries = new Map(

@@ -219,4 +219,53 @@ describe('healthAssistantDocumentReader', () => {
       ),
     ).rejects.toThrow();
   });
+
+  it('auto-reads up to 2 unindexed files on personal queries when autoReadMissingEvidence is true and skips if already indexed or general', async () => {
+    downloadDriveFileMock.mockResolvedValue(new Blob(['pdf bytes'], { type: 'application/pdf' }));
+    extractHealthEventWithProgressMock.mockResolvedValue({
+      extracted: {},
+      contentIndexPages: ['Kết luận mô bệnh học: viêm dạ dày mạn tính, không ác tính.'],
+      contentIndexComplete: true,
+      totalPages: 1,
+      processedPages: 1,
+    });
+
+    // General medical knowledge query does NOT trigger auto-read even with autoReadMissingEvidence: true
+    const generalResult = await prepareHealthAssistantProfiles(
+      'Sinh thiết là gì và thường được thực hiện như thế nào?',
+      [{ member, profile: makeProfile() }],
+      { canReadDriveSources: true, autoReadMissingEvidence: true },
+    );
+    expect(downloadDriveFileMock).not.toHaveBeenCalled();
+    expect(generalResult.failures).toEqual([]);
+
+    // Personal query with missing OCR on relevant unindexed attachment auto-reads it
+    const personalAutoResult = await prepareHealthAssistantProfiles(
+      'Kết quả mô bệnh học dạ dày có ung thư không?',
+      [{ member, profile: makeProfile() }],
+      { canReadDriveSources: true, autoReadMissingEvidence: true },
+    );
+    expect(downloadDriveFileMock).toHaveBeenCalledOnce();
+    expect(personalAutoResult.entries[0].profile.sources[0].contentIndexPages).toContain(
+      'Kết luận mô bệnh học: viêm dạ dày mạn tính, không ác tính.',
+    );
+
+    // Once indexed OCR is already present, subsequent calls do NOT re-download
+    vi.clearAllMocks();
+    await prepareHealthAssistantProfiles(
+      'Kết quả mô bệnh học dạ dày có ung thư không?',
+      personalAutoResult.entries,
+      { canReadDriveSources: true, autoReadMissingEvidence: true },
+    );
+    expect(downloadDriveFileMock).not.toHaveBeenCalled();
+
+    // When Drive is unavailable during implicit autoReadMissingEvidence, skip cleanly without failure noise
+    const offlineAutoResult = await prepareHealthAssistantProfiles(
+      'Kết quả mô bệnh học dạ dày có ung thư không?',
+      [{ member, profile: makeProfile() }],
+      { canReadDriveSources: false, autoReadMissingEvidence: true },
+    );
+    expect(downloadDriveFileMock).not.toHaveBeenCalled();
+    expect(offlineAutoResult.failures).toEqual([]);
+  });
 });

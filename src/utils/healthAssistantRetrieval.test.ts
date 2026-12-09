@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { FamilyMember, HealthProfile } from '../types';
 import {
+  SEARCH_INDEX_SCHEMA_VERSION,
   ensureHealthAssistantSearchIndex,
   findRelevantUnindexedHealthSources,
   retrieveAssistantMatchedEvents,
@@ -560,8 +561,32 @@ describe('healthAssistantRetrieval', () => {
       fingerprint: string;
       documents: Array<{ text: string }>;
     };
-    expect(firstIndex.version).toBe(1);
+    expect(firstIndex.version).toBe(SEARCH_INDEX_SCHEMA_VERSION);
     expect(firstIndex.documents.some((document) => document.text.includes('Ferritin'))).toBe(true);
+
+    // Mutating non-clinical fields should NOT change the clinical fingerprint or invalidate disk cache
+    let writeCount = 0;
+    const countingCache = {
+      async get(identity: string) {
+        return persisted.get(identity) ?? null;
+      },
+      async set(identity: string, value: string) {
+        writeCount += 1;
+        persisted.set(identity, value);
+      },
+      clearMemory() {},
+    };
+    const nonClinicalMutatedProfile: HealthProfile = {
+      ...entry.profile,
+      medicationLogs: { '2026-12-03': { med1: { taken: true, updatedAt: '2026-12-03T08:00:00.000Z' } } },
+      updatedAt: '2026-12-03T09:00:00.000Z',
+      deletedEvents: [{ id: 'deleted-1', deletedAt: '2026-12-03T09:00:00.000Z', secretNote: 'nội dung đã xóa' } as never],
+    };
+    await ensureHealthAssistantSearchIndex([{ member: entry.member, profile: nonClinicalMutatedProfile }], countingCache);
+    expect(writeCount).toBe(0);
+    expect(
+      retrieveHealthAssistantEvidence('nội dung đã xóa', [{ member: entry.member, profile: nonClinicalMutatedProfile }]),
+    ).toEqual([]);
 
     const updatedProfile: HealthProfile = {
       ...entry.profile,
@@ -594,5 +619,142 @@ describe('healthAssistantRetrieval', () => {
       retrieveHealthAssistantEvidence('chu kỳ kinh nguyệt', [reloadedEntry])
         .some((item) => item.excerpt.includes('chu kỳ kinh nguyệt')),
     ).toBe(true);
+  });
+
+  it('indexes grouped clinical chunks, Vietnamese date formats, and medical synonyms cleanly', () => {
+    const entry = makeProfile('member-clinical', 'Nguyễn Văn An');
+    entry.profile.timeline = [
+      {
+        id: 'evt-liver',
+        sourceFileId: 'liver-pdf',
+        sourceFileName: 'xet-nghiem-290825.pdf',
+        type: 'test_result',
+        title: 'Xét nghiệm sinh hóa máu',
+        date: '2025-08-29',
+        diagnoses: ['Rối loạn lipid máu'],
+        medications: [
+          {
+            name: 'Metformin',
+            dosage: '500mg',
+            frequency: '2 lần/ngày',
+            timing: 'sau ăn',
+          },
+        ],
+        metrics: [
+          { name: 'ALT', value: 68, unit: 'U/L', refRange: '< 40', status: 'warning_high' },
+          { name: 'HbA1c', value: 6.9, unit: '%', refRange: '4.0-5.6', status: 'warning_high' },
+          { name: 'Triglyceride', value: 3.1, unit: 'mmol/L', status: 'warning_high' },
+        ],
+        recordedAt: '2025-08-29T08:00:00.000Z',
+      },
+      {
+        id: 'evt-other',
+        sourceFileId: 'other-pdf',
+        sourceFileName: 'kham-gan.pdf',
+        type: 'medical_report',
+        title: 'Khám sàng lọc',
+        date: '2024-01-10',
+        diagnoses: [],
+        medications: [],
+        metrics: [],
+        notes: 'Siêu âm gan thô nhẹ.',
+        recordedAt: '2024-01-10T08:00:00.000Z',
+      },
+    ];
+
+    // Grouped metric and medication excerpts retain full value/unit/dosage context
+    const altEvidence = retrieveHealthAssistantEvidence('Chỉ số ALT', [entry]);
+    expect(altEvidence.some((item) => item.excerpt.includes('ALT: 68 U/L'))).toBe(true);
+
+    const medEvidence = retrieveHealthAssistantEvidence('Thuốc Metformin', [entry]);
+    expect(medEvidence.some((item) => item.excerpt.includes('Metformin: liều 500mg'))).toBe(true);
+
+    // Multi-format Vietnamese date matching (29/08/2025 matches ISO 2025-08-29)
+    const dateEvidence = retrieveHealthAssistantEvidence('Xét nghiệm ngày 29/08/2025', [entry]);
+    expect(dateEvidence.some((item) => item.date === '2025-08-29')).toBe(true);
+
+    // Medical synonym matching
+    const liverEvidence = retrieveHealthAssistantEvidence('Men gan thế nào?', [entry]);
+    expect(liverEvidence.some((item) => item.excerpt.includes('ALT: 68 U/L'))).toBe(true);
+
+    const diabetesEvidence = retrieveHealthAssistantEvidence('Tiểu đường ra sao?', [entry]);
+    expect(diabetesEvidence.some((item) => item.excerpt.includes('HbA1c: 6.9 %'))).toBe(true);
+
+    const lipidEvidence = retrieveHealthAssistantEvidence('Mỡ máu cao không?', [entry]);
+    expect(lipidEvidence.some((item) => item.excerpt.includes('Triglyceride: 3.1 mmol/L'))).toBe(true);
+
+    // Word-boundary protection for short 2-char token ("ăn" should not false-match "gan")
+    const shortTokenOnly = retrieveHealthAssistantEvidence('chế độ ăn', [entry]);
+    expect(shortTokenOnly.some((item) => item.excerpt.includes('Siêu âm gan'))).toBe(false);
+  });
+
+  it('deduplicates OCR pages once per unique driveFileId across multiple linked events', async () => {
+    const entry = makeProfile('member-dedup', 'Vũ Thị Tú Anh');
+    entry.profile.timeline = [
+      {
+        id: 'evt-1',
+        sourceFileId: 'shared-pdf',
+        sourceFileName: 'ho-so-chung.pdf',
+        type: 'test_result',
+        title: 'Khám nội lần 1',
+        date: '2026-10-01',
+        diagnoses: [],
+        medications: [],
+        metrics: [],
+        recordedAt: '2026-10-01T08:00:00.000Z',
+      },
+      {
+        id: 'evt-2',
+        sourceFileId: 'shared-pdf',
+        sourceFileName: 'ho-so-chung.pdf',
+        type: 'prescription',
+        title: 'Khám nội lần 2',
+        date: '2026-10-02',
+        diagnoses: [],
+        medications: [],
+        metrics: [],
+        recordedAt: '2026-10-02T08:00:00.000Z',
+      },
+    ];
+    entry.profile.sources = [
+      {
+        driveFileId: 'shared-pdf',
+        fileName: 'ho-so-chung.pdf',
+        mimeType: 'application/pdf',
+        uploadedAt: '2026-10-01T08:00:00.000Z',
+        status: 'processed',
+        contentIndexPages: ['Kết quả định lượng Vitamin B12 đạt mức bình thường.'],
+        contentIndexComplete: true,
+      },
+      {
+        driveFileId: 'shared-pdf',
+        fileName: 'ho-so-chung.pdf',
+        mimeType: 'application/pdf',
+        uploadedAt: '2026-10-01T08:00:00.000Z',
+        status: 'processed',
+        contentIndexPages: ['Kết quả định lượng Vitamin B12 đạt mức bình thường.'],
+        contentIndexComplete: true,
+      },
+    ];
+
+    const persisted = new Map<string, string>();
+    const cache = {
+      async get(identity: string) {
+        return persisted.get(identity) ?? null;
+      },
+      async set(identity: string, value: string) {
+        persisted.set(identity, value);
+      },
+      clearMemory() {},
+    };
+
+    await ensureHealthAssistantSearchIndex([entry], cache);
+    const saved = JSON.parse(persisted.get(entry.member.id) || '{}') as {
+      documents: Array<{ sourceType: string; text: string }>;
+    };
+    const ocrMatches = saved.documents.filter(
+      (doc) => doc.sourceType === 'document' && doc.text.includes('Vitamin B12'),
+    );
+    expect(ocrMatches).toHaveLength(1);
   });
 });

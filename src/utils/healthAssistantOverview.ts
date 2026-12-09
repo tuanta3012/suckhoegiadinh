@@ -200,6 +200,74 @@ function getAnalysisContext(profile: HealthProfile) {
   };
 }
 
+function getDocumentCatalog(profile: HealthProfile) {
+  const seen = new Set<string>();
+  const items: Array<{
+    fileName: string;
+    date?: string;
+    status: HealthProfile['sources'][number]['status'];
+    ocrIndexed: boolean;
+    pageCount?: number;
+    linkedEvents?: string[];
+  }> = [];
+
+  const sortedSources = [...(profile.sources || [])].sort((a, b) =>
+    (b.digitizedAt || b.uploadedAt || '').localeCompare(a.digitizedAt || a.uploadedAt || ''),
+  );
+
+  for (const source of sortedSources) {
+    if (source.driveFileId && seen.has(source.driveFileId)) continue;
+    if (source.driveFileId) seen.add(source.driveFileId);
+    const linkedEvents = (profile.timeline || [])
+      .filter(
+        (event) =>
+          event.sourceFileId === source.driveFileId ||
+          event.additionalSources?.some((item) => item.driveFileId === source.driveFileId) ||
+          source.sourceContributions?.some((contribution) => contribution.mergedIntoEventId === event.id),
+      )
+      .map((event) => event.title)
+      .filter(Boolean)
+      .slice(0, 3);
+    const dateRaw = source.digitizedAt || source.uploadedAt;
+    items.push({
+      fileName: (source.fileName || 'Tài liệu y tế').slice(0, 120),
+      ...(dateRaw ? { date: dateRaw.slice(0, 10) } : {}),
+      status: source.status,
+      ocrIndexed: Boolean(source.contentIndexComplete && source.contentIndexPages?.length),
+      ...(source.totalPages ? { pageCount: source.totalPages } : {}),
+      ...(linkedEvents.length > 0 ? { linkedEvents: linkedEvents.map((title) => title.slice(0, 80)) } : {}),
+    });
+    if (items.length >= 40) break;
+  }
+
+  return {
+    totalDocuments: (profile.sources || []).length,
+    items,
+  };
+}
+
+function getTimelineCatalog(profile: HealthProfile) {
+  const sorted = [...(profile.timeline || [])].sort((a, b) =>
+    (b.documentIssuedDate || b.date || b.recordedAt || '').localeCompare(
+      a.documentIssuedDate || a.date || a.recordedAt || '',
+    ),
+  );
+
+  return {
+    totalEvents: sorted.length,
+    items: sorted.slice(0, 40).map((event) => ({
+      date: (event.documentIssuedDate || event.date || '').slice(0, 20),
+      type: event.type,
+      title: (event.title || 'Sự kiện y tế').slice(0, 100),
+      ...(event.facility ? { facility: event.facility.slice(0, 80) } : {}),
+      ...(event.diagnoses?.length
+        ? { diagnoses: event.diagnoses.slice(0, 2).map((diagnosis) => diagnosis.slice(0, 80)) }
+        : {}),
+      ...(event.sourceFileName ? { fileName: event.sourceFileName.slice(0, 100) } : {}),
+    })),
+  };
+}
+
 export function buildAssistantOverviewContext(profile: HealthProfile) {
   const todayIso = formatToIsoDate(new Date());
 
@@ -210,5 +278,7 @@ export function buildAssistantOverviewContext(profile: HealthProfile) {
     menstrualCycle: getCycleContext(profile, todayIso),
     healthMetricCharts: getMetricContext(profile),
     previousAiAssessment: getAnalysisContext(profile),
+    documentCatalog: getDocumentCatalog(profile),
+    timelineCatalog: getTimelineCatalog(profile),
   };
 }

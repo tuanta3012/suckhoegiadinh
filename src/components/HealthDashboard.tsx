@@ -9853,6 +9853,7 @@ export function HealthDashboard({
         ],
         {
           canReadDriveSources: driveAuthorized && isOnline,
+          autoReadMissingEvidence: true,
           localSourceOwnerKey: offlineOwnerKey || 'apk-local-device',
           signal: chatAbortController.signal,
           onProgress: ({ memberName, fileName, current, total }) => {
@@ -10212,6 +10213,7 @@ export function HealthDashboard({
                   [{ member: requestedMember, profile: targetProfile }],
                   {
                     canReadDriveSources: false,
+                    autoReadMissingEvidence: false,
                     localSourceOwnerKey: offlineOwnerKey || 'apk-local-device',
                     onProgress: ({ memberName, fileName, current, total }) => {
                       if (!isCurrentVoiceSession()) return;
