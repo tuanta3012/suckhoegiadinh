@@ -12,6 +12,7 @@ import {
 } from './geminiUnifiedExecutor';
 import { getFirebaseIdToken } from './googleDriveService';
 import type { HealthAssistantCitation } from './healthAssistantContext';
+import { aiTraceStore } from './aiTraceLogger';
 import {
   buildHealthVoiceSystemInstruction,
   DEFAULT_GEMINI_LIVE_VOICE_NAME,
@@ -171,10 +172,94 @@ registerProcessor('gemini-pcm-capture-processor', GeminiPcmCaptureProcessor);
 `;
 
 export async function startLiveVoiceSession(
-  callbacks: LiveVoiceSessionCallbacks,
+  initialCallbacks: LiveVoiceSessionCallbacks,
 ): Promise<LiveVoiceSessionController> {
+  const voiceTrace = aiTraceStore.startTrace({
+    category: 'voice',
+    operation: 'live-voice-session',
+    memberName: initialCallbacks.context.memberName,
+    requestedModel: GEMINI_LIVE_VOICE_MODEL,
+    inputDetails: {
+      voiceName: initialCallbacks.context.voiceName || DEFAULT_GEMINI_LIVE_VOICE_NAME,
+      audioInputSampleRate: INPUT_TARGET_SAMPLE_RATE,
+    },
+  });
+
+  let turnIndex = 1;
+  let currentTurnUserInput = '';
+  let currentTurnAiOutput = '';
+  let currentTurnStartTime = 0;
+  let currentTurnCitations: HealthAssistantCitation[] = [];
+  let transportMode: VoiceTransportMode = 'proxy';
+
+  const flushCurrentTurn = () => {
+    if (currentTurnUserInput || currentTurnAiOutput) {
+      voiceTrace.recordVoiceTurn({
+        turnId: `turn_${turnIndex++}`,
+        userTranscript: currentTurnUserInput || undefined,
+        assistantTranscript: currentTurnAiOutput || undefined,
+        latencyMs: currentTurnStartTime ? Date.now() - currentTurnStartTime : undefined,
+        timestamp: new Date().toISOString(),
+        citations: currentTurnCitations.length > 0 ? [...currentTurnCitations] : undefined,
+      });
+      currentTurnUserInput = '';
+      currentTurnAiOutput = '';
+      currentTurnStartTime = 0;
+      currentTurnCitations = [];
+    }
+  };
+
+  const callbacks: LiveVoiceSessionCallbacks = {
+    ...initialCallbacks,
+    onTransportResolved: (mode) => {
+      transportMode = mode;
+      voiceTrace.addMilestone('transport_resolved', { mode });
+      initialCallbacks.onTransportResolved?.(mode);
+    },
+    onInputTranscript: (text) => {
+      if (!currentTurnStartTime) currentTurnStartTime = Date.now();
+      currentTurnUserInput = (currentTurnUserInput ? `${currentTurnUserInput} ${text}` : text).trim();
+      initialCallbacks.onInputTranscript(text);
+    },
+    onOutputTranscript: (text) => {
+      currentTurnAiOutput = (currentTurnAiOutput ? `${currentTurnAiOutput} ${text}` : text).trim();
+      initialCallbacks.onOutputTranscript(text);
+    },
+    onCitations: (citations) => {
+      currentTurnCitations.push(...citations);
+      initialCallbacks.onCitations(citations);
+    },
+    onTurnComplete: () => {
+      flushCurrentTurn();
+      initialCallbacks.onTurnComplete();
+    },
+    onLookupFamilyDetails: async (args) => {
+      voiceTrace.addMilestone('tool_lookup_family', { args });
+      return await initialCallbacks.onLookupFamilyDetails(args);
+    },
+    onError: (message) => {
+      voiceTrace.fail(message);
+      initialCallbacks.onError(message);
+    },
+    onClosed: () => {
+      flushCurrentTurn();
+      voiceTrace.complete(
+        {
+          voiceTurnsCount: voiceTrace.getTrace().voiceTurns?.length || 0,
+        },
+        {
+          resolvedModel: GEMINI_LIVE_VOICE_MODEL,
+          transportMode: transportMode === 'proxy' ? 'gateway_ws' : 'direct_sdk',
+        },
+      );
+      initialCallbacks.onClosed();
+    },
+  };
+
   if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-    throw new Error('Thiết bị hoặc trình duyệt này chưa hỗ trợ thu âm micro trực tiếp.');
+    const error = new Error('Thiết bị hoặc trình duyệt này chưa hỗ trợ thu âm micro trực tiếp.');
+    voiceTrace.fail(error);
+    throw error;
   }
 
   callbacks.onStateChange('connecting');
@@ -195,18 +280,26 @@ export async function startLiveVoiceSession(
     void keysPromise.catch(() => {});
     const msg = err instanceof Error ? err.message : String(err);
     if (/notallowed|permission|denied/i.test(msg)) {
-      throw new Error('Ứng dụng chưa được cấp quyền Micro. Vui lòng bật quyền Micro cho ứng dụng trong cài đặt và thử lại.');
+      const error = new Error('Ứng dụng chưa được cấp quyền Micro. Vui lòng bật quyền Micro cho ứng dụng trong cài đặt và thử lại.');
+      voiceTrace.fail(error);
+      throw error;
     }
     if (/notfound|devicenotfound/i.test(msg)) {
-      throw new Error('Không tìm thấy micro khả dụng trên thiết bị này.');
+      const error = new Error('Không tìm thấy micro khả dụng trên thiết bị này.');
+      voiceTrace.fail(error);
+      throw error;
     }
-    throw new Error('Không thể khởi động micro cho cuộc gọi thoại.');
+    const error = new Error('Không thể khởi động micro cho cuộc gọi thoại.');
+    voiceTrace.fail(error);
+    throw error;
   }
 
   const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
   if (!AudioCtx) {
     mediaStream.getTracks().forEach((t) => t.stop());
-    throw new Error('Thiết bị không hỗ trợ xử lý âm thanh Web Audio.');
+    const error = new Error('Thiết bị không hỗ trợ xử lý âm thanh Web Audio.');
+    voiceTrace.fail(error);
+    throw error;
   }
 
   const inputAudioCtx = new AudioCtx({ sampleRate: INPUT_TARGET_SAMPLE_RATE });
@@ -223,7 +316,7 @@ export async function startLiveVoiceSession(
   let isAiSpeaking = false;
   let nextStartTime = 0;
   const activeOutputSources = new Set<AudioBufferSourceNode>();
-  let transportMode: VoiceTransportMode = 'proxy';
+  transportMode = 'proxy';
   let ws: WebSocket | null = null;
   let directSession: Awaited<ReturnType<GoogleGenAI['live']['connect']>> | null = null;
   let captureWorkletNode: AudioWorkletNode | null = null;

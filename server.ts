@@ -48,6 +48,7 @@ import {
 } from './src/utils/pdfPageBatches.ts';
 import { cleanExtractedJson } from './src/utils/healthDocumentExtraction.ts';
 import { digitizationLogger } from './src/utils/digitizationLogger.ts';
+import { aiTraceStore } from './src/utils/aiTraceLogger.ts';
 import { redactPublicServerLogs } from './src/utils/publicServerLogs.ts';
 import { parseRobustJson } from './src/utils/healthRecordService.ts';
 import {
@@ -424,7 +425,11 @@ async function startServer() {
   });
 
   app.get('/api/gemini/digitization-logs', (_req: Request, res: Response) => {
-    res.json({ success: true, logs: redactPublicServerLogs(digitizationLogger.getLogs()) });
+    res.json({
+      success: true,
+      logs: redactPublicServerLogs(digitizationLogger.getLogs()),
+      traces: aiTraceStore.getRecentTraces(),
+    });
   });
 
   app.use(express.json({ limit: '44mb' }));

@@ -2,6 +2,7 @@
 import { Capacitor } from '@capacitor/core';
 import { Directory, Encoding, Filesystem } from '@capacitor/filesystem';
 import { Share } from '@capacitor/share';
+import { aiTraceStore, type AiTraceRecord } from './aiTraceLogger';
 
 export interface DigitizationLogEntry {
   timestamp: string;
@@ -166,6 +167,7 @@ class DigitizationLogger {
   async exportLogsAsFile(
     customLogs?: DigitizationLogEntry[],
     extraMetadata?: Record<string, unknown>,
+    serverTraces?: AiTraceRecord[],
   ): Promise<boolean> {
     try {
       // Kết hợp cả Client logs và Server logs theo trình tự thời gian
@@ -201,6 +203,17 @@ class DigitizationLogger {
               },
             ];
 
+      // Hợp nhất và lọc các trace AI có cấu trúc trong vòng 1 giờ
+      const clientTraces = aiTraceStore.getRecentTraces(now);
+      const validServerTraces = Array.isArray(serverTraces)
+        ? serverTraces.filter((t) => t && typeof t === 'object' && t.startedAt)
+        : [];
+      const mergedTraces = [...clientTraces, ...validServerTraces].sort(
+        (a, b) => new Date(a.startedAt).getTime() - new Date(b.startedAt).getTime(),
+      );
+
+      const performanceSummary = aiTraceStore.computePerformanceSummary(now);
+
       const exportPayload = {
         title: 'Báo cáo Hoạt động Số hóa & Phân tích AI - Sức Khỏe Gia Đình',
         exportedAt: new Date().toISOString(),
@@ -211,6 +224,7 @@ class DigitizationLogger {
           userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : 'unknown',
           ...(extraMetadata ? (sanitizeLogValue(extraMetadata) as Record<string, unknown>) : {}),
         },
+        performanceSummary,
         statistics: {
           totalEntries: finalLogs.length,
           clientEntries: finalLogs.filter((l) => l.source === 'client').length,
@@ -218,7 +232,9 @@ class DigitizationLogger {
           errorCount: finalLogs.filter((l) => l.level === 'error').length,
           warnCount: finalLogs.filter((l) => l.level === 'warn').length,
           infoCount: finalLogs.filter((l) => l.level === 'info').length,
+          totalAiTraces: mergedTraces.length,
         },
+        aiTraces: mergedTraces,
         logs: finalLogs,
       };
 
@@ -243,14 +259,17 @@ class DigitizationLogger {
         return true;
       }
 
+      if (typeof document === 'undefined') {
+        return true;
+      }
+
       const url = URL.createObjectURL(new Blob([jsonString], { type: 'application/json;charset=utf-8;' }));
       const link = document.createElement('a');
       link.href = url;
       link.download = fileName;
       document.body.appendChild(link);
       link.click();
-      link.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
       return true;
     } catch (e) {
       console.error('[DigitizationLogger] Failed to export logs:', e);
@@ -278,3 +297,4 @@ class DigitizationLogger {
 }
 
 export const digitizationLogger = new DigitizationLogger();
+export { aiTraceStore, type AiTraceRecord } from './aiTraceLogger';

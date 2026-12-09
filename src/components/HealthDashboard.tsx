@@ -10956,6 +10956,7 @@ export function HealthDashboard({
                       setShowSettingsDropdown(false);
                       try {
                         let serverLogs: DigitizationLogEntry[] | undefined;
+                        let serverTraces: any[] | undefined;
                         let serverLogsFetchError: string | undefined;
                         let backendLogsUrl = '';
                         try {
@@ -10968,6 +10969,9 @@ export function HealthDashboard({
                               const payload = await res.json();
                               if (Array.isArray(payload?.logs)) {
                                 serverLogs = payload.logs as DigitizationLogEntry[];
+                              }
+                              if (Array.isArray(payload?.traces)) {
+                                serverTraces = payload.traces;
                               }
                             } else {
                               serverLogsFetchError = `HTTP ${res.status}`;
@@ -10986,8 +10990,9 @@ export function HealthDashboard({
                           configuredGeminiKeyCount: getSharedGeminiKeys().length,
                           backendLogsUrl: backendLogsUrl || undefined,
                           serverLogsCount: serverLogs?.length ?? 0,
+                          serverTracesCount: serverTraces?.length ?? 0,
                           serverLogsFetchError,
-                        });
+                        }, serverTraces);
                         if (success) {
                           showToast('Đã xuất file log trên thiết bị thành công.', 'success');
                         } else {

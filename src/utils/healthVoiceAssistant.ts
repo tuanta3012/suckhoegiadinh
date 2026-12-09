@@ -137,6 +137,7 @@ export interface VoiceSessionContextPayload {
   history: HealthAssistantHistoryMessage[];
   familyContexts: AssistantFamilyMemberPromptContext[];
   detailLevel: AssistantDetailLevel;
+  voiceName?: string;
 }
 
 export const HEALTH_VOICE_TOOL_DECLARATIONS: FunctionDeclaration[] = [
