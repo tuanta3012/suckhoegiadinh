@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { FamilyMember, HealthProfile } from '../types';
 import {
+  ensureHealthAssistantSearchIndex,
   findRelevantUnindexedHealthSources,
   retrieveAssistantMatchedEvents,
   retrieveHealthAssistantEvidence,
@@ -526,5 +527,72 @@ describe('healthAssistantRetrieval', () => {
       medications: [expect.objectContaining({ name: 'Levothyroxine' })],
       advice: 'Tái khám sau 6 tháng',
     });
+  });
+
+  it('restores a persisted index and rebuilds it when the source profile changes', async () => {
+    const entry = makeProfile('member-cache', 'Vũ Thị Tú Anh');
+    entry.profile.timeline = [{
+      id: 'event-cache',
+      sourceFileId: 'cache-source',
+      sourceFileName: 'ferritin.pdf',
+      type: 'test_result',
+      title: 'Kết quả Ferritin',
+      date: '2026-11-27',
+      diagnoses: [],
+      medications: [],
+      metrics: [{ name: 'Ferritin', value: 8, unit: 'ng/mL', status: 'warning_low' as const }],
+      recordedAt: '2026-11-27T08:00:00.000Z',
+    }];
+    const persisted = new Map<string, string>();
+    const cache = {
+      async get(identity: string) {
+        return persisted.get(identity) ?? null;
+      },
+      async set(identity: string, value: string) {
+        persisted.set(identity, value);
+      },
+      clearMemory() {},
+    };
+
+    await ensureHealthAssistantSearchIndex([entry], cache);
+    const firstIndex = JSON.parse(persisted.get(entry.member.id) || '{}') as {
+      version: number;
+      fingerprint: string;
+      documents: Array<{ text: string }>;
+    };
+    expect(firstIndex.version).toBe(1);
+    expect(firstIndex.documents.some((document) => document.text.includes('Ferritin'))).toBe(true);
+
+    const updatedProfile: HealthProfile = {
+      ...entry.profile,
+      timeline: [
+        ...entry.profile.timeline,
+        {
+          ...entry.profile.timeline[0],
+          id: 'event-cycle',
+          sourceFileId: 'cycle-source',
+          sourceFileName: 'chu-ky.pdf',
+          title: 'Theo dõi chu kỳ kinh nguyệt',
+          notes: 'Hồ sơ ghi nhận chu kỳ kinh nguyệt gần nhất.',
+          date: '2026-12-03',
+          recordedAt: '2026-12-03T08:00:00.000Z',
+        },
+      ],
+    };
+    const updatedEntry = { member: entry.member, profile: updatedProfile };
+    await ensureHealthAssistantSearchIndex([updatedEntry], cache);
+    const secondIndex = JSON.parse(persisted.get(entry.member.id) || '{}') as {
+      fingerprint: string;
+      documents: Array<{ text: string }>;
+    };
+    expect(secondIndex.fingerprint).not.toBe(firstIndex.fingerprint);
+    expect(secondIndex.documents.some((document) => document.text.includes('chu kỳ kinh nguyệt'))).toBe(true);
+
+    const reloadedEntry = { member: entry.member, profile: { ...updatedProfile } };
+    await ensureHealthAssistantSearchIndex([reloadedEntry], cache);
+    expect(
+      retrieveHealthAssistantEvidence('chu kỳ kinh nguyệt', [reloadedEntry])
+        .some((item) => item.excerpt.includes('chu kỳ kinh nguyệt')),
+    ).toBe(true);
   });
 });

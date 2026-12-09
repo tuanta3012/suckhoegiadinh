@@ -13,11 +13,15 @@ import {
   type HealthAssistantHistoryMessage,
 } from './healthAssistantContext';
 import { buildCurrentHealthSnapshot } from './healthCurrentSnapshot';
-import { buildAssistantOverviewContext } from './healthAssistantOverview';
+import {
+  buildAssistantMenstrualCycleContext,
+  buildAssistantOverviewContext,
+} from './healthAssistantOverview';
 import { buildDailyMedicationSchedule } from './medicationReminderService';
 import { calculateCycleMetrics, formatToIsoDate } from './menstrualCycleService';
 import { parseFollowUpDate } from './followUpReminders';
 import {
+  ensureHealthAssistantSearchIndex,
   retrieveAssistantMatchedEvents,
   retrieveHealthAssistantEvidence,
   sanitizeHealthAssistantValue,
@@ -258,11 +262,42 @@ function compactVoiceOverview(
     const cycle = overviewRaw.menstrualCycle;
     result.menstrualCycle = {
       ...(typeof cycle.assessment === 'string' ? { assessment: cycle.assessment.slice(0, 80) } : {}),
+      ...(typeof cycle.lastPeriodStart === 'string' ? { lastPeriodStart: cycle.lastPeriodStart } : {}),
+      ...(typeof cycle.nextPredictedPeriod === 'string' ? { nextPredictedPeriod: cycle.nextPredictedPeriod } : {}),
+      ...(typeof cycle.currentCycleDay === 'number' ? { currentCycleDay: cycle.currentCycleDay } : {}),
       ...(typeof cycle.averageCycleLengthDays === 'number'
         ? { averageCycleLengthDays: cycle.averageCycleLengthDays }
         : {}),
+      ...(typeof cycle.averagePeriodLengthDays === 'number'
+        ? { averagePeriodLengthDays: cycle.averagePeriodLengthDays }
+        : {}),
       ...(typeof cycle.regularityStatus === 'string'
         ? { regularityStatus: cycle.regularityStatus.slice(0, 30) }
+        : {}),
+      ...(typeof cycle.averagePeriodLengthBasis === 'string'
+        ? { averagePeriodLengthBasis: cycle.averagePeriodLengthBasis }
+        : {}),
+      ...(Array.isArray(cycle.recentRecordedCycles)
+        ? {
+            recentRecordedCycles: cycle.recentRecordedCycles
+              .slice(-3)
+              .map((item) => {
+                if (!isRecord(item)) return null;
+                return {
+                  ...(typeof item.startDate === 'string' ? { startDate: item.startDate } : {}),
+                  ...(typeof item.endDate === 'string' ? { endDate: item.endDate } : {}),
+                  ...(typeof item.flowLevel === 'string' ? { flowLevel: item.flowLevel } : {}),
+                  ...(Array.isArray(item.symptoms)
+                    ? {
+                        symptoms: item.symptoms
+                          .filter((symptom): symptom is string => typeof symptom === 'string')
+                          .slice(0, 4),
+                      }
+                    : {}),
+                };
+              })
+              .filter(Boolean),
+          }
         : {}),
     };
   }
@@ -331,17 +366,12 @@ function buildCompactVoiceOverviewFromProfile(
   const cycles = profile.cycles || [];
   if (cycles.length > 0) {
     const metrics = calculateCycleMetrics(cycles, profile.cycleSettings, todayIso);
-    result.menstrualCycle = {
-      ...(metrics.healthAssessmentLabel
-        ? { assessment: metrics.healthAssessmentLabel.slice(0, 80) }
-        : {}),
-      ...(typeof metrics.averageCycleLength === 'number'
-        ? { averageCycleLengthDays: metrics.averageCycleLength }
-        : {}),
-      ...(metrics.regularityStatus
-        ? { regularityStatus: String(metrics.regularityStatus).slice(0, 30) }
-        : {}),
-    };
+    result.menstrualCycle =
+      buildAssistantMenstrualCycleContext(profile, summaryOnly ? 3 : 6) || {
+        assessment: metrics.healthAssessmentLabel,
+        averageCycleLengthDays: metrics.averageCycleLength,
+        regularityStatus: metrics.regularityStatus,
+      };
   }
 
   return Object.keys(result).length > 0 ? result : undefined;
@@ -372,10 +402,39 @@ export function compactVoiceProfile(
         ? buildCompactVoiceOverviewFromProfile(profile, summaryOnly)
         : undefined;
   const overviewSummary = buildOverviewSummary(Boolean(options.summaryOnly));
+  const menstrualCycleContext = isRecord(profileRecord.menstrualCycleContext)
+    ? profileRecord.menstrualCycleContext
+    : isHealthProfile(profile)
+      ? buildAssistantMenstrualCycleContext(profile, 6)
+      : undefined;
+  const compactMenstrualCycleContext = menstrualCycleContext
+    ? {
+        ...Object.fromEntries(
+          [
+            'asOfDate',
+            'assessment',
+            'lastPeriodStart',
+            'nextPredictedPeriod',
+            'currentCycleDay',
+            'averageCycleLengthDays',
+            'averagePeriodLengthDays',
+            'averagePeriodLengthBasis',
+            'regularityStatus',
+            'isInPeriodToday',
+            'isOverdue',
+            'recordedCycleCount',
+          ].flatMap((key) => key in menstrualCycleContext ? [[key, menstrualCycleContext[key]]] : []),
+        ),
+        ...(Array.isArray(menstrualCycleContext.recentRecordedCycles)
+          ? { recentRecordedCycles: menstrualCycleContext.recentRecordedCycles.slice(-3) }
+          : {}),
+      }
+    : undefined;
 
   if (!options.summaryOnly) {
     const fullPayload = {
       currentHealthSnapshot: snapshot,
+      ...(compactMenstrualCycleContext ? { menstrualCycleContext: compactMenstrualCycleContext } : {}),
       ...(overviewSummary ? { voiceOverview: overviewSummary } : {}),
     };
     if (JSON.stringify(fullPayload).length <= 4_000) {
@@ -384,6 +443,7 @@ export function compactVoiceProfile(
     const slimOverview = buildOverviewSummary(true);
     const slimPayload = {
       currentHealthSnapshot: snapshot,
+      ...(compactMenstrualCycleContext ? { menstrualCycleContext: compactMenstrualCycleContext } : {}),
       ...(slimOverview ? { voiceOverview: slimOverview } : {}),
     };
     return JSON.stringify(slimPayload).length <= 4_000
@@ -403,6 +463,7 @@ export function compactVoiceProfile(
   }
   const compactResult = {
     currentHealthSnapshot: compactSnapshot,
+    ...(compactMenstrualCycleContext ? { menstrualCycleContext: compactMenstrualCycleContext } : {}),
     ...(overviewSummary ? { voiceOverview: overviewSummary } : {}),
   };
   return JSON.stringify(compactResult).length <= 4_000
@@ -502,14 +563,14 @@ export function mergeVoiceTranscriptFragment(current: string, incoming: string):
   return `${current}${needsSpace ? ' ' : ''}${next}`;
 }
 
-export function executeFamilyHealthLookup(params: {
+export async function executeFamilyHealthLookup(params: {
   members: readonly FamilyMember[];
   profiles: Record<string, HealthProfile>;
   selectedMemberId?: string | null;
   memberQuery?: string;
   topic?: string;
   mode?: 'voice' | 'chat';
-}): Record<string, unknown> {
+}): Promise<Record<string, unknown>> {
   const { members, profiles, selectedMemberId, memberQuery, topic, mode = 'voice' } = params;
   if (!members || members.length === 0) {
     return { found: false, reason: 'Chưa có danh sách thành viên gia đình.' };
@@ -556,6 +617,11 @@ export function executeFamilyHealthLookup(params: {
   const timeline = [...(profile.timeline || [])].sort((a, b) =>
     new Date(a.date || a.recordedAt).getTime() - new Date(b.date || b.recordedAt).getTime(),
   );
+  const normalizedTopic = normalizeVietnamese(topic || '');
+  await ensureHealthAssistantSearchIndex([{ member: targetMember, profile }]);
+  const isMenstrualTopic =
+    /\b(kinh nguyet|chu ky|hanh kinh|rong kinh|rong huyet|rung trung|tre kinh|cham kinh|menstrual|ovulation|period)\b/.test(normalizedTopic) ||
+    (/\bky\b/.test(normalizedTopic) && /\b(bat dau|gan nhat|den ngay|ngay dau)\b/.test(normalizedTopic));
   const entry = { member: targetMember, profile };
   const relevantEvents = retrieveAssistantMatchedEvents(topic || '', [entry], mode);
   const evidence = retrieveHealthAssistantEvidence(
@@ -570,6 +636,14 @@ export function executeFamilyHealthLookup(params: {
     memberName: targetMember.name,
     role: targetMember.role,
     currentHealthSnapshot: buildCurrentHealthSnapshot(targetMember, profile),
+    ...(isMenstrualTopic && profile.cycles?.length
+      ? {
+          menstrualCycleContext: buildAssistantMenstrualCycleContext(
+            profile,
+            mode === 'voice' ? 6 : 24,
+          ),
+        }
+      : {}),
     ...(mode === 'chat'
       ? {
           assistantOverview: sanitizeHealthAssistantValue(buildAssistantOverviewContext(profile)),

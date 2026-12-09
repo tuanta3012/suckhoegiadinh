@@ -207,6 +207,7 @@ import {
   findReferencedFamilyMembers,
   type HealthAssistantCitation,
 } from '../utils/healthAssistantContext';
+import { ensureHealthAssistantSearchIndex } from '../utils/healthAssistantRetrieval';
 import {
   startLiveVoiceSession,
   type LiveVoiceSessionController,
@@ -4093,6 +4094,23 @@ export function HealthDashboard({
   });
   const members = prioritizeMemberForEmail(workspace?.family.members || [], userEmail);
   membersRef.current = members;
+  useEffect(() => {
+    const entries = members
+      .map((member) => {
+        const profile = profiles[member.id];
+        return profile ? { member, profile } : undefined;
+      })
+      .filter((entry): entry is NonNullable<typeof entry> => Boolean(entry));
+    if (entries.length === 0) return;
+    void ensureHealthAssistantSearchIndex(entries).catch((error: unknown) => {
+      digitizationLogger.log(
+        'warn',
+        'health_assistant_index_preload_error',
+        'Không thể nạp trước chỉ mục hồ sơ; trợ lý sẽ dựng chỉ mục khi cần tra cứu.',
+        { error: error instanceof Error ? error.message : String(error) },
+      );
+    });
+  }, [profiles, workspace?.family.members, userEmail]);
   const realMembers = useMemo(() => excludeOcrBufferMembers(members), [members]);
   const visibleMembers = realMembers;
   const duplicateMemberPairs = useMemo<DuplicateMemberPair[]>(
@@ -10233,7 +10251,7 @@ export function HealthDashboard({
                 return merged;
               });
             }
-            const lookup = executeFamilyHealthLookup({
+            const lookup = await executeFamilyHealthLookup({
               members: familyMembers,
               profiles: preparedProfiles,
               selectedMemberId: selectedMemberIdRef.current,

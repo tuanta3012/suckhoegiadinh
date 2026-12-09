@@ -1,5 +1,5 @@
 import { Capacitor } from '@capacitor/core';
-import { buildApiUrl, hasConfiguredBackendUrl } from './apiConfig';
+import { buildApiUrl } from './apiConfig';
 import { readApiJson } from './apiResponse';
 import { clearSharedGeminiRequestContext } from './geminiRequestContext';
 import { testGeminiApiKeyDirect } from './geminiUnifiedExecutor';
@@ -106,7 +106,7 @@ async function runDirectGeminiKeyTest(
 
 export async function resetServerGeminiScheduler(): Promise<void> {
   clearSharedGeminiRequestContext();
-  if (isNativeApkRuntime() && !hasConfiguredBackendUrl()) {
+  if (isNativeApkRuntime()) {
     return;
   }
   try {
@@ -121,8 +121,7 @@ export async function resetServerGeminiScheduler(): Promise<void> {
 }
 
 /**
- * Kiểm tra tính hợp lệ của API Key qua Express server proxy (/api/gemini/test-key),
- * và tự động chạy trực tiếp trên thiết bị nếu không có backend Express (APK hoặc static hosting).
+ * Validate keys through the Web proxy or the Gemini SDK directly on native APK.
  */
 export async function testGeminiApiKey(key: string): Promise<{ valid: boolean; workingModel?: string; quotaExhausted?: boolean }> {
   const cleanKey = key.trim();
@@ -130,7 +129,7 @@ export async function testGeminiApiKey(key: string): Promise<{ valid: boolean; w
     throw new Error('API key không được để trống.');
   }
 
-  if (isNativeApkRuntime() && !hasConfiguredBackendUrl()) {
+  if (isNativeApkRuntime()) {
     return await runDirectGeminiKeyTest(cleanKey);
   }
 

@@ -150,9 +150,9 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
     expect(generateContentStreamMock).not.toHaveBeenCalled();
   });
 
-  it('uses the shared device executor when an APK has no configured backend URL', async () => {
+  it('uses the shared device executor on APK even when a backend URL is configured', async () => {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
-    vi.stubEnv('VITE_BACKEND_URL', '');
+    vi.stubEnv('VITE_BACKEND_URL', 'https://api.example.com');
     vi.stubEnv('VITE_APP_MODE', 'apk');
     vi.mocked(getSharedGeminiKeysForRequest).mockResolvedValue(['AIzaSy-device-key']);
     generateContentMock.mockResolvedValue({ text: 'Câu trả lời từ Gemini trên thiết bị.' });
@@ -163,9 +163,10 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
     expect(result.answer).toBe('Câu trả lời từ Gemini trên thiết bị.');
     expect(globalThis.fetch).not.toHaveBeenCalled();
     expect(generateContentMock).toHaveBeenCalledOnce();
+    expect((generateContentMock.mock.calls[0][1] as { model: string }).model).toBe('gemini-3.5-flash-lite');
   });
 
-  it('falls back to the shared device executor when an APK backend fetch fails', async () => {
+  it('does not attempt a backend request before direct APK chat execution', async () => {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
     vi.stubEnv('VITE_BACKEND_URL', 'https://api.example.com');
     vi.stubEnv('VITE_APP_MODE', 'apk');
@@ -176,13 +177,13 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
     const result = await askHealthAssistant('Lần gần nhất tôi khám ở đâu?', member, profile);
 
     expect(result.answer).toBe('Câu trả lời sau khi chuyển sang Gemini trực tiếp.');
-    expect(globalThis.fetch).toHaveBeenCalledOnce();
+    expect(globalThis.fetch).not.toHaveBeenCalled();
     expect(generateContentMock).toHaveBeenCalledOnce();
   });
 
-  it('streams APK assistant responses directly when the backend URL is missing', async () => {
+  it('streams APK assistant responses directly even when a backend URL is configured', async () => {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
-    vi.stubEnv('VITE_BACKEND_URL', '');
+    vi.stubEnv('VITE_BACKEND_URL', 'https://api.example.com');
     vi.stubEnv('VITE_APP_MODE', 'apk');
     vi.mocked(getSharedGeminiKeysForRequest).mockResolvedValue(['AIzaSy-stream-device-key']);
     generateContentStreamMock.mockImplementation(async () => ({
@@ -204,6 +205,7 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
     expect(chunks.join('')).toBe(result.answer);
     expect(globalThis.fetch).not.toHaveBeenCalled();
     expect(generateContentStreamMock).toHaveBeenCalledOnce();
+    expect((generateContentStreamMock.mock.calls[0][1] as { model: string }).model).toBe('gemini-3.5-flash-lite');
   });
 
   it('sends matching OCR evidence to the assistant chat request', async () => {
@@ -274,7 +276,51 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
     expect(JSON.stringify(requestBody.profile)).toContain('private-source-id');
   });
 
-  it('falls back to the shared device executor when an APK backend returns 404 HTML for streaming', async () => {
+  it('sends structured menstrual-cycle records in the chat profile context', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(false);
+    vi.stubEnv('VITE_APP_MODE', 'web');
+    vi.stubEnv('VITE_BACKEND_URL', 'https://api.example.com');
+    const cycleProfile: HealthProfile = {
+      ...profile,
+      cycles: [
+        {
+          id: 'cycle-older',
+          startDate: '2026-11-08',
+          flowLevel: 'medium',
+          updatedAt: '2026-11-08T08:00:00.000Z',
+        },
+        {
+          id: 'cycle-latest',
+          startDate: '2026-12-03',
+          flowLevel: 'medium',
+          updatedAt: '2026-12-03T08:00:00.000Z',
+        },
+      ],
+      cycleSettings: { defaultCycleLength: 25, defaultPeriodLength: 7 },
+    };
+    globalThis.fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      success: true,
+      answer: 'Kỳ gần nhất được ghi nhận bắt đầu ngày 3/12/2026.',
+      modelUsed: 'gemini-3.5-flash-lite',
+    }), {
+      headers: { 'Content-Type': 'application/json' },
+      status: 200,
+    }));
+
+    await askHealthAssistant('Kỳ kinh gần nhất bắt đầu khi nào?', member, cycleProfile);
+
+    const requestBody = JSON.parse(String(vi.mocked(globalThis.fetch).mock.calls[0][1]?.body));
+    expect(requestBody.profile.menstrualCycleContext).toMatchObject({
+      lastPeriodStart: '2026-12-03',
+      recordedCycleCount: 2,
+      recentRecordedCycles: [
+        { startDate: '2026-11-08', flowLevel: 'medium' },
+        { startDate: '2026-12-03', flowLevel: 'medium' },
+      ],
+    });
+  });
+
+  it('streams directly on APK without probing a configured backend', async () => {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
     vi.stubEnv('VITE_BACKEND_URL', 'https://ais-pre.example.com');
     vi.stubEnv('VITE_APP_MODE', 'apk');
@@ -284,10 +330,7 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
         yield { text: 'Trả lời fallback từ APK khi backend 404.' };
       },
     }));
-    globalThis.fetch = vi.fn().mockResolvedValue(new Response('<!doctype html><html>404</html>', {
-      status: 404,
-      headers: { 'Content-Type': 'text/html' },
-    }));
+    globalThis.fetch = vi.fn();
 
     const chunks: string[] = [];
     const result = await streamHealthAssistant(
@@ -299,11 +342,11 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
 
     expect(result.answer).toBe('Trả lời fallback từ APK khi backend 404.');
     expect(chunks.join('')).toBe(result.answer);
-    expect(globalThis.fetch).toHaveBeenCalledOnce();
+    expect(globalThis.fetch).not.toHaveBeenCalled();
     expect(generateContentStreamMock).toHaveBeenCalledOnce();
   });
 
-  it('falls back to the shared device executor when an APK backend returns 404 HTML for OCR', async () => {
+  it('runs OCR directly on APK without probing a configured backend', async () => {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
     vi.stubEnv('VITE_BACKEND_URL', 'https://ais-pre.example.com');
     vi.stubEnv('VITE_APP_MODE', 'apk');
@@ -318,17 +361,14 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
         metrics: [],
       }),
     });
-    globalThis.fetch = vi.fn().mockResolvedValue(new Response('<!doctype html><html>404</html>', {
-      status: 404,
-      headers: { 'Content-Type': 'text/html' },
-    }));
+    globalThis.fetch = vi.fn();
 
     const file = new File([new Uint8Array([1, 2, 3])], 'don-thuoc.jpg', { type: 'image/jpeg' });
     const result = await extractHealthEventWithProgress(file, member);
 
     expect(result.extracted.title).toBe('Đơn thuốc nội khoa');
     expect(result.extracted.date).toBe('2026-10-12');
-    expect(globalThis.fetch).toHaveBeenCalledOnce();
+    expect(globalThis.fetch).not.toHaveBeenCalled();
     expect(generateContentMock).toHaveBeenCalledOnce();
   });
 
@@ -351,9 +391,9 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
     expect(generateContentStreamMock).not.toHaveBeenCalled();
   });
 
-  it('routes APK chat and its AI-resource keys through the shared backend', async () => {
-    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
-    vi.stubEnv('VITE_APP_MODE', 'apk');
+  it('routes Web chat and AI-resource keys through the shared backend', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(false);
+    vi.stubEnv('VITE_APP_MODE', 'web');
     vi.stubEnv('VITE_BACKEND_URL', 'https://api.example.com');
     vi.mocked(getSharedGeminiKeysForRequest).mockResolvedValue(['AIzaSy-workspace-key']);
     vi.mocked(getFirebaseIdToken).mockResolvedValue('firebase-id-token');
@@ -387,9 +427,9 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
     expect(generateContentMock).not.toHaveBeenCalled();
   });
 
-  it('routes APK assistant streaming through the backend and forwards trusted citations', async () => {
-    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
-    vi.stubEnv('VITE_APP_MODE', 'apk');
+  it('routes Web assistant streaming through the backend and forwards trusted citations', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(false);
+    vi.stubEnv('VITE_APP_MODE', 'web');
     vi.stubEnv('VITE_BACKEND_URL', 'https://api.example.com');
     vi.mocked(getSharedGeminiKeysForRequest).mockResolvedValue(['AIzaSy-stream-key']);
     globalThis.fetch = vi.fn().mockResolvedValue(sseResponse([
@@ -426,9 +466,9 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
     });
   });
 
-  it('routes APK OCR through the backend with the same workspace keys', async () => {
-    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
-    vi.stubEnv('VITE_APP_MODE', 'apk');
+  it('routes Web OCR through the backend with the same workspace keys', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(false);
+    vi.stubEnv('VITE_APP_MODE', 'web');
     vi.stubEnv('VITE_BACKEND_URL', 'https://api.example.com');
     vi.mocked(getSharedGeminiKeysForRequest).mockResolvedValue(['AIzaSy-ocr-key']);
     globalThis.fetch = vi.fn().mockResolvedValue(sseResponse([{
@@ -458,10 +498,10 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
     expect(generateContentMock).not.toHaveBeenCalled();
   });
 
-  it('runs APK OCR directly when the backend URL is missing', async () => {
+  it('runs APK OCR directly even when a backend URL is configured', async () => {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
     vi.stubEnv('VITE_APP_MODE', 'apk');
-    vi.stubEnv('VITE_BACKEND_URL', '');
+    vi.stubEnv('VITE_BACKEND_URL', 'https://api.example.com');
     vi.mocked(getSharedGeminiKeysForRequest).mockResolvedValue(['AIzaSy-ocr-device-key']);
     generateContentMock.mockResolvedValue({
       text: JSON.stringify({
@@ -483,9 +523,9 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
     expect(generateContentMock).toHaveBeenCalledOnce();
   });
 
-  it('forwards OCR cancellation to the backend request', async () => {
-    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
-    vi.stubEnv('VITE_APP_MODE', 'apk');
+  it('forwards OCR cancellation to the Web backend request', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(false);
+    vi.stubEnv('VITE_APP_MODE', 'web');
     vi.stubEnv('VITE_BACKEND_URL', 'https://api.example.com');
     vi.mocked(getSharedGeminiKeysForRequest).mockResolvedValue(['AIzaSy-ocr-key']);
     globalThis.fetch = vi.fn().mockResolvedValue(sseResponse([{
@@ -507,9 +547,9 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
     expect(vi.mocked(globalThis.fetch).mock.calls[0][1]?.signal).toBe(controller.signal);
   });
 
-  it('routes comprehensive analysis to the backend with the selected model', async () => {
-    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
-    vi.stubEnv('VITE_APP_MODE', 'apk');
+  it('routes Web comprehensive analysis to the backend with the selected model', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(false);
+    vi.stubEnv('VITE_APP_MODE', 'web');
     vi.stubEnv('VITE_BACKEND_URL', 'https://api.example.com');
     vi.mocked(getSharedGeminiKeysForRequest).mockResolvedValue(['AIzaSy-analysis-key']);
     globalThis.fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({
@@ -563,27 +603,24 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
     expect(generateContentMock).not.toHaveBeenCalled();
   });
 
-  it('falls back to the shared device executor when a configured APK backend returns 404 HTML', async () => {
+  it('uses the shared device executor for APK chat without attempting the configured backend', async () => {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
     vi.stubEnv('VITE_APP_MODE', 'apk');
     vi.stubEnv('VITE_BACKEND_URL', 'https://api.example.com');
     vi.mocked(getSharedGeminiKeysForRequest).mockResolvedValue(['AIzaSy-device-key']);
     generateContentMock.mockResolvedValue({ text: 'Câu trả lời dự phòng trên APK.' });
-    globalThis.fetch = vi.fn().mockResolvedValue(new Response('<html>Not found</html>', {
-      status: 404,
-      headers: { 'Content-Type': 'text/html' },
-    }));
+    globalThis.fetch = vi.fn();
 
     const result = await askHealthAssistant('Lần gần nhất tôi khám ở đâu?', member, profile);
 
     expect(result.answer).toBe('Câu trả lời dự phòng trên APK.');
-    expect(globalThis.fetch).toHaveBeenCalledOnce();
+    expect(globalThis.fetch).not.toHaveBeenCalled();
     expect(generateContentMock).toHaveBeenCalledOnce();
   });
 
   it('compacts bulky profile sources and aiDeepAnalysis while preserving the entire longitudinal timeline for comprehensive analysis', async () => {
-    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
-    vi.stubEnv('VITE_APP_MODE', 'apk');
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(false);
+    vi.stubEnv('VITE_APP_MODE', 'web');
     vi.stubEnv('VITE_BACKEND_URL', 'https://api.example.com');
     vi.mocked(getSharedGeminiKeysForRequest).mockResolvedValue(['AIzaSy-compact-key']);
     const { prepareDataForDeepDive } = await import('./deepDiveDataPrep');
@@ -868,10 +905,10 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
     )).rejects.toThrow('503 Service Unavailable');
   });
 
-  it('does not fall back to direct OCR when an in-flight request is cancelled', async () => {
-    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+  it('forwards OCR cancellation to the Web backend without a direct fallback', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(false);
     vi.stubEnv('VITE_BACKEND_URL', 'https://api.example.com');
-    vi.stubEnv('VITE_APP_MODE', 'apk');
+    vi.stubEnv('VITE_APP_MODE', 'web');
     const controller = new AbortController();
     globalThis.fetch = vi.fn().mockImplementation(async () => {
       controller.abort();
@@ -1168,12 +1205,14 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
     expect(result.answer).toBe('Kết quả ổn định.');
   });
 
-  it('aborts streamHealthAssistant cleanly when AbortSignal triggers without APK direct fallback', async () => {
+  it('aborts direct APK streaming cleanly when AbortSignal triggers', async () => {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
     vi.stubEnv('VITE_BACKEND_URL', 'https://api.example.com');
     vi.stubEnv('VITE_APP_MODE', 'apk');
     const controller = new AbortController();
-    globalThis.fetch = vi.fn().mockImplementation(async () => {
+    globalThis.fetch = vi.fn();
+    vi.mocked(getSharedGeminiKeysForRequest).mockResolvedValue(['AIzaSy-abort-key']);
+    generateContentStreamMock.mockImplementation(async () => {
       controller.abort();
       throw new DOMException('Aborted', 'AbortError');
     });
@@ -1193,10 +1232,11 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
       ),
     ).rejects.toThrow();
 
-    expect(generateContentStreamMock).not.toHaveBeenCalled();
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+    expect(generateContentStreamMock).toHaveBeenCalledOnce();
   });
 
-  it('opens 3-minute APK gateway circuit breaker on 503 so follow-up analysis skips gateway and falls back from gemini-4-hydrogen to gemini-3.8-flash', async () => {
+  it('uses direct APK execution and keeps the selected analysis model fallback behavior', async () => {
     vi.useFakeTimers();
     try {
       vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
@@ -1204,9 +1244,8 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
       vi.stubEnv('VITE_BACKEND_URL', 'https://api.example.com');
       vi.mocked(getSharedGeminiKeysForRequest).mockResolvedValue(['AIzaSy-circuit-key-01234567890123456789012345']);
 
-      // First call hits gateway 503 -> APK skips gateway retry, opens circuit breaker, falls back to direct SDK
-      // Direct SDK: gemini-4-hydrogen fails with 503 -> automatic fallback to gemini-3.8-flash succeeds
-      globalThis.fetch = vi.fn().mockResolvedValue(new Response('Service Unavailable', { status: 503 }));
+      // Analysis remains independently configured; APK routes it directly and preserves its current model pool.
+      globalThis.fetch = vi.fn();
       const err503 = Object.assign(
         new Error('{"error":{"code":503,"message":"UNAVAILABLE","status":"UNAVAILABLE"}}'),
         { status: 503 },
@@ -1237,7 +1276,7 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
 
       expect(first.modelUsed).toBe('gemini-3.8-flash');
       expect(first.result.healthScore).toBe(84);
-      expect(globalThis.fetch).toHaveBeenCalledTimes(1); // No wasted retry on APK 503 gateway
+      expect(globalThis.fetch).not.toHaveBeenCalled();
       expect(generateContentMock.mock.calls.map(([, args]) => (args as { model: string }).model)).toEqual([
         'gemini-4-hydrogen',
         'gemini-4-hydrogen',
@@ -1245,14 +1284,14 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
       ]);
       expect(progressMessages.some((m) => m.includes('gemini-3.8-flash'))).toBe(true);
 
-      // Second call (summarizeHealthProfile) within 3-minute cooldown skips gateway fetch and stays on gemini-3.5-flash-lite
+      // Summaries also run directly on APK using the single assistant model.
       generateContentMock.mockResolvedValueOnce({ text: JSON.stringify({ summary: 'Tóm tắt nhanh.' }) });
       const summaryPromise = summarizeHealthProfile(member, profile);
       await vi.runAllTimersAsync();
       const summaryText = await summaryPromise;
 
       expect(summaryText).toBe('Tóm tắt nhanh.');
-      expect(globalThis.fetch).toHaveBeenCalledTimes(1); // Gateway was skipped completely
+      expect(globalThis.fetch).not.toHaveBeenCalled();
       expect((generateContentMock.mock.calls[3][1] as { model: string }).model).toBe('gemini-3.5-flash-lite');
     } finally {
       vi.useRealTimers();

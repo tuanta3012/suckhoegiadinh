@@ -1,6 +1,6 @@
 import { Capacitor } from '@capacitor/core';
 import { GoogleGenAI, Modality, type LiveServerMessage } from '@google/genai';
-import { buildApiUrl, hasConfiguredBackendUrl } from './apiConfig';
+import { buildApiUrl } from './apiConfig';
 import { readApiJson } from './apiResponse';
 import { cleanErrorMessage } from './geminiErrorMessages';
 import { getOrCreateSharedGeminiRequestContext } from './geminiRequestContext';
@@ -106,16 +106,6 @@ export function computeAudioRms(samples: Float32Array): number {
     sum += samples[i] * samples[i];
   }
   return Math.min(1, Math.sqrt(sum / samples.length) * 3.5);
-}
-
-export function shouldFallbackLiveProxyError(error: unknown): boolean {
-  if (!isApkLiveRuntime()) return false;
-  if (!hasConfiguredBackendUrl()) return true;
-  if (error instanceof TypeError) return true;
-  const msg = error instanceof Error ? error.message : String(error ?? '');
-  return /chưa cấu hình máy chủ AI|failed to fetch|networkerror|network request failed|404|502|503|504|html|websocket/i.test(
-    msg,
-  );
 }
 
 export interface LiveVoiceSessionCallbacks {
@@ -987,17 +977,10 @@ export async function startLiveVoiceSession(
 
   try {
     const clientGeminiKeys = await keysPromise;
-    if (isApkLiveRuntime() && !hasConfiguredBackendUrl()) {
+    if (isApkLiveRuntime()) {
       await connectDirectlyFromDevice(clientGeminiKeys);
     } else {
-      try {
-        await connectViaProxy(clientGeminiKeys);
-      } catch (proxyError) {
-        if (!shouldFallbackLiveProxyError(proxyError)) {
-          throw proxyError;
-        }
-        await connectDirectlyFromDevice(clientGeminiKeys);
-      }
+      await connectViaProxy(clientGeminiKeys);
     }
 
     await startMicrophonePipeline();

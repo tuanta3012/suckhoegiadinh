@@ -1,5 +1,11 @@
 import type { FamilyMember, HealthEvent, HealthProfile, HealthSource } from '../types';
 import { normalizeVietnamese } from './formatters';
+import { digitizationLogger } from './digitizationLogger';
+import { hashLocalDataIdentifier } from './secureLocalData';
+import {
+  healthAssistantSearchIndexCache,
+  type HealthAssistantSearchIndexCache,
+} from './healthAssistantSearchIndexCache';
 import { isBillingOrTechnicalNoiseKey, stripClinicalTextNoise } from './timelineDisplayFilter';
 
 export interface HealthAssistantEvidence {
@@ -46,7 +52,7 @@ const CLINICAL_TERM_SYNONYMS = [
   { phrase: 'giai phau benh', synonyms: ['sinh thiet', 'mo benh hoc'] },
 ];
 
-interface SearchDocument {
+export interface SearchDocument {
   memberId: string;
   memberName: string;
   eventId?: string;
@@ -61,6 +67,21 @@ interface SearchDocument {
 }
 
 const profileDocumentCache = new WeakMap<HealthProfile, SearchDocument[]>();
+const profileFingerprintCache = new WeakMap<HealthProfile, Promise<string>>();
+const warmedProfileFingerprintCache = new WeakMap<HealthProfile, string>();
+const pendingIndexWarmups = new WeakMap<HealthProfile, Promise<void>>();
+const SEARCH_INDEX_SCHEMA_VERSION = 1;
+
+function logSearchIndexCacheWarning(message: string, error?: unknown): void {
+  digitizationLogger.log(
+    'warn',
+    'health_assistant_index_cache',
+    message,
+    error === undefined
+      ? undefined
+      : { error: error instanceof Error ? error.message : String(error) },
+  );
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
@@ -188,10 +209,11 @@ function eventsForSource(
 
 function buildSearchDocuments(
   entries: readonly HealthAssistantProfileInput[],
+  forceRebuild = false,
 ): SearchDocument[] {
   const documents: SearchDocument[] = [];
   for (const { member, profile } of entries) {
-    const cachedDocuments = profileDocumentCache.get(profile);
+    const cachedDocuments = forceRebuild ? undefined : profileDocumentCache.get(profile);
     if (cachedDocuments) {
       documents.push(...cachedDocuments);
       continue;
@@ -292,6 +314,116 @@ function buildSearchDocuments(
     documents.push(...profileDocuments);
   }
   return documents;
+}
+
+function isSearchDocument(value: unknown): value is SearchDocument {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.memberId === 'string' &&
+    typeof value.memberName === 'string' &&
+    (value.sourceType === 'profile' || value.sourceType === 'document') &&
+    typeof value.sourceTitle === 'string' &&
+    typeof value.text === 'string' &&
+    typeof value.normalizedText === 'string' &&
+    (value.eventId === undefined || typeof value.eventId === 'string') &&
+    (value.eventTitle === undefined || typeof value.eventTitle === 'string') &&
+    (value.date === undefined || typeof value.date === 'string') &&
+    (value.field === undefined || typeof value.field === 'string') &&
+    (value.completeness === undefined || value.completeness === 'complete' || value.completeness === 'partial')
+  );
+}
+
+function parsePersistedSearchIndex(
+  serialized: string,
+  fingerprint: string,
+): SearchDocument[] | null {
+  let value: unknown;
+  try {
+    value = JSON.parse(serialized);
+  } catch {
+    return null;
+  }
+  if (
+    !isRecord(value) ||
+    value.version !== SEARCH_INDEX_SCHEMA_VERSION ||
+    value.fingerprint !== fingerprint ||
+    !Array.isArray(value.documents) ||
+    !value.documents.every(isSearchDocument)
+  ) {
+    return null;
+  }
+  return value.documents;
+}
+
+async function getProfileFingerprint(entry: HealthAssistantProfileInput): Promise<string> {
+  const cached = profileFingerprintCache.get(entry.profile);
+  if (cached) return cached;
+  const fingerprintPromise = hashLocalDataIdentifier(JSON.stringify({
+    member: entry.member,
+    profile: entry.profile,
+  }));
+  profileFingerprintCache.set(entry.profile, fingerprintPromise);
+  return fingerprintPromise;
+}
+
+async function warmProfileSearchIndex(
+  entry: HealthAssistantProfileInput,
+  cache: HealthAssistantSearchIndexCache,
+): Promise<void> {
+  const { member, profile } = entry;
+  const pending = pendingIndexWarmups.get(profile);
+  if (pending) return pending;
+
+  const warmup = (async () => {
+    const fingerprint = await getProfileFingerprint(entry);
+    if (
+      profileDocumentCache.has(profile) &&
+      warmedProfileFingerprintCache.get(profile) === fingerprint
+    ) {
+      return;
+    }
+
+    let restoredDocuments: SearchDocument[] | null = null;
+    try {
+      const serialized = await cache.get(member.id);
+      if (serialized !== null) {
+        restoredDocuments = parsePersistedSearchIndex(serialized, fingerprint);
+        if (!restoredDocuments) {
+          logSearchIndexCacheWarning('Cache chỉ mục đã cũ hoặc không hợp lệ; đang dựng lại từ hồ sơ nguồn.');
+        }
+      }
+    } catch (error) {
+      logSearchIndexCacheWarning('Không thể đọc cache chỉ mục; đang dựng lại từ hồ sơ nguồn.', error);
+    }
+
+    if (restoredDocuments) {
+      profileDocumentCache.set(profile, restoredDocuments);
+    } else {
+      buildSearchDocuments([entry], true);
+      const documents = profileDocumentCache.get(profile) || [];
+      try {
+        await cache.set(member.id, JSON.stringify({
+          version: SEARCH_INDEX_SCHEMA_VERSION,
+          fingerprint,
+          documents,
+        }));
+      } catch (error) {
+        logSearchIndexCacheWarning('Không thể lưu cache chỉ mục; tiếp tục tra cứu trong bộ nhớ phiên này.', error);
+      }
+    }
+    warmedProfileFingerprintCache.set(profile, fingerprint);
+  })().finally(() => {
+    pendingIndexWarmups.delete(profile);
+  });
+  pendingIndexWarmups.set(profile, warmup);
+  return warmup;
+}
+
+export async function ensureHealthAssistantSearchIndex(
+  entries: readonly HealthAssistantProfileInput[],
+  cache: HealthAssistantSearchIndexCache = healthAssistantSearchIndexCache,
+): Promise<void> {
+  await Promise.all(entries.map((entry) => warmProfileSearchIndex(entry, cache)));
 }
 
 function scoreDocument(document: SearchDocument, normalizedQuestion: string, tokens: string[]): number {

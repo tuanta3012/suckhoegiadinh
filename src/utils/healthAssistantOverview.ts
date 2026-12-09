@@ -97,12 +97,18 @@ function getCycleContext(profile: HealthProfile, todayIso: string) {
 
   const metrics = calculateCycleMetrics(cycles, profile.cycleSettings, todayIso);
   const defaultCycleLength = profile.cycleSettings?.defaultCycleLength;
+  const recordedPeriodEnds = cycles.filter((cycle) => cycle.endDate).length;
 
   return {
     asOfDate: todayIso,
+    recordedCycleCount: cycles.length,
     assessment: metrics.healthAssessmentLabel,
     averageCycleLengthDays: metrics.averageCycleLength,
     averagePeriodLengthDays: metrics.averagePeriodLength,
+    averagePeriodLengthBasis: recordedPeriodEnds > 0 ? 'recorded_end_dates' : 'configured_default',
+    lastPeriodStart: metrics.lastPeriodStart,
+    nextPredictedPeriod: metrics.nextPredictedPeriod,
+    currentCycleDay: metrics.currentCycleDay,
     isInPeriodToday: metrics.isInPeriodToday,
     isFertileToday: metrics.isFertileToday,
     isOverdue: metrics.isOverdue,
@@ -112,7 +118,7 @@ function getCycleContext(profile: HealthProfile, todayIso: string) {
     predictedCycles: metrics.predictedCycles.slice(0, 3),
     recentRecordedCycles: [...cycles]
       .sort((a, b) => a.startDate.localeCompare(b.startDate))
-      .slice(-6)
+      .slice(-24)
       .map((cycle) => ({
         startDate: cycle.startDate,
         endDate: cycle.endDate,
@@ -120,6 +126,19 @@ function getCycleContext(profile: HealthProfile, todayIso: string) {
         symptoms: cycle.symptoms?.slice(0, 8) || [],
       })),
     chart: buildMenstrualDaysChartData(cycles, defaultCycleLength),
+  };
+}
+
+export function buildAssistantMenstrualCycleContext(
+  profile: HealthProfile,
+  maxCycles = 12,
+): Record<string, unknown> | undefined {
+  const context = getCycleContext(profile, formatToIsoDate(new Date()));
+  if (!context) return undefined;
+  const { chart: _chart, ...compactContext } = context;
+  return {
+    ...compactContext,
+    recentRecordedCycles: context.recentRecordedCycles.slice(-Math.max(1, maxCycles)),
   };
 }
 

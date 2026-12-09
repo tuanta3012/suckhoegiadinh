@@ -103,8 +103,8 @@ describe('healthVoiceAssistant', () => {
     expect(instruction).not.toContain('evt_bp_999');
   });
 
-  it('looks up cross-member records by name/topic and strips technical IDs', () => {
-    const result = executeFamilyHealthLookup({
+  it('looks up cross-member records by name/topic and strips technical IDs', async () => {
+    const result = await executeFamilyHealthLookup({
       members: sampleMembers,
       profiles: sampleProfiles,
       selectedMemberId: 'm1',
@@ -143,7 +143,49 @@ describe('healthVoiceAssistant', () => {
     expect(serialized.length).toBeLessThanOrEqual(4_000);
   });
 
-  it('keeps document source references for chat mode while voice returns only topic-relevant metrics', () => {
+  it('includes recorded menstrual cycles in voice context and personal-data lookup results', async () => {
+    const cycleProfile: HealthProfile = {
+      ...sampleProfiles.m1,
+      cycles: [
+        {
+          id: 'cycle-older',
+          startDate: '2026-11-08',
+          flowLevel: 'medium',
+          updatedAt: '2026-11-08T08:00:00.000Z',
+        },
+        {
+          id: 'cycle-latest',
+          startDate: '2026-12-03',
+          flowLevel: 'medium',
+          updatedAt: '2026-12-03T08:00:00.000Z',
+        },
+      ],
+      cycleSettings: { defaultCycleLength: 25, defaultPeriodLength: 7 },
+    };
+    const voiceProfile = compactVoiceProfile(cycleProfile);
+    const serializedVoiceContext = JSON.stringify(voiceProfile);
+    const lookup = await executeFamilyHealthLookup({
+      members: sampleMembers,
+      profiles: { ...sampleProfiles, m1: cycleProfile },
+      selectedMemberId: 'm1',
+      topic: 'Kỳ kinh gần nhất bắt đầu khi nào?',
+      mode: 'voice',
+    });
+
+    expect(serializedVoiceContext).toContain('2026-12-03');
+    expect(serializedVoiceContext).toContain('configured_default');
+    expect(serializedVoiceContext.length).toBeLessThanOrEqual(4_000);
+    expect(lookup.menstrualCycleContext).toMatchObject({
+      lastPeriodStart: '2026-12-03',
+      recordedCycleCount: 2,
+      recentRecordedCycles: [
+        { startDate: '2026-11-08', flowLevel: 'medium' },
+        { startDate: '2026-12-03', flowLevel: 'medium' },
+      ],
+    });
+  });
+
+  it('keeps document source references for chat mode while voice returns only topic-relevant metrics', async () => {
     const profile = {
       ...sampleProfiles.m2,
       timeline: [{
@@ -157,14 +199,14 @@ describe('healthVoiceAssistant', () => {
       }],
     };
 
-    const voice = executeFamilyHealthLookup({
+    const voice = await executeFamilyHealthLookup({
       members: sampleMembers,
       profiles: { ...sampleProfiles, m2: profile },
       selectedMemberId: 'm2',
       topic: 'huyết áp',
       mode: 'voice',
     });
-    const chat = executeFamilyHealthLookup({
+    const chat = await executeFamilyHealthLookup({
       members: sampleMembers,
       profiles: { ...sampleProfiles, m2: profile },
       selectedMemberId: 'm2',
@@ -180,7 +222,7 @@ describe('healthVoiceAssistant', () => {
     expect(JSON.stringify(chat)).toContain('ket-qua-xn.pdf');
   });
 
-  it('bounds detailed chat lookup output while preserving a matched event source', () => {
+  it('bounds detailed chat lookup output while preserving a matched event source', async () => {
     const baseEvent = sampleProfiles.m2.timeline[0];
     const profile = {
       ...sampleProfiles.m2,
@@ -212,7 +254,7 @@ describe('healthVoiceAssistant', () => {
       })),
     };
 
-    const result = executeFamilyHealthLookup({
+    const result = await executeFamilyHealthLookup({
       members: sampleMembers,
       profiles: { ...sampleProfiles, m2: profile },
       selectedMemberId: 'm2',
@@ -227,7 +269,7 @@ describe('healthVoiceAssistant', () => {
     expect(events.some((event) => String(event.sourceFileId).startsWith('source-'))).toBe(true);
   });
 
-  it('returns OCR-only document findings through the voice lookup tool', () => {
+  it('returns OCR-only document findings through the voice lookup tool', async () => {
     const profile = {
       ...sampleProfiles.m1,
       sources: [{
@@ -243,7 +285,7 @@ describe('healthVoiceAssistant', () => {
       }],
     };
 
-    const result = executeFamilyHealthLookup({
+    const result = await executeFamilyHealthLookup({
       members: sampleMembers,
       profiles: { ...sampleProfiles, m1: profile },
       selectedMemberId: 'm1',
@@ -255,8 +297,8 @@ describe('healthVoiceAssistant', () => {
     expect(JSON.stringify(result)).not.toContain('pathology-file-id');
   });
 
-  it('does not silently use the selected member when an explicit cross-member lookup fails', () => {
-    const result = executeFamilyHealthLookup({
+  it('does not silently use the selected member when an explicit cross-member lookup fails', async () => {
+    const result = await executeFamilyHealthLookup({
       members: sampleMembers,
       profiles: sampleProfiles,
       selectedMemberId: 'm1',

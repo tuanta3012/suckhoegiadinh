@@ -28,10 +28,10 @@ import { sanitizeOcrPatientName } from './ocrSubjectRouting';
 import { getFirebaseIdToken } from './googleDriveService';
 import { createApiRequestId } from './apiRequestId';
 import { getPreferredAnalysisModel, getSharedGeminiKeysForRequest } from './geminiSharedResources';
-import { buildApiUrl, hasConfiguredBackendUrl } from './apiConfig';
+import { buildApiUrl } from './apiConfig';
 import { readApiJson } from './apiResponse';
 import { cleanErrorMessage, isRequestCancelledError } from './geminiErrorMessages';
-import { normalizeAnalysisModelId, normalizeModelName, TASK_MODELS } from './geminiModels';
+import { GEMINI_CHAT_MODEL, normalizeAnalysisModelId, normalizeModelName, TASK_MODELS } from './geminiModels';
 import {
   buildComprehensiveAnalysisPrompt,
   buildRefinePrompt,
@@ -52,7 +52,10 @@ import {
 } from './geminiUnifiedExecutor';
 import { getOrCreateSharedGeminiRequestContext } from './geminiRequestContext';
 import { runUnifiedHealthDocumentOcr } from './healthDocumentOcrRunner';
-import { buildAssistantOverviewContext } from './healthAssistantOverview';
+import {
+  buildAssistantMenstrualCycleContext,
+  buildAssistantOverviewContext,
+} from './healthAssistantOverview';
 import {
   createMedicalSearchQuery,
   isApprovedMedicalCitationUrl,
@@ -65,6 +68,7 @@ import {
   buildCurrentHealthSnapshot,
 } from './healthCurrentSnapshot';
 import {
+  ensureHealthAssistantSearchIndex,
   retrieveAssistantMatchedEvents,
   retrieveHealthAssistantEvidence,
   sanitizeHealthAssistantValue,
@@ -321,6 +325,7 @@ function compactProfileForAssistant(
     sortedTimeline.length > 0
       ? summarizeTimeline(sortedTimeline, profile?.summary?.narrative, profile?.member)
       : undefined;
+  const menstrualCycleContext = buildAssistantMenstrualCycleContext(profile);
   const latestMetrics = computedSummary?.latestMetrics ?? profile?.summary?.latestMetrics ?? {};
   const promptProfile: AssistantPromptProfile = {
     schemaVersion: profile?.schemaVersion || 2,
@@ -331,6 +336,7 @@ function compactProfileForAssistant(
       ...(profile.member.role ? { role: profile.member.role.slice(0, 40) } : {}),
     },
     currentHealthSnapshot: buildCurrentHealthSnapshot(profile.member, profile),
+    ...(menstrualCycleContext ? { menstrualCycleContext } : {}),
     ...(profile?.medicalHistory
       ? { medicalHistory: sanitizeHealthAssistantValue(profile.medicalHistory) as HealthProfile['medicalHistory'] }
       : {}),
@@ -510,7 +516,7 @@ async function runDirectGeminiFallback<T>(
     throw new Error('Không kết nối được máy chủ AI và chưa có API key trong Tài nguyên AI để chạy trực tiếp trên thiết bị.');
   }
   const requestContext = getOrCreateSharedGeminiRequestContext(clientGeminiKeys);
-  digitizationLogger.log('warn', 'api_direct_fallback', 'Không có route Gemini backend; chuyển sang Gemini SDK trực tiếp trên thiết bị.', {
+  digitizationLogger.log('info', 'api_direct_selected', 'Chạy tác vụ qua Gemini SDK trực tiếp trên thiết bị.', {
     requestId,
     endpoint,
     keyCount: clientGeminiKeys.length,
@@ -680,7 +686,7 @@ async function callGemini<T>(
   const getDuration = digitizationLogger.startTimer();
   const requestId = createApiRequestId();
   let clientGeminiKeys: string[];
-  digitizationLogger.log('info', 'api_request_start', 'Bắt đầu request tới Gemini gateway.', {
+  digitizationLogger.log('info', 'api_request_start', 'Bắt đầu request tới Gemini.', {
     requestId,
     endpoint,
   });
@@ -694,6 +700,14 @@ async function callGemini<T>(
       durationMs: getDuration(),
     });
     throw error;
+  }
+  if (isNativeApkRuntime()) {
+    digitizationLogger.log('info', 'api_direct_selected', 'APK gọi Gemini SDK trực tiếp trên thiết bị.', {
+      requestId,
+      endpoint,
+      keyCount: clientGeminiKeys.length,
+    });
+    return runDirectGeminiFallback<T>(endpoint, body, clientGeminiKeys, requestId, options);
   }
   let url: string;
   try {
@@ -991,7 +1005,7 @@ async function callGemini<T>(
 
 // ============================================================================
 // NHÓM NHIỆM VỤ 1: SỐ HÓA, OCR, NHẬN DẠNG TÀI LIỆU, HIỆU CHỈNH & SẮP XẾP DỮ LIỆU
-// Web and native clients send Gemini work through the same backend orchestrator.
+// Web uses the backend orchestrator; native APK requests use the Gemini SDK directly.
 // ============================================================================
 
 async function extractServerHealthEvent(
@@ -1019,6 +1033,11 @@ async function extractServerHealthEvent(
     fileSize: file.size,
   });
   const clientGeminiKeys = await getSharedGeminiKeysForRequest();
+  if (isNativeApkRuntime()) {
+    return runDirectHealthDocumentOcr(
+      file, member, mimeType, base64Data, clientGeminiKeys, requestId, onProgress, options,
+    );
+  }
   let url: string;
   try {
     url = buildApiUrl('/api/gemini/extract-health-event');
@@ -1506,7 +1525,7 @@ export async function askHealthAssistant(
     operation: 'askHealthAssistant',
     memberName: member.name,
     memberId: member.id,
-    requestedModel: 'gemini-2.5-flash',
+    requestedModel: GEMINI_CHAT_MODEL,
     inputDetails: {
       questionText: question,
       detailLevel,
@@ -1515,6 +1534,13 @@ export async function askHealthAssistant(
     },
   });
   try {
+    await ensureHealthAssistantSearchIndex([
+      { member, profile },
+      ...familyContexts.slice(0, 5).map((context) => ({
+        member: context.member,
+        profile: context.profile,
+      })),
+    ]);
     const compactedProfile = compactProfileForAssistant(profile, question, documentReadNotices);
     trace.addMilestone('prep_context');
     const compactedFamilyContexts = familyContexts.slice(0, 5).map((ctx) => ({
@@ -1529,6 +1555,7 @@ export async function askHealthAssistant(
       success: boolean;
       answer: string;
       citations?: unknown;
+      modelUsed?: string;
     }>('ask-assistant', {
       question,
       member,
@@ -1538,6 +1565,10 @@ export async function askHealthAssistant(
       detailLevel,
       stream: false,
     });
+    const resolvedModel = data.modelUsed?.replace(/^models\//i, '');
+    if (resolvedModel && resolvedModel !== GEMINI_CHAT_MODEL) {
+      throw new Error(`Chat API trả về model không được phép: ${resolvedModel}.`);
+    }
     const cleanedAnswer = typeof data.answer === 'string' ? sanitizeAssistantResponseText(data.answer) : '';
     if (!cleanedAnswer.trim()) {
       throw new Error('Trợ lý AI chưa trả về câu trả lời hợp lệ. Vui lòng thử lại.');
@@ -1548,8 +1579,8 @@ export async function askHealthAssistant(
       citationCount: citations.length,
       citations,
     }, {
-      resolvedModel: 'gemini-2.5-flash',
-      transportMode: 'gateway_http',
+      resolvedModel: resolvedModel || GEMINI_CHAT_MODEL,
+      transportMode: isNativeApkRuntime() ? 'direct_sdk' : 'gateway_http',
     });
     return {
       answer: cleanedAnswer,
@@ -1580,11 +1611,19 @@ async function callGeminiStream(
   options: { signal?: AbortSignal; onProgress?: (message: string) => void } = {},
 ): Promise<{ answer: string; citations: HealthAssistantCitation[] }> {
   const requestStartedAt = Date.now();
+  const clientGeminiKeys = await getSharedGeminiKeysForRequest();
+  if (isNativeApkRuntime()) {
+    digitizationLogger.log('info', 'api_direct_selected', 'APK gọi chat stream trực tiếp qua Gemini SDK.', {
+      requestId,
+      endpoint,
+      keyCount: clientGeminiKeys.length,
+    });
+    throw new BackendGatewayError('APK chat được định tuyến trực tiếp qua Gemini SDK.', 503);
+  }
   digitizationLogger.log('info', 'api_request_start', 'Bắt đầu request Gemini dạng stream.', {
     requestId,
     endpoint,
   });
-  const clientGeminiKeys = await getSharedGeminiKeysForRequest();
   const url = buildApiUrl(`/api/gemini/${endpoint}`);
 
   if (isGatewayCircuitOpen(url)) {
@@ -1851,7 +1890,7 @@ export async function streamHealthAssistant(
     operation: 'streamHealthAssistant',
     memberName: member.name,
     memberId: member.id,
-    requestedModel: 'gemini-2.5-flash',
+    requestedModel: GEMINI_CHAT_MODEL,
     inputDetails: {
       questionText: question,
       detailLevel,
@@ -1865,6 +1904,13 @@ export async function streamHealthAssistant(
     ...history.slice(-4).map((message) => message.text),
     question,
   ].join(' ');
+  await ensureHealthAssistantSearchIndex([
+    { member, profile },
+    ...familyContexts.slice(0, 5).map((context) => ({
+      member: context.member,
+      profile: context.profile,
+    })),
+  ]);
   const compactedProfile = compactProfileForAssistant(profile, retrievalQuestion, documentReadNotices);
   const compactedFamilyContexts = familyContexts.slice(0, 5).map((ctx) => ({
     member: ctx.member,
@@ -1913,7 +1959,7 @@ export async function streamHealthAssistant(
       citationCount: streamResult.citations.length,
       citations: streamResult.citations,
     }, {
-      resolvedModel: 'gemini-2.5-flash',
+      resolvedModel: GEMINI_CHAT_MODEL,
       transportMode: 'gateway_sse',
     });
     return {
@@ -1951,17 +1997,24 @@ export async function streamHealthAssistant(
     }
 
     try {
-      trace.addMilestone('fallback_to_direct_sdk');
+      trace.addMilestone(isNativeApkRuntime() ? 'direct_sdk_selected' : 'fallback_to_direct_sdk');
       const clientGeminiKeys = await getSharedGeminiKeysForRequest();
       if (clientGeminiKeys.length === 0) {
         throw new Error('Không kết nối được máy chủ AI và chưa có API key trong Tài nguyên AI để chạy trực tiếp.');
       }
       const requestContext = getOrCreateSharedGeminiRequestContext(clientGeminiKeys);
-      digitizationLogger.log('warn', 'api_direct_fallback', 'Không có route backend; chuyển chat stream sang Gemini SDK trên thiết bị.', {
+      digitizationLogger.log(
+        isNativeApkRuntime() ? 'info' : 'warn',
+        isNativeApkRuntime() ? 'api_direct_selected' : 'api_direct_fallback',
+        isNativeApkRuntime()
+          ? 'APK gọi chat stream trực tiếp qua Gemini SDK.'
+          : 'Không có route backend; chuyển chat stream sang Gemini SDK trên thiết bị.',
+        {
         requestId,
         endpoint: 'ask-assistant',
         keyCount: clientGeminiKeys.length,
-      });
+        },
+      );
       const normalizedHistory = normalizeHealthAssistantHistory(history);
       const promptFamilyContexts = toPromptFamilyContexts(compactedFamilyContexts);
       const extraMemberNames = promptFamilyContexts.map((ctx) => ctx.memberName);
@@ -1988,7 +2041,7 @@ export async function streamHealthAssistant(
 
       const directEmitter = createIncrementalSafeChunkEmitter(instrumentedChunk);
       try {
-        const { text } = await executeGeminiStreamWithPool({
+        const { text, modelUsed } = await executeGeminiStreamWithPool({
           task: 'assistant',
           contents: [{ text: prompt }],
           systemInstruction: HEALTH_ASSISTANT_SYSTEM_INSTRUCTION,
@@ -2005,7 +2058,7 @@ export async function streamHealthAssistant(
           citationCount: research.citations.length,
           citations: research.citations,
         }, {
-          resolvedModel: 'gemini-2.5-flash',
+          resolvedModel: modelUsed,
           transportMode: 'direct_sdk',
         });
         return { answer: finalDirectAnswer, citations: research.citations };
@@ -2024,7 +2077,7 @@ export async function streamHealthAssistant(
           errorName: streamErrInfo.errorName,
           errorMessage: streamErrInfo.errorMessage,
         });
-        const { text } = await executeGeminiWithPool({
+        const { text, modelUsed } = await executeGeminiWithPool({
           task: 'assistant',
           contents: [{ text: prompt }],
           systemInstruction: HEALTH_ASSISTANT_SYSTEM_INSTRUCTION,
@@ -2040,7 +2093,7 @@ export async function streamHealthAssistant(
           citationCount: research.citations.length,
           citations: research.citations,
         }, {
-          resolvedModel: 'gemini-2.5-flash',
+          resolvedModel: modelUsed,
           transportMode: 'direct_sdk',
         });
         return { answer: cleanedText, citations: research.citations };
