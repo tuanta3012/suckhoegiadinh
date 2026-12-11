@@ -6,6 +6,7 @@ import {
   AudioLines,
   BookOpenText,
   Calendar,
+  Camera,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -19,6 +20,7 @@ import {
   FileText,
   FileUp,
   FolderHeart,
+  FolderOpen,
   FolderSync,
   GitMerge,
   Hand,
@@ -1069,6 +1071,9 @@ export function HealthDashboard({
   });
   const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([]);
   const chatAttachmentInputRef = useRef<HTMLInputElement>(null);
+  const chatCameraInputRef = useRef<HTMLInputElement>(null);
+  const chatFileInputRef = useRef<HTMLInputElement>(null);
+  const [showAttachmentMenu, setShowAttachmentMenu] = useState(false);
   const [isChatting, setIsChatting] = useState(false);
   const [chatProgress, setChatProgress] = useState('');
   const [assistantDetailLevel, setAssistantDetailLevel] = useState<AssistantDetailLevel>(() => {
@@ -13295,45 +13300,86 @@ export function HealthDashboard({
                   {voiceState === 'idle' || voiceState === 'error' ? (
                     <form
                       onSubmit={(e) => void handleAskAssistant(e)}
-                      className="flex shrink-0 items-end gap-2 border-t border-slate-100 bg-white px-3 py-2.5 sm:px-5 sm:py-3"
+                      className="flex shrink-0 items-center gap-2 border-t border-slate-100 bg-white px-3 py-2.5 sm:px-5 sm:py-3 relative"
                     >
                       <input
                         type="file"
-                        ref={chatAttachmentInputRef}
+                        ref={chatCameraInputRef}
+                        accept="image/*"
+                        capture="environment"
+                        className="hidden"
+                        onChange={(e) => void handleChatAttachmentChange(e)}
+                      />
+                      <input
+                        type="file"
+                        ref={chatFileInputRef}
                         accept="image/*,application/pdf,text/plain,text/csv"
                         multiple
                         className="hidden"
                         onChange={(e) => void handleChatAttachmentChange(e)}
                       />
-                      <button
-                        type="button"
-                        onClick={() => chatAttachmentInputRef.current?.click()}
-                        aria-label="Đính kèm tệp tài liệu hoặc hình ảnh"
-                        title="Đính kèm tài liệu (PDF, văn bản) hoặc hình ảnh để hỏi trợ lý AI"
-                        disabled={isChatting}
-                        className={`relative flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border transition active:scale-95 disabled:cursor-not-allowed disabled:opacity-40 ${
-                          pendingAttachments.length > 0
-                            ? 'border-emerald-300 bg-emerald-50 text-emerald-700 font-bold shadow-2xs'
-                            : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-                        }`}
-                      >
-                        <Paperclip className="h-4 w-4" />
-                        {pendingAttachments.length > 0 && (
-                          <span className="absolute -top-1 -right-1 flex h-4 w-4 items-center justify-center rounded-full bg-emerald-600 text-[9px] font-bold text-white shadow-2xs">
-                            {pendingAttachments.length}
-                          </span>
-                        )}
-                      </button>
-                      <input
-                        type="text"
-                        value={chatInput}
-                        onChange={(e) => setChatInput(e.target.value)}
-                        placeholder={pendingAttachments.length > 0 ? "Hỏi về tệp đính kèm này..." : "Nhập câu hỏi..."}
-                        aria-label={`Hỏi về hồ sơ sức khỏe của ${selectedMember?.name || 'thành viên'}`}
-                        enterKeyHint="send"
-                        disabled={isChatting}
-                        className="min-w-0 flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-3 text-base sm:text-sm text-slate-900 outline-none transition focus:border-emerald-500 focus:bg-white focus:ring-2 focus:ring-emerald-500/15 disabled:opacity-60"
-                      />
+
+                      <div className="relative flex min-w-0 flex-1 h-11 items-center rounded-xl border border-slate-200 bg-slate-50 px-3.5 focus-within:border-emerald-500 focus-within:bg-white focus-within:ring-2 focus-within:ring-emerald-500/15">
+                        <input
+                          type="text"
+                          value={chatInput}
+                          onChange={(e) => setChatInput(e.target.value)}
+                          placeholder={pendingAttachments.length > 0 ? "Hỏi về tệp đính kèm..." : "Nhập câu hỏi..."}
+                          aria-label={`Hỏi về hồ sơ sức khỏe của ${selectedMember?.name || 'thành viên'}`}
+                          enterKeyHint="send"
+                          disabled={isChatting}
+                          className="min-w-0 flex-1 border-none bg-transparent text-base sm:text-sm text-slate-900 outline-none disabled:opacity-60"
+                        />
+                        <div className="relative shrink-0 ml-2">
+                          <button
+                            type="button"
+                            onClick={() => setShowAttachmentMenu((prev) => !prev)}
+                            aria-label="Đính kèm tệp tài liệu hoặc hình ảnh"
+                            title="Đính kèm tệp tài liệu hoặc chụp ảnh từ camera"
+                            disabled={isChatting}
+                            className={`flex h-8 w-8 items-center justify-center rounded-lg transition active:scale-95 disabled:opacity-40 ${
+                              pendingAttachments.length > 0
+                                ? 'bg-emerald-100 text-emerald-700 font-bold'
+                                : 'text-slate-400 hover:bg-slate-200/60 hover:text-slate-700'
+                            }`}
+                          >
+                            <Paperclip className="h-4 w-4" />
+                            {pendingAttachments.length > 0 && (
+                              <span className="absolute -top-1 -right-1 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-emerald-600 text-[8px] font-bold text-white">
+                                {pendingAttachments.length}
+                              </span>
+                            )}
+                          </button>
+
+                          {showAttachmentMenu && (
+                            <div className="absolute right-0 bottom-full mb-2 w-52 rounded-2xl border border-slate-200 bg-white py-2 shadow-xl z-50">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setShowAttachmentMenu(false);
+                                  chatCameraInputRef.current?.click();
+                                }}
+                                className="flex w-full items-center gap-2.5 px-4 py-2.5 text-xs font-semibold text-slate-700 hover:bg-emerald-50 hover:text-emerald-800 transition"
+                              >
+                                <Camera className="h-4 w-4 text-emerald-600 shrink-0" />
+                                <span>Chụp ảnh từ Camera</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setShowAttachmentMenu(false);
+                                  chatFileInputRef.current?.click();
+                                }}
+                                className="flex w-full items-center gap-2.5 px-4 py-2.5 text-xs font-semibold text-slate-700 hover:bg-emerald-50 hover:text-emerald-800 transition"
+                              >
+                                <FolderOpen className="h-4 w-4 text-emerald-600 shrink-0" />
+                                <span>Chọn tệp hoặc ảnh</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
                       <button
                         type="button"
                         onClick={() => void startVoiceConversation()}
@@ -13348,6 +13394,7 @@ export function HealthDashboard({
                       >
                         <AudioLines className="h-5 w-5" />
                       </button>
+
                       {isChatting ? (
                         <button
                           type="button"
