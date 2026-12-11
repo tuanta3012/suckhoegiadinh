@@ -9,6 +9,7 @@ import {
 import {
   findRelevantUnindexedHealthSources,
   retrieveHealthAssistantEvidence,
+  retrieveRelevantHealthEvents,
   type HealthAssistantProfileInput,
 } from './healthAssistantRetrieval';
 import { normalizeVietnamese } from './formatters';
@@ -109,20 +110,38 @@ export async function prepareHealthAssistantProfiles(
     );
   } else {
     const memberNames = entries.map((entry) => entry.member.name).filter(Boolean);
-    if (!isPersonalHealthHistoryQuery(question, memberNames)) {
-      return { entries: [...entries], failures: [] };
-    }
     const indexedEvidence = retrieveHealthAssistantEvidence(question, entries, 6);
-    const hasCompleteDocumentEvidence = indexedEvidence.some(
-      (item) => item.sourceType === 'document' && item.completeness === 'complete',
-    );
-    if (!hasCompleteDocumentEvidence) {
-      candidates = findRelevantUnindexedHealthSources(question, entries, 2, false);
-      if (candidates.length === 0 && indexedEvidence.length === 0) {
-        candidates = findRelevantUnindexedHealthSources(question, entries, 2, true);
+    const isPersonalQuery = isPersonalHealthHistoryQuery(question, memberNames);
+    if (!isPersonalQuery) {
+      const hasSubstantiveIndexedEvidence = indexedEvidence.some((item) => {
+        if (item.sourceType === 'document') {
+          return Boolean(item.completeness) || Boolean(item.field?.startsWith('Nội dung OCR'));
+        }
+        return Boolean(item.field && !item.field.startsWith('member.'));
+      });
+      const matchedEvents = retrieveRelevantHealthEvents(question, entries, 1);
+      if (hasSubstantiveIndexedEvidence || matchedEvents.length > 0) {
+        return { entries: [...entries], failures: [] };
       }
+      candidates = findRelevantUnindexedHealthSources(question, entries, 2, false);
       if (!options.canReadDriveSources) {
         candidates = candidates.filter(({ source }) => isLocalSource(source));
+      }
+      if (candidates.length === 0) {
+        return { entries: [...entries], failures: [] };
+      }
+    } else {
+      const hasCompleteDocumentEvidence = indexedEvidence.some(
+        (item) => item.sourceType === 'document' && item.completeness === 'complete',
+      );
+      if (!hasCompleteDocumentEvidence) {
+        candidates = findRelevantUnindexedHealthSources(question, entries, 2, false);
+        if (candidates.length === 0 && indexedEvidence.length === 0) {
+          candidates = findRelevantUnindexedHealthSources(question, entries, 2, true);
+        }
+        if (!options.canReadDriveSources) {
+          candidates = candidates.filter(({ source }) => isLocalSource(source));
+        }
       }
     }
   }

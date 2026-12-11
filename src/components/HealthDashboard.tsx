@@ -32,6 +32,7 @@ import {
   Mic,
   MicOff,
   MoreVertical,
+  Paperclip,
   Pencil,
   PhoneOff,
   Pill,
@@ -208,6 +209,13 @@ import {
   isMenstrualHealthQuery,
   type HealthAssistantCitation,
 } from '../utils/healthAssistantContext';
+import {
+  loadChatHistory,
+  saveChatHistory,
+  clearChatHistory,
+  type ChatAttachment,
+  type ChatMessage,
+} from '../utils/healthAssistantChatHistory';
 import { ensureHealthAssistantSearchIndex } from '../utils/healthAssistantRetrieval';
 import {
   acquireScreenWakeLock,
@@ -221,6 +229,7 @@ import {
   compactVoiceProfile,
   executeFamilyHealthLookup,
   mergeVoiceTranscriptFragment,
+  resolveLookupTargetMember,
   sanitizeVoiceTranscriptText,
   type VoiceConnectionState,
   type VoiceMicMode,
@@ -576,13 +585,6 @@ interface DigitizationDraft {
   processedPages?: number;
   sourceContributions?: NonNullable<HealthSource['sourceContributions']>;
   queueContext?: QueueItemContext;
-}
-interface ChatMessage {
-  id?: string;
-  role: 'user' | 'assistant';
-  text: string;
-  timestamp?: string;
-  citations?: HealthAssistantCitation[];
 }
 const PROFILE_ROOT_KEY = 'health_family_drive_root_id';
 const LOCAL_WORKSPACE_KEY = 'health_offline_workspace_v2';
@@ -1062,7 +1064,11 @@ export function HealthDashboard({
   const [isCapturingMultiShot, setIsCapturingMultiShot] = useState(false);
   const [isFinalizingMultiShot, setIsFinalizingMultiShot] = useState(false);
   const [chatInput, setChatInput] = useState('');
-  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>(() => {
+    return selectedMemberId ? loadChatHistory(userEmail, selectedMemberId) : [];
+  });
+  const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([]);
+  const chatAttachmentInputRef = useRef<HTMLInputElement>(null);
   const [isChatting, setIsChatting] = useState(false);
   const [chatProgress, setChatProgress] = useState('');
   const [assistantDetailLevel, setAssistantDetailLevel] = useState<AssistantDetailLevel>(() => {
@@ -1108,9 +1114,83 @@ export function HealthDashboard({
       chatAbortControllerRef.current.abort();
       chatAbortControllerRef.current = null;
     }
+    if (selectedMemberId) {
+      clearChatHistory(userEmail, selectedMemberId);
+    }
     setChatMessages([]);
+    chatMessagesRef.current = [];
+    setPendingAttachments([]);
     setIsChatting(false);
     setChatProgress('');
+  }
+
+  function readFileAsDataUrl(file: File | Blob): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result as string);
+      reader.onerror = (err) => reject(err);
+      reader.readAsDataURL(file);
+    });
+  }
+
+  async function handleChatAttachmentChange(event: React.ChangeEvent<HTMLInputElement>) {
+    const files = event.target.files;
+    if (!files || files.length === 0) return;
+    const maxAttachments = 5;
+    const newAttachments: ChatAttachment[] = [];
+
+    for (let i = 0; i < files.length; i++) {
+      if (pendingAttachments.length + newAttachments.length >= maxAttachments) {
+        showToast(`Tối đa ${maxAttachments} tệp đính kèm mỗi lần hỏi.`, 'info');
+        break;
+      }
+      const file = files[i];
+      if (file.size > 12 * 1024 * 1024) {
+        showToast(`Tệp "${file.name}" vượt quá giới hạn 12MB.`, 'error');
+        continue;
+      }
+
+      try {
+        if (file.type.startsWith('image/')) {
+          const compressed = await compressImageIfNeeded(file, 2048, 0.9);
+          const dataUrl = await readFileAsDataUrl(compressed);
+          const base64Data = dataUrl.split(',')[1] || '';
+          newAttachments.push({
+            id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            name: file.name,
+            mimeType: compressed.type || file.type || 'image/jpeg',
+            size: compressed.size,
+            dataUrl,
+            base64Data,
+          });
+        } else {
+          const dataUrl = await readFileAsDataUrl(file);
+          const base64Data = dataUrl.split(',')[1] || '';
+          newAttachments.push({
+            id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            name: file.name,
+            mimeType: file.type || 'application/pdf',
+            size: file.size,
+            dataUrl: undefined,
+            base64Data,
+          });
+        }
+      } catch (err) {
+        console.error('[ChatAttachment] Error reading file:', file.name, err);
+        showToast(`Không thể đọc tệp "${file.name}".`, 'error');
+      }
+    }
+
+    if (newAttachments.length > 0) {
+      setPendingAttachments((prev) => [...prev, ...newAttachments]);
+    }
+    if (event.target) {
+      event.target.value = '';
+    }
+  }
+
+  function handleRemovePendingAttachment(id: string) {
+    setPendingAttachments((prev) => prev.filter((att) => att.id !== id));
   }
   const voiceTurnIdsRef = useRef<{
     userMsgId: string | null;
@@ -1622,6 +1702,9 @@ export function HealthDashboard({
   const previousWorkspaceRootRef = useRef(workspace?.rootFolderId);
   useEffect(() => {
     if (previousSelectedMemberIdRef.current !== selectedMemberId) {
+      if (previousSelectedMemberIdRef.current && chatMessagesRef.current.length > 0) {
+        saveChatHistory(userEmail, previousSelectedMemberIdRef.current, chatMessagesRef.current);
+      }
       previousSelectedMemberIdRef.current = selectedMemberId;
       voiceControllerRef.current?.close();
       voiceControllerRef.current = null;
@@ -1633,7 +1716,10 @@ export function HealthDashboard({
       chatRequestIdRef.current += 1;
       chatAbortControllerRef.current?.abort();
       chatAbortControllerRef.current = null;
-      setChatMessages([]);
+      const loaded = selectedMemberId ? loadChatHistory(userEmail, selectedMemberId) : [];
+      setChatMessages(loaded);
+      chatMessagesRef.current = loaded;
+      setPendingAttachments([]);
       setChatInput('');
       setIsChatting(false);
       setChatProgress('');
@@ -1641,7 +1727,7 @@ export function HealthDashboard({
       setTimelineFilter('all');
       setExpandedMetricEventIds({});
     }
-  }, [selectedMemberId]);
+  }, [selectedMemberId, userEmail]);
   useEffect(() => {
     if (previousWorkspaceRootRef.current !== workspace?.rootFolderId) {
       previousWorkspaceRootRef.current = workspace?.rootFolderId;
@@ -1655,7 +1741,10 @@ export function HealthDashboard({
       chatRequestIdRef.current += 1;
       chatAbortControllerRef.current?.abort();
       chatAbortControllerRef.current = null;
-      setChatMessages([]);
+      const loaded = selectedMemberId ? loadChatHistory(userEmail, selectedMemberId) : [];
+      setChatMessages(loaded);
+      chatMessagesRef.current = loaded;
+      setPendingAttachments([]);
       setChatInput('');
       setIsChatting(false);
       setChatProgress('');
@@ -1664,7 +1753,7 @@ export function HealthDashboard({
       setExpandedMetricEventIds({});
       setOpenSourceMenuEventId(null);
     }
-  }, [workspace?.rootFolderId]);
+  }, [workspace?.rootFolderId, selectedMemberId, userEmail]);
   useEffect(() => {
     setOpenSourceMenuEventId(null);
   }, [activeTab, selectedMemberId]);
@@ -1674,6 +1763,9 @@ export function HealthDashboard({
   const discoveryAttemptedRef = useRef(false);
   useEffect(() => {
     if (previousUserEmailRef.current === normalizedUserEmail) return;
+    if (previousSelectedMemberIdRef.current && chatMessagesRef.current.length > 0) {
+      saveChatHistory(previousUserEmailRef.current, previousSelectedMemberIdRef.current, chatMessagesRef.current);
+    }
     previousUserEmailRef.current = normalizedUserEmail;
     discoveryAttemptedRef.current = false;
     voiceControllerRef.current?.close();
@@ -1693,16 +1785,19 @@ export function HealthDashboard({
     setProfiles(nextOfflineState.profiles);
     profilesRef.current = nextOfflineState.profiles;
     setCacheOwnerEmail(normalizedUserEmail);
-    setSelectedMemberId(
+    const nextMemberId =
       findMemberForEmail(nextOfflineState.workspace.family.members, userEmail)?.id ||
-        nextOfflineState.workspace.family.members[0]?.id ||
-        '',
-    );
+      nextOfflineState.workspace.family.members[0]?.id ||
+      '';
+    setSelectedMemberId(nextMemberId);
     setDigitizationDraft(null);
     updateIdentityResolutionDraft(null);
     setPendingSubjectMember(null);
     setIsCreatingSubjectMember(false);
-    setChatMessages([]);
+    const loaded = nextMemberId ? loadChatHistory(userEmail, nextMemberId) : [];
+    setChatMessages(loaded);
+    chatMessagesRef.current = loaded;
+    setPendingAttachments([]);
     setIsChatting(false);
     setChatProgress('');
     setOcrRecoveryJobs([]);
@@ -9774,8 +9869,10 @@ export function HealthDashboard({
   }
   async function handleAskAssistant(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!selectedMember || !selectedProfile || !chatInput.trim()) return;
-    const question = chatInput.trim();
+    if (!selectedMember || !selectedProfile || (!chatInput.trim() && pendingAttachments.length === 0)) return;
+    const question = chatInput.trim() || (pendingAttachments.length > 0 ? 'Phân tích tệp tài liệu/hình ảnh đính kèm này giúp tôi' : '');
+    const stagedAttachments = [...pendingAttachments];
+    setPendingAttachments([]);
     chatAbortControllerRef.current?.abort();
     const chatAbortController = new AbortController();
     chatAbortControllerRef.current = chatAbortController;
@@ -9792,7 +9889,16 @@ export function HealthDashboard({
     const timeStr = formatTimeVN(new Date());
     const history = compactHealthAssistantHistory(chatMessages);
     setChatInput('');
-    setChatMessages((prev) => [...prev, { role: 'user', text: question, timestamp: timeStr }]);
+    setChatMessages((prev) => [
+      ...prev,
+      {
+        role: 'user',
+        text: question,
+        timestamp: timeStr,
+        attachments: stagedAttachments.length > 0 ? stagedAttachments : undefined,
+        source: 'chat',
+      },
+    ]);
     setIsChatting(true);
     setChatProgress('Đang tìm trong hồ sơ sức khỏe...');
 
@@ -9950,9 +10056,12 @@ export function HealthDashboard({
         }
         const currentMembers = membersRef.current;
         const effectiveTopic = lookupArgs.topic?.trim() || question;
-        const requestedMember = lookupArgs.memberQuery?.trim()
-          ? findReferencedFamilyMembers(lookupArgs.memberQuery, currentMembers, history)[0]
-          : selectedMember;
+        const requestedMember = resolveLookupTargetMember(
+          lookupArgs.memberQuery,
+          currentMembers,
+          selectedMember.id,
+          history,
+        );
 
         const workingProfiles: Record<string, HealthProfile> = {
           ...profilesRef.current,
@@ -9963,8 +10072,20 @@ export function HealthDashboard({
         }
 
         const extraNotices: string[] = [];
+        const unloadedOtherMembers =
+          requestedMember && !lookupArgs.memberQuery?.trim() && driveAuthorized && isOnline
+            ? currentMembers
+                .filter(
+                  (item) =>
+                    item.id !== requestedMember.id &&
+                    !workingProfiles[item.id] &&
+                    item.profileFileId &&
+                    !isLocalProfileFileId(item.profileFileId),
+                )
+                .slice(0, 6)
+            : [];
         const membersToHydrate = requestedMember
-          ? [requestedMember]
+          ? [requestedMember, ...unloadedOtherMembers]
           : currentMembers.slice(0, 8);
         await Promise.all(
           membersToHydrate.map(async (targetMember) => {
@@ -10095,6 +10216,7 @@ export function HealthDashboard({
         {
           signal: chatAbortController.signal,
           availableFamilyMembers,
+          attachments: stagedAttachments.length > 0 ? stagedAttachments : undefined,
           onLookupFamilyDetails: lookupFamilyDetailsForChat,
           onProgress: (progressMessage) => {
             if (!isCurrentRequest() || !progressMessage) return;
@@ -10160,11 +10282,15 @@ export function HealthDashboard({
       if (isCurrentRequest()) {
         setIsChatting(false);
         setChatProgress('');
+        saveChatHistory(authIdentityRef.current.userEmail, requestMemberId, chatMessagesRef.current);
       }
     }
   }
 
   function stopVoiceConversation() {
+    if (selectedMemberRef.current?.id && chatMessagesRef.current.length > 0) {
+      saveChatHistory(authIdentityRef.current.userEmail, selectedMemberRef.current.id, chatMessagesRef.current);
+    }
     voiceControllerRef.current?.close();
     voiceControllerRef.current = null;
     voiceTurnIdsRef.current = { userMsgId: null, assistantMsgId: null, citations: [] };
@@ -10205,18 +10331,23 @@ export function HealthDashboard({
       const finalAssistantText = sanitizeAssistantResponseText(voiceTranscriptDraftRef.current.assistant);
       if (assistantMsgId && finalAssistantText) {
         const finalTime = formatTimeVN(new Date());
-        setChatMessages((prev) =>
-          prev.map((msg) =>
+        setChatMessages((prev) => {
+          const updated = prev.map((msg) =>
             msg.id === assistantMsgId
               ? {
                   ...msg,
                   text: finalAssistantText,
                   citations: citations.length > 0 ? citations : msg.citations,
                   timestamp: msg.timestamp || finalTime,
+                  source: 'voice' as const,
                 }
               : msg,
-          ),
-        );
+          );
+          if (selectedMemberRef.current?.id) {
+            saveChatHistory(authIdentityRef.current.userEmail, selectedMemberRef.current.id, updated);
+          }
+          return updated;
+        });
       }
       voiceTurnIdsRef.current = { userMsgId: null, assistantMsgId: null, citations: [] };
       voiceTranscriptDraftRef.current = { user: '', assistant: '' };
@@ -10255,9 +10386,9 @@ export function HealthDashboard({
           setChatMessages((prev) => {
             const exists = prev.some((m) => m.id === msgId);
             if (!exists) {
-              return [...prev, { id: msgId, role: 'user', text: merged, timestamp: timeStr }];
+              return [...prev, { id: msgId, role: 'user', text: merged, timestamp: timeStr, source: 'voice' }];
             }
-            return prev.map((m) => (m.id === msgId ? { ...m, text: merged } : m));
+            return prev.map((m) => (m.id === msgId ? { ...m, text: merged, source: 'voice' } : m));
           });
         },
         onOutputTranscript: (fragment) => {
@@ -10279,7 +10410,7 @@ export function HealthDashboard({
           setChatMessages((prev) => {
             const exists = prev.some((m) => m.id === msgId);
             if (!exists) {
-              return [...prev, { id: msgId, role: 'assistant', text: merged, citations }];
+              return [...prev, { id: msgId, role: 'assistant', text: merged, citations, source: 'voice' }];
             }
             return prev.map((m) =>
               m.id === msgId
@@ -10287,6 +10418,7 @@ export function HealthDashboard({
                     ...m,
                     text: merged,
                     citations: citations.length > 0 ? citations : m.citations,
+                    source: 'voice',
                   }
                 : m,
             );
@@ -10345,9 +10477,11 @@ export function HealthDashboard({
           }, 22_000);
           try {
             const familyMembers = membersRef.current;
-            const requestedMember = args.memberQuery?.trim()
-              ? findReferencedFamilyMembers(args.memberQuery, familyMembers, [])[0]
-              : familyMembers.find((item) => item.id === selectedMemberIdRef.current);
+            const requestedMember = resolveLookupTargetMember(
+              args.memberQuery,
+              familyMembers,
+              selectedMemberIdRef.current,
+            );
             if (!requestedMember) {
               return executeFamilyHealthLookup({
                 members: familyMembers,
@@ -12975,6 +13109,28 @@ export function HealthDashboard({
                             key={index}
                             className="ml-auto flex max-w-[85%] flex-col items-end sm:max-w-[75%]"
                           >
+                            {Boolean(msg.attachments?.length) && (
+                              <div className="mb-1.5 flex flex-wrap justify-end gap-1.5">
+                                {msg.attachments?.map((att) => (
+                                  <div
+                                    key={att.id}
+                                    className="flex items-center gap-1.5 rounded-lg border border-emerald-200/80 bg-emerald-50/90 px-2 py-1 text-xs text-emerald-900 shadow-2xs"
+                                  >
+                                    {att.dataUrl ? (
+                                      <img src={att.dataUrl} alt={att.name} className="h-5 w-5 rounded object-cover" />
+                                    ) : (
+                                      <FileText className="h-3.5 w-3.5 text-emerald-700 shrink-0" />
+                                    )}
+                                    <span className="max-w-[130px] truncate font-medium" title={att.name}>
+                                      {att.name}
+                                    </span>
+                                    <span className="text-[10px] text-emerald-600/80">
+                                      ({Math.round(att.size / 1024)} KB)
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
                             <div className="break-words rounded-2xl rounded-br-md bg-emerald-600 px-3.5 py-2.5 text-[13.5px] leading-relaxed text-white whitespace-normal [overflow-wrap:anywhere]">
                               {renderAssistantMessage(
                                 msg.text,
@@ -12982,9 +13138,15 @@ export function HealthDashboard({
                                 false,
                               )}
                             </div>
-                            {msg.timestamp && (
-                              <span className="mt-1 px-1 text-[10px] text-slate-400">{msg.timestamp}</span>
-                            )}
+                            <div className="mt-1 flex items-center gap-1.5 px-1 text-[10px] text-slate-400">
+                              {msg.source === 'voice' && (
+                                <span className="inline-flex items-center gap-0.5 text-emerald-600 font-medium">
+                                  <Mic className="h-3 w-3" />
+                                  <span>Thoại</span>
+                                </span>
+                              )}
+                              {msg.timestamp && <span>{msg.timestamp}</span>}
+                            </div>
                           </div>
                         ) : (
                           <div
@@ -13002,24 +13164,32 @@ export function HealthDashboard({
                             </div>
                             {Boolean(msg.citations?.length) && (
                               <div className="mt-2.5 flex w-full flex-wrap gap-1.5">
-                                {msg.citations?.map((citation, citationIndex) => (
-                                  <a
-                                    key={citation.url}
-                                    href={citation.url}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="inline-flex max-w-full items-center gap-1 rounded-full border border-emerald-100 bg-emerald-50/50 px-2.5 py-1 text-[11px] font-medium text-emerald-800 hover:bg-emerald-50"
-                                    aria-label={`Nguồn tham khảo ${citationIndex + 1}: ${citation.title}`}
-                                  >
-                                    <ExternalLink className="h-3 w-3 shrink-0" />
-                                    <span className="truncate">{`[${citationIndex + 1}] ${citation.title}`}</span>
-                                  </a>
-                                ))}
+                                {msg.citations?.map((citation, citationIndex) => {
+                                  const citationUrl = (citation as any).url || '#';
+                                  return (
+                                    <a
+                                      key={citationUrl !== '#' ? citationUrl : (citation.recordId || citation.title + citationIndex)}
+                                      href={citationUrl}
+                                      {...(citationUrl !== '#' ? { target: '_blank', rel: 'noopener noreferrer' } : {})}
+                                      className="inline-flex max-w-full items-center gap-1 rounded-full border border-emerald-100 bg-emerald-50/50 px-2.5 py-1 text-[11px] font-medium text-emerald-800 hover:bg-emerald-50"
+                                      aria-label={`Nguồn tham khảo ${citationIndex + 1}: ${citation.title}`}
+                                    >
+                                      <ExternalLink className="h-3 w-3 shrink-0" />
+                                      <span className="truncate">{`[${citationIndex + 1}] ${citation.title}`}</span>
+                                    </a>
+                                  );
+                                })}
                               </div>
                             )}
-                            {msg.timestamp && (
-                              <span className="mt-1.5 text-[10px] text-slate-400">{msg.timestamp}</span>
-                            )}
+                            <div className="mt-1.5 flex items-center gap-1.5 text-[10px] text-slate-400">
+                              {msg.source === 'voice' && (
+                                <span className="inline-flex items-center gap-0.5 text-teal-600 font-medium">
+                                  <AudioLines className="h-3 w-3" />
+                                  <span>Thoại AI</span>
+                                </span>
+                              )}
+                              {msg.timestamp && <span>{msg.timestamp}</span>}
+                            </div>
                           </div>
                         )
                       ))
@@ -13090,16 +13260,75 @@ export function HealthDashboard({
                     </div>
                   )}
 
+                  {pendingAttachments.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-2 border-t border-slate-100 bg-slate-50/90 px-3 py-2 sm:px-5">
+                      <span className="text-[11px] font-semibold text-slate-600">Đính kèm ({pendingAttachments.length}/5):</span>
+                      {pendingAttachments.map((att) => (
+                        <div
+                          key={att.id}
+                          className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs shadow-2xs"
+                        >
+                          {att.dataUrl ? (
+                            <img src={att.dataUrl} alt={att.name} className="h-5 w-5 rounded object-cover" />
+                          ) : (
+                            <FileText className="h-4 w-4 text-emerald-600 shrink-0" />
+                          )}
+                          <span className="max-w-[110px] sm:max-w-[160px] truncate font-medium text-slate-700" title={att.name}>
+                            {att.name}
+                          </span>
+                          <span className="text-[10px] text-slate-400">
+                            ({Math.round(att.size / 1024)} KB)
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleRemovePendingAttachment(att.id)}
+                            aria-label={`Xóa đính kèm ${att.name}`}
+                            className="ml-0.5 rounded-full p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600 active:scale-95"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
                   {voiceState === 'idle' || voiceState === 'error' ? (
                     <form
                       onSubmit={(e) => void handleAskAssistant(e)}
                       className="flex shrink-0 items-end gap-2 border-t border-slate-100 bg-white px-3 py-2.5 sm:px-5 sm:py-3"
                     >
                       <input
+                        type="file"
+                        ref={chatAttachmentInputRef}
+                        accept="image/*,application/pdf,text/plain,text/csv"
+                        multiple
+                        className="hidden"
+                        onChange={(e) => void handleChatAttachmentChange(e)}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => chatAttachmentInputRef.current?.click()}
+                        aria-label="Đính kèm tệp tài liệu hoặc hình ảnh"
+                        title="Đính kèm tài liệu (PDF, văn bản) hoặc hình ảnh để hỏi trợ lý AI"
+                        disabled={isChatting}
+                        className={`relative flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border transition active:scale-95 disabled:cursor-not-allowed disabled:opacity-40 ${
+                          pendingAttachments.length > 0
+                            ? 'border-emerald-300 bg-emerald-50 text-emerald-700 font-bold shadow-2xs'
+                            : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                        }`}
+                      >
+                        <Paperclip className="h-4 w-4" />
+                        {pendingAttachments.length > 0 && (
+                          <span className="absolute -top-1 -right-1 flex h-4 w-4 items-center justify-center rounded-full bg-emerald-600 text-[9px] font-bold text-white shadow-2xs">
+                            {pendingAttachments.length}
+                          </span>
+                        )}
+                      </button>
+                      <input
                         type="text"
                         value={chatInput}
                         onChange={(e) => setChatInput(e.target.value)}
-                        placeholder="Nhập câu hỏi..."
+                        placeholder={pendingAttachments.length > 0 ? "Hỏi về tệp đính kèm này..." : "Nhập câu hỏi..."}
                         aria-label={`Hỏi về hồ sơ sức khỏe của ${selectedMember?.name || 'thành viên'}`}
                         enterKeyHint="send"
                         disabled={isChatting}
@@ -13112,7 +13341,7 @@ export function HealthDashboard({
                         title="Trò chuyện thoại 2 chiều trực tiếp với Trợ lý AI"
                         disabled={isChatting || !selectedMember || !selectedProfile}
                         className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl transition active:scale-95 disabled:cursor-not-allowed disabled:opacity-40 ${
-                          chatInput.trim()
+                          chatInput.trim() || pendingAttachments.length > 0
                             ? 'border border-slate-200 bg-slate-50 text-emerald-700 hover:bg-emerald-50'
                             : 'bg-emerald-600 text-white shadow-sm hover:bg-emerald-700'
                         }`}
@@ -13133,9 +13362,9 @@ export function HealthDashboard({
                         <button
                           type="submit"
                           aria-label="Gửi câu hỏi"
-                          disabled={!chatInput.trim()}
+                          disabled={!chatInput.trim() && pendingAttachments.length === 0}
                           className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl transition active:scale-95 disabled:cursor-not-allowed disabled:opacity-40 ${
-                            chatInput.trim()
+                            chatInput.trim() || pendingAttachments.length > 0
                               ? 'bg-emerald-600 text-white shadow-sm hover:bg-emerald-700'
                               : 'border border-slate-200 bg-slate-100 text-slate-400'
                           }`}

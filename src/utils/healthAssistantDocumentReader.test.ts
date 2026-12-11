@@ -268,4 +268,35 @@ describe('healthAssistantDocumentReader', () => {
     expect(downloadDriveFileMock).not.toHaveBeenCalled();
     expect(offlineAutoResult.failures).toEqual([]);
   });
+
+  it('reads matching unindexed Drive sources for bare clinical topic queries when no indexed matches exist yet', async () => {
+    const profile = makeProfile();
+    profile.timeline = [];
+    profile.sources = [{
+      driveFileId: 'breast-cancer-pdf',
+      fileName: 'ho-so-ung-thu-vu-2024.pdf',
+      mimeType: 'application/pdf',
+      uploadedAt: '2024-06-06T08:00:00.000Z',
+      status: 'pending',
+    }];
+    downloadDriveFileMock.mockResolvedValue(new Blob(['pdf bytes'], { type: 'application/pdf' }));
+    extractHealthEventWithProgressMock.mockResolvedValue({
+      extracted: {},
+      contentIndexPages: ['Ung thư vú phải cTisN0M0 đã phẫu thuật.'],
+      contentIndexComplete: true,
+      totalPages: 1,
+      processedPages: 1,
+    });
+
+    const result = await prepareHealthAssistantProfiles(
+      'ung thư vú',
+      [{ member, profile }],
+      { canReadDriveSources: true, autoReadMissingEvidence: true },
+    );
+
+    expect(downloadDriveFileMock).toHaveBeenCalledOnce();
+    expect(result.entries[0].profile.sources[0].contentIndexPages).toContain(
+      'Ung thư vú phải cTisN0M0 đã phẫu thuật.',
+    );
+  });
 });

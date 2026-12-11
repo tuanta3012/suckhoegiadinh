@@ -171,28 +171,69 @@ export function buildCurrentHealthSnapshot(
     );
   }
 
-  const trackedConditions = (profile.medicalHistory?.chronicConditions || [])
-    .filter((condition) => normalizeVietnamese(condition.status || '') !== 'resolved')
-    .map((condition) => ({
-      name: cleanText(condition.condition) || '',
+  const trackedConditions: CurrentHealthSnapshot['trackedConditions'] = [];
+  const seenTrackedConditions = new Set<string>();
+  for (const condition of profile.medicalHistory?.chronicConditions || []) {
+    if (normalizeVietnamese(condition.status || '') === 'resolved') continue;
+    const name = cleanText(condition.condition) || '';
+    const key = normalizeVietnamese(name);
+    if (!name || !key || seenTrackedConditions.has(key)) continue;
+    seenTrackedConditions.add(key);
+    trackedConditions.push({
+      name,
       ...(cleanText(condition.status) ? { status: cleanText(condition.status) } : {}),
       ...(cleanText(condition.diagnosedYear, 20) ? { since: cleanText(condition.diagnosedYear, 20) } : {}),
-    }))
-    .filter((condition) => condition.name)
-    .slice(0, 8);
+    });
+    if (trackedConditions.length >= 8) break;
+  }
+  if (trackedConditions.length < 8 && Array.isArray(profile.aiDeepAnalysis?.chronicSurveillance)) {
+    for (const item of profile.aiDeepAnalysis.chronicSurveillance) {
+      const record = item as unknown as Record<string, unknown> | undefined;
+      const name = cleanText(record?.conditionName ?? record?.condition) || '';
+      const key = normalizeVietnamese(name);
+      if (!name || !key || seenTrackedConditions.has(key)) continue;
+      if (
+        Array.from(seenTrackedConditions).some(
+          (existing) => existing.includes(key) || key.includes(existing),
+        )
+      ) {
+        continue;
+      }
+      const status = cleanText(record?.status ?? record?.currentStatus);
+      if (normalizeVietnamese(status || '') === 'resolved') continue;
+      seenTrackedConditions.add(key);
+      trackedConditions.push({
+        name,
+        ...(status ? { status } : {}),
+      });
+      if (trackedConditions.length >= 8) break;
+    }
+  }
 
   const seenDiagnoses = new Set<string>();
   const recentDiagnoses: CurrentHealthSnapshot['recentDiagnoses'] = [];
+  const overflowDiagnoses: Array<{ key: string; entry: { name: string; date: string } }> = [];
   for (const event of events) {
+    let addedForEvent = 0;
     for (const diagnosis of event.diagnoses || []) {
       const name = cleanText(diagnosis);
       const key = normalizeVietnamese(name || '');
       if (!name || !key || seenDiagnoses.has(key)) continue;
       seenDiagnoses.add(key);
-      recentDiagnoses.push({ name, date: eventDate(event) });
+      const entry = { name, date: eventDate(event) };
+      if (addedForEvent < 2 && recentDiagnoses.length < 8) {
+        recentDiagnoses.push(entry);
+        addedForEvent += 1;
+      } else {
+        overflowDiagnoses.push({ key, entry });
+      }
+    }
+  }
+  if (recentDiagnoses.length < 8 && overflowDiagnoses.length > 0) {
+    for (const item of overflowDiagnoses) {
+      recentDiagnoses.push(item.entry);
       if (recentDiagnoses.length >= 8) break;
     }
-    if (recentDiagnoses.length >= 8) break;
   }
 
   const latestRegimenEvent = events.find(

@@ -192,6 +192,16 @@ function getAnalysisContext(profile: HealthProfile) {
     healthScore: analysis.healthScore,
     overallAssessment: analysis.overallAssessment,
     criticalAlerts: analysis.roadmap?.criticalAlerts?.slice(0, 8) || [],
+    chronicSurveillance: Array.isArray(analysis.chronicSurveillance)
+      ? analysis.chronicSurveillance.slice(0, 8).map((item) => {
+          const record = item as unknown as Record<string, unknown>;
+          return {
+            condition: (record.conditionName || record.condition || '') as string,
+            status: (record.status || record.currentStatus) as string | undefined,
+            recommendation: (record.recommendation || record.surveillanceGoal) as string | undefined,
+          };
+        })
+      : [],
     velocityTrends: analysis.velocityTrends.slice(0, 8).map((trend) => ({
       parameter: trend.metricName,
       direction: trend.trendDirection,

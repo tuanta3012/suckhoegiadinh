@@ -799,4 +799,131 @@ describe('healthAssistantRetrieval', () => {
       ),
     ).toBe(true);
   });
+
+  it('retains compound biomarkers like CA 15-3 inside large lab panels instead of truncating past 10 metrics', () => {
+    const entry = makeProfile('m-large-panel', 'Vũ Thị Tú Anh');
+    const fillerMetrics = Array.from({ length: 50 }, (_, idx) => ({
+      name: `Sinh hóa thường quy ${idx + 1}`,
+      value: 10 + idx,
+      unit: 'U/L',
+      status: 'normal' as const,
+    }));
+    entry.profile.timeline = [{
+      id: 'evt-large',
+      sourceFileId: 'panel-pdf',
+      sourceFileName: 'kham-dinh-ky-080626.pdf',
+      type: 'test_result',
+      title: 'Khám sức khỏe định kỳ',
+      date: '2026-06-08',
+      diagnoses: [],
+      medications: [],
+      metrics: [
+        ...fillerMetrics,
+        {
+          name: 'Định lượng CA 15 - 3 (Cancer Antigen 15- 3)',
+          standardKey: 'CA_15_3',
+          value: 18.05,
+          unit: 'U/L',
+          refRange: '< 28',
+          status: 'normal',
+        },
+      ],
+      recordedAt: '2026-06-08T08:00:00.000Z',
+    }];
+
+    const chatEvents = retrieveAssistantMatchedEvents('CA 15-3 bao nhiêu?', [entry], 'chat');
+    const voiceEvents = retrieveAssistantMatchedEvents('CA 15-3 bao nhiêu?', [entry], 'voice');
+
+    expect(chatEvents).toHaveLength(1);
+    expect((chatEvents[0].metrics as Array<{ name: string }>)[0]?.name).toContain('CA 15 - 3');
+    expect(voiceEvents[0].metrics).toEqual([
+      expect.objectContaining({ name: 'Định lượng CA 15 - 3 (Cancer Antigen 15- 3)', value: 18.05 }),
+    ]);
+  });
+
+  it('disambiguates Vietnamese diacritics, single-char Hepatitis B noise, and recency-ordered prescriptions', () => {
+    const entry = makeProfile('m-vn-precision', 'Vũ Thị Tú Anh');
+    entry.profile.timeline = [
+      {
+        id: 'evt-fungi',
+        sourceFileId: 'src-fungi',
+        sourceFileName: 'soi-tuoi-2024.pdf',
+        type: 'test_result',
+        title: 'Soi tươi dịch',
+        date: '2024-06-01',
+        diagnoses: [],
+        medications: [],
+        metrics: [{ name: 'TẾ BÀO NẤM DẠNG MEN', value: 'Âm tính', unit: '', status: 'normal' }],
+        recordedAt: '2024-06-01T08:00:00.000Z',
+      },
+      {
+        id: 'evt-pathology',
+        sourceFileId: 'src-path',
+        sourceFileName: 'mo-benh-hoc-2024.pdf',
+        type: 'test_result',
+        title: 'MÔ BỆNH HỌC',
+        date: '2024-06-03',
+        diagnoses: ['Carcinoma tuyến vú tại chỗ'],
+        medications: [],
+        metrics: [],
+        recordedAt: '2024-06-03T08:00:00.000Z',
+      },
+      {
+        id: 'evt-old-med',
+        sourceFileId: 'src-med-old',
+        sourceFileName: 'don-thuoc-2025.pdf',
+        type: 'prescription',
+        title: 'Đơn thuốc khám nội',
+        date: '2025-12-01',
+        diagnoses: ['Đái tháo đường'],
+        medications: [{ name: 'Metformin', dosage: '500mg' }],
+        metrics: [],
+        recordedAt: '2025-12-01T08:00:00.000Z',
+      },
+      {
+        id: 'evt-liver-lipid-hbv',
+        sourceFileId: 'src-hbv',
+        sourceFileName: 'xet-nghiem-080626.pdf',
+        type: 'test_result',
+        title: 'Xét nghiệm tổng quát 2026',
+        date: '2026-06-08',
+        diagnoses: [],
+        medications: [],
+        metrics: [
+          { name: 'Đo hoạt độ ALT (GPT)', value: 35.2, unit: 'U/L', status: 'normal' },
+          { name: 'Cholesterol toàn phần', value: 4.8, unit: 'mmol/L', status: 'normal' },
+          { name: 'HBsAg miễn dịch tự động', value: 'NEG 0.882', unit: 'COI', status: 'normal' },
+        ],
+        recordedAt: '2026-06-08T08:00:00.000Z',
+      },
+      {
+        id: 'evt-new-med',
+        sourceFileId: 'src-med-new',
+        sourceFileName: 'kham-da-day-041226.pdf',
+        type: 'prescription',
+        title: 'Niêm mạc dạ dày + virus H.pylori',
+        date: '2026-12-04',
+        diagnoses: ['Viêm dạ dày HP (+)'],
+        medications: [{ name: 'Esomeprazol', dosage: '40mg' }],
+        metrics: [],
+        recordedAt: '2026-12-04T08:00:00.000Z',
+      },
+    ];
+
+    const liverEvidence = retrieveHealthAssistantEvidence('chỉ số gan thận năm 2026', [entry]);
+    expect(liverEvidence.some((item) => item.excerpt.includes('TẾ BÀO NẤM'))).toBe(false);
+    expect(liverEvidence.some((item) => item.excerpt.includes('ALT'))).toBe(true);
+
+    const lipidEvents = retrieveRelevantHealthEvents('mỡ máu cholesterol', [entry], 2);
+    expect(lipidEvents[0].event.id).toBe('evt-liver-lipid-hbv');
+
+    const hbvEvents = retrieveRelevantHealthEvents('viêm gan B', [entry], 2);
+    expect(hbvEvents[0].event.id).toBe('evt-liver-lipid-hbv');
+
+    const breastCancerEvents = retrieveRelevantHealthEvents('K vú', [entry], 2);
+    expect(breastCancerEvents[0].event.id).toBe('evt-pathology');
+
+    const recentMedEvents = retrieveRelevantHealthEvents('thuốc đang uống gần nhất', [entry], 2);
+    expect(recentMedEvents[0].event.id).toBe('evt-new-med');
+  });
 });

@@ -12,6 +12,7 @@ import {
   HEALTH_VOICE_TOOL_DECLARATIONS,
   mergeVoiceTranscriptFragment,
   resetValidatedLiveVoiceCache,
+  resolveLookupTargetMember,
   resolveValidatedLiveVoiceName,
   sanitizeVoiceTranscriptText,
 } from './healthVoiceAssistant';
@@ -576,5 +577,104 @@ describe('healthVoiceAssistant', () => {
     expect(prompt).toContain('Kỳ kinh gần nhất khi nào?');
     expect(prompt).toContain('2026-12-03');
     expect(prompt).toContain('lookupFamilyHealthDetails');
+  });
+
+  it('retains matched historical events/evidence when recent snapshot is heavy and resolves STT/generic member queries', async () => {
+    const denseRecentSnapshotProfile: HealthProfile = {
+      ...sampleProfiles.m1,
+      timeline: [
+        {
+          id: 'gi-latest-1',
+          date: '2026-12-04',
+          recordedAt: '2026-12-04T08:00:00.000Z',
+          type: 'prescription',
+          title: 'Khám tiêu hóa và điều trị H.pylori rất dài với nhiều đơn thuốc',
+          sourceFileId: 's-gi-1',
+          sourceFileName: 'don_thuoc_gi.pdf',
+          diagnoses: Array.from({ length: 6 }, (_, i) => `Viêm dạ dày tá tràng có chuyển sản ruột mã K29.${i} cần theo dõi`),
+          medications: Array.from({ length: 6 }, (_, i) => ({
+            name: `Thuốc phác đồ tiệt trừ H.pylori số ${i + 1}`,
+            dosage: '500mg uống 2 lần mỗi ngày',
+            frequency: 'Sáng và tối sau ăn 30 phút',
+            duration: '14 ngày liên tục',
+            instructions: 'Không tự ý ngưng thuốc giữa chừng kể cả khi hết triệu chứng',
+          })),
+          metrics: Array.from({ length: 6 }, (_, i) => ({
+            name: `Men gan AST/ALT bất thường số ${i + 1}`,
+            value: 85 + i,
+            unit: 'U/L',
+            status: 'warning_high',
+            refRange: '10 - 35 U/L',
+          })),
+          recommendations: [
+            'Nội soi kiểm tra lại sau 6 tháng điều trị diệt HP để đánh giá lành niêm mạc.',
+          ],
+        },
+        {
+          id: 'breast-2024-surgery',
+          date: '2024-06-06',
+          recordedAt: '2024-06-06T08:00:00.000Z',
+          type: 'discharge',
+          title: 'Mổ vú',
+          sourceFileId: 's-breast-1',
+          sourceFileName: 'giay-ra-vien-mo-vu.pdf',
+          diagnoses: ['Ung thư vú phải cTisN0M0 (C50)', 'Ung thư biểu mô ống tại chỗ độ 2'],
+          medications: [],
+          metrics: [],
+          hospitalization: {
+            surgicalNotes: 'Phẫu thuật cắt tuyến vú phải bảo tồn da và tái tạo tức thì.',
+          },
+        },
+        {
+          id: 'breast-2026-followup',
+          date: '2026-09-21',
+          recordedAt: '2026-09-21T08:00:00.000Z',
+          type: 'medical_report',
+          title: 'Tái khám vú',
+          sourceFileId: 's-breast-2',
+          sourceFileName: 'tai-kham-vu-210926.pdf',
+          diagnoses: ['Ung thư vú phải pTisN0M0 đã mổ tái tạo (C50.9)'],
+          medications: [],
+          metrics: [],
+        },
+      ],
+      sources: [
+        {
+          driveFileId: 's-breast-1',
+          fileName: 'giay-ra-vien-mo-vu.pdf',
+          mimeType: 'application/pdf',
+          uploadedAt: '2024-06-07T00:00:00.000Z',
+          status: 'processed',
+          contentIndexPages: ['Chẩn đoán ra viện: Ung thư vú phải cTisN0M0, đã phẫu thuật cắt tuyến vú tái tạo.'],
+          contentIndexComplete: true,
+        },
+      ],
+    };
+
+    const voiceLookup = await executeFamilyHealthLookup({
+      members: sampleMembers,
+      profiles: { ...sampleProfiles, m1: denseRecentSnapshotProfile },
+      selectedMemberId: 'm1',
+      topic: 'ung thư vú',
+      mode: 'voice',
+    });
+
+    expect(voiceLookup.found).toBe(true);
+    expect(JSON.stringify(voiceLookup).length).toBeLessThan(5_800);
+    expect((voiceLookup.events as unknown[]).length).toBeGreaterThanOrEqual(2);
+    expect(JSON.stringify(voiceLookup.events)).toContain('Ung thư vú');
+    expect((voiceLookup.evidence as unknown[]).length).toBeGreaterThanOrEqual(1);
+
+    const recovery = buildVoiceLookupRecoveryPrompt('ung thư vú', {
+      ...voiceLookup,
+      currentHealthSnapshot: { large: 'x'.repeat(5_000) },
+    });
+    expect(recovery.length).toBeLessThan(7_200);
+    expect(recovery).toContain('searchAudit');
+    expect(recovery).toContain('Ung thư vú');
+
+    expect(resolveLookupTargetMember('Vũ Thị Thu Anh', sampleMembers, 'm2')?.id).toBe('m1');
+    expect(resolveLookupTargetMember('bệnh nhân', sampleMembers, 'm1')?.id).toBe('m1');
+    expect(resolveLookupTargetMember('Người không có trong gia đình', sampleMembers, 'm1')).toBeUndefined();
   });
 });

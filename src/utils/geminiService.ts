@@ -75,12 +75,14 @@ import { sanitizeAssistantResponseText } from './assistantMessageFormatting';
 import {
   buildCurrentHealthSnapshot,
 } from './healthCurrentSnapshot';
+import { normalizeVietnamese } from './formatters';
 import {
   ensureHealthAssistantSearchIndex,
   retrieveAssistantMatchedEvents,
   retrieveHealthAssistantEvidence,
   sanitizeHealthAssistantValue,
   sanitizeHealthEventForAssistant,
+  type HealthAssistantEvidence,
 } from './healthAssistantRetrieval';
 import {
   isBillingOrTechnicalNoiseKey,
@@ -316,6 +318,8 @@ type AssistantPromptProfile = Omit<HealthProfile, 'timeline' | 'member'> & {
   detailedHealthLookup?: Record<string, unknown>;
 };
 
+import { type ChatAttachment } from './healthAssistantChatHistory';
+
 export type HealthAssistantLookupHandler = (args: {
   memberQuery?: string;
   topic?: string;
@@ -326,6 +330,7 @@ export interface HealthAssistantCallOptions {
   onProgress?: (message: string) => void;
   onLookupFamilyDetails?: HealthAssistantLookupHandler;
   availableFamilyMembers?: Array<{ memberName: string; role?: string }>;
+  attachments?: ChatAttachment[];
 }
 
 const MAX_ASSISTANT_PROFILE_CHARACTERS = 28_000;
@@ -351,18 +356,45 @@ function createFallbackChatLookupHandler(
     });
 }
 
+function isSubstantiveAssistantEvidence(item: HealthAssistantEvidence): boolean {
+  if (item.sourceType === 'profile') {
+    return !item.field?.startsWith('member.');
+  }
+  return Boolean(item.completeness) || Boolean(item.field?.startsWith('Nội dung OCR'));
+}
+
+function isBroadComprehensiveQuery(question: string): boolean {
+  const normalized = normalizeVietnamese(question);
+  if (!normalized) return false;
+  return /\b(?:toan bo|tat ca|tong hop|liet ke|so sanh|tu truoc den nay|qua cac nam|nhieu nam)\b/.test(normalized);
+}
+
 function hasSufficientMatchedDataForQuestion(
   question: string,
   compactedProfile: AssistantPromptProfile,
   compactedFamilyContexts: Array<{ profile: AssistantPromptProfile }>,
 ): boolean {
+  const primarySubstantiveEvidence = compactedProfile.assistantRetrievedEvidence.filter(
+    isSubstantiveAssistantEvidence,
+  );
+  const overviewRecord = (compactedProfile as { assistantOverview?: { timelineCatalog?: { totalEvents?: number } } })
+    .assistantOverview;
+  const totalTimelineEvents = overviewRecord?.timelineCatalog?.totalEvents ?? compactedProfile.timeline.length;
+
+  if (
+    isBroadComprehensiveQuery(question) &&
+    totalTimelineEvents > compactedProfile.assistantMatchedEvents.length
+  ) {
+    return false;
+  }
+
   const hasMatchedPrimary =
     compactedProfile.assistantMatchedEvents.length > 0 ||
-    compactedProfile.assistantRetrievedEvidence.length > 0;
+    primarySubstantiveEvidence.length > 0;
   const hasMatchedFamily = compactedFamilyContexts.some(
     (ctx) =>
       ctx.profile.assistantMatchedEvents.length > 0 ||
-      ctx.profile.assistantRetrievedEvidence.length > 0,
+      ctx.profile.assistantRetrievedEvidence.some(isSubstantiveAssistantEvidence),
   );
   const hasMenstrualMatch =
     isMenstrualHealthQuery(question) &&
@@ -371,37 +403,126 @@ function hasSufficientMatchedDataForQuestion(
   return hasMatchedPrimary || hasMatchedFamily || hasMenstrualMatch;
 }
 
+function shrinkPromptEventList(events: Array<Record<string, unknown>>, maxItemChars: number): boolean {
+  let changed = false;
+  for (let index = 0; index < events.length; index++) {
+    const item = events[index];
+    if (JSON.stringify(item).length <= maxItemChars) continue;
+    const copy = { ...item };
+    for (const dropKey of ['extractedData', 'advice', 'recommendations', 'hospitalization', 'imagingResults', 'physicalExam', 'vitals'] as const) {
+      if (dropKey in copy) {
+        delete copy[dropKey];
+        changed = true;
+        if (JSON.stringify(copy).length <= maxItemChars) break;
+      }
+    }
+    if (Array.isArray(copy.medications) && copy.medications.length > 2) {
+      copy.medications = copy.medications.slice(0, 2);
+      changed = true;
+    }
+    if (Array.isArray(copy.metrics) && copy.metrics.length > 3) {
+      copy.metrics = copy.metrics.slice(0, 3);
+      changed = true;
+    }
+    events[index] = copy;
+  }
+  return changed;
+}
+
 function attachDetailedLookupWithinBudget(
   promptProfile: AssistantPromptProfile,
   lookupResult: Record<string, unknown>,
 ): void {
-  const clone: Record<string, unknown> = { ...lookupResult };
+  const clone: Record<string, unknown> = {
+    ...lookupResult,
+    ...(Array.isArray(lookupResult.events)
+      ? { events: lookupResult.events.map((item) => ({ ...(item as Record<string, unknown>) })) }
+      : {}),
+    ...(Array.isArray(lookupResult.evidence) ? { evidence: [...lookupResult.evidence] } : {}),
+    ...(Array.isArray(lookupResult.recentEventsFallback)
+      ? { recentEventsFallback: [...lookupResult.recentEventsFallback] }
+      : {}),
+    ...(Array.isArray(lookupResult.recentOcrHighlights)
+      ? { recentOcrHighlights: [...lookupResult.recentOcrHighlights] }
+      : {}),
+    ...(Array.isArray(lookupResult.documentCatalog)
+      ? { documentCatalog: [...lookupResult.documentCatalog] }
+      : {}),
+    ...(Array.isArray(lookupResult.timelineCatalog)
+      ? { timelineCatalog: [...lookupResult.timelineCatalog] }
+      : {}),
+    ...(Array.isArray(lookupResult.otherFamilyMatches)
+      ? { otherFamilyMatches: [...lookupResult.otherFamilyMatches] }
+      : {}),
+  };
   promptProfile.detailedHealthLookup = clone;
+
+  const hasLookupMatches =
+    (Array.isArray(clone.events) && clone.events.length > 0) ||
+    (Array.isArray(clone.evidence) && clone.evidence.length > 0) ||
+    (Array.isArray(clone.otherFamilyMatches) && clone.otherFamilyMatches.length > 0);
+
   while (JSON.stringify(promptProfile).length > MAX_ASSISTANT_PROFILE_CHARACTERS) {
-    if (Array.isArray(clone.recentOcrHighlights) && clone.recentOcrHighlights.length > 0) {
-      clone.recentOcrHighlights = clone.recentOcrHighlights.slice(0, clone.recentOcrHighlights.length - 1);
-    } else if (Array.isArray(clone.evidence) && clone.evidence.length > 1) {
-      clone.evidence = clone.evidence.slice(0, clone.evidence.length - 1);
-    } else if (Array.isArray(clone.recentEventsFallback) && clone.recentEventsFallback.length > 1) {
-      clone.recentEventsFallback = clone.recentEventsFallback.slice(0, clone.recentEventsFallback.length - 1);
-    } else if (Array.isArray(clone.events) && clone.events.length > 1) {
-      clone.events = clone.events.slice(0, clone.events.length - 1);
-    } else if ('assistantOverview' in clone) {
+    if ('assistantOverview' in clone) {
       delete clone.assistantOverview;
+    } else if ('currentHealthSnapshot' in clone) {
+      delete clone.currentHealthSnapshot;
+    } else if (Array.isArray(clone.recentOcrHighlights) && clone.recentOcrHighlights.length > 0) {
+      clone.recentOcrHighlights.pop();
+    } else if (Array.isArray(clone.documentCatalog) && clone.documentCatalog.length > (hasLookupMatches ? 0 : 5)) {
+      clone.documentCatalog.pop();
+    } else if (Array.isArray(clone.timelineCatalog) && clone.timelineCatalog.length > (hasLookupMatches ? 0 : 5)) {
+      clone.timelineCatalog.pop();
+    } else if (Array.isArray(clone.recentEventsFallback) && clone.recentEventsFallback.length > (hasLookupMatches ? 0 : 1)) {
+      clone.recentEventsFallback.pop();
+    } else if (promptProfile.summary.latestExtractedData) {
+      delete promptProfile.summary.latestExtractedData;
+    } else if ('assistantOverview' in promptProfile && (promptProfile as { assistantOverview?: unknown }).assistantOverview) {
+      delete (promptProfile as Partial<AssistantPromptProfile>).assistantOverview;
+    } else if (promptProfile.cycles) {
+      delete promptProfile.cycles;
+    } else if (promptProfile.summary.latestMetrics && Object.keys(promptProfile.summary.latestMetrics).length > 0) {
+      promptProfile.summary.latestMetrics = {};
+    } else if (promptProfile.timeline.length > 1) {
+      promptProfile.timeline.shift();
+    } else if (
+      hasLookupMatches &&
+      Array.isArray(promptProfile.assistantMatchedEvents) &&
+      promptProfile.assistantMatchedEvents.length > 0
+    ) {
+      promptProfile.assistantMatchedEvents.pop();
+    } else if (
+      hasLookupMatches &&
+      Array.isArray(promptProfile.assistantRetrievedEvidence) &&
+      promptProfile.assistantRetrievedEvidence.length > 0
+    ) {
+      promptProfile.assistantRetrievedEvidence.pop();
+    } else if (promptProfile.timeline.length > 0) {
+      promptProfile.timeline.shift();
     } else if ('medicalHistory' in clone) {
       delete clone.medicalHistory;
-    } else if (Array.isArray(clone.documentCatalog) && clone.documentCatalog.length > 5) {
-      clone.documentCatalog = clone.documentCatalog.slice(0, 5);
-    } else if (Array.isArray(clone.timelineCatalog) && clone.timelineCatalog.length > 5) {
-      clone.timelineCatalog = clone.timelineCatalog.slice(0, 5);
-    } else if (Array.isArray(clone.evidence) && clone.evidence.length > 0) {
-      clone.evidence = [];
-    } else if (Array.isArray(clone.events) && clone.events.length > 0) {
-      clone.events = [];
+    } else if (Array.isArray(clone.evidence) && clone.evidence.length > 2) {
+      clone.evidence.pop();
+    } else if (Array.isArray(clone.events) && clone.events.length > 2) {
+      clone.events.pop();
+    } else if (Array.isArray(clone.events) && shrinkPromptEventList(clone.events as Array<Record<string, unknown>>, 1_200)) {
+      continue;
     } else if (Array.isArray(clone.documentCatalog) && clone.documentCatalog.length > 0) {
       delete clone.documentCatalog;
     } else if (Array.isArray(clone.timelineCatalog) && clone.timelineCatalog.length > 0) {
       delete clone.timelineCatalog;
+    } else if (Array.isArray(clone.recentEventsFallback) && clone.recentEventsFallback.length > 0) {
+      delete clone.recentEventsFallback;
+    } else if (Array.isArray(clone.evidence) && clone.evidence.length > 1) {
+      clone.evidence.pop();
+    } else if (Array.isArray(clone.events) && clone.events.length > 1) {
+      clone.events.pop();
+    } else if (promptProfile.currentHealthSnapshot.notableMetrics.length > 0) {
+      promptProfile.currentHealthSnapshot.notableMetrics = [];
+    } else if (promptProfile.currentHealthSnapshot.latestRegimen) {
+      delete promptProfile.currentHealthSnapshot.latestRegimen;
+    } else if (Array.isArray(clone.evidence) && clone.evidence.length > 0 && Array.isArray(clone.events) && clone.events.length > 0) {
+      clone.evidence.pop();
     } else {
       break;
     }
@@ -510,22 +631,23 @@ function compactProfileForAssistant(
   };
 
   while (JSON.stringify(promptProfile).length > MAX_ASSISTANT_PROFILE_CHARACTERS) {
-    if (promptProfile.assistantRetrievedEvidence.length > 3) {
+    if (promptProfile.assistantRetrievedEvidence.length > 4) {
       promptProfile.assistantRetrievedEvidence.pop();
-    } else if (promptProfile.timeline.length > 2) {
-      promptProfile.timeline.shift();
-    } else if (promptProfile.assistantMatchedEvents.length > 1) {
-      promptProfile.assistantMatchedEvents.pop();
     } else if (promptProfile.summary.latestExtractedData) {
       delete promptProfile.summary.latestExtractedData;
-    } else if (promptProfile.medicalHistory) {
-      delete promptProfile.medicalHistory;
+    } else if (promptProfile.timeline.length > 2) {
+      promptProfile.timeline.shift();
     } else if (promptProfile.cycles) {
       delete promptProfile.cycles;
     } else {
       const overviewRecord = (promptProfile as { assistantOverview?: Record<string, unknown> }).assistantOverview;
+      const metricCharts = overviewRecord?.healthMetricCharts as unknown[] | undefined;
       const timelineCatalog = overviewRecord?.timelineCatalog as { items?: unknown[] } | undefined;
       const documentCatalog = overviewRecord?.documentCatalog as { items?: unknown[] } | undefined;
+      if (Array.isArray(metricCharts) && metricCharts.length > 5) {
+        metricCharts.length = 5;
+        continue;
+      }
       if (Array.isArray(timelineCatalog?.items) && timelineCatalog.items.length > 10) {
         timelineCatalog.items.length = Math.max(10, Math.floor(timelineCatalog.items.length / 2));
         continue;
@@ -534,17 +656,35 @@ function compactProfileForAssistant(
         documentCatalog.items.length = Math.max(10, Math.floor(documentCatalog.items.length / 2));
         continue;
       }
-      delete (promptProfile as Partial<AssistantPromptProfile>).assistantOverview;
-      if (JSON.stringify(promptProfile).length <= MAX_ASSISTANT_PROFILE_CHARACTERS) break;
+      if (promptProfile.assistantMatchedEvents.length > 3) {
+        promptProfile.assistantMatchedEvents.pop();
+        continue;
+      }
+      if (promptProfile.medicalHistory) {
+        delete promptProfile.medicalHistory;
+        continue;
+      }
+      if (promptProfile.timeline.length > 1) {
+        promptProfile.timeline.shift();
+        continue;
+      }
+      if (overviewRecord) {
+        delete (promptProfile as Partial<AssistantPromptProfile>).assistantOverview;
+        continue;
+      }
       if (promptProfile.summary.latestMetrics && Object.keys(promptProfile.summary.latestMetrics).length > 0) {
         promptProfile.summary.latestMetrics = {};
-      } else if (promptProfile.assistantRetrievedEvidence.length > 0) {
+      } else if (shrinkPromptEventList(promptProfile.assistantMatchedEvents, 1_350)) {
+        continue;
+      } else if (promptProfile.assistantMatchedEvents.length > 2) {
+        promptProfile.assistantMatchedEvents.pop();
+      } else if (promptProfile.assistantRetrievedEvidence.length > 2) {
         promptProfile.assistantRetrievedEvidence.pop();
       } else if (promptProfile.assistantDocumentReadNotices.length > 0) {
         promptProfile.assistantDocumentReadNotices.pop();
       } else if (promptProfile.timeline.length > 0) {
         promptProfile.timeline.shift();
-      } else if (promptProfile.assistantMatchedEvents.length > 0) {
+      } else if (promptProfile.assistantMatchedEvents.length > 1) {
         promptProfile.assistantMatchedEvents.pop();
       } else {
         break;
@@ -731,12 +871,31 @@ async function runDirectGeminiFallback<T>(
       detailLevel,
       availableFamilyMembers,
     );
+    const rawAttachments = Array.isArray(body.attachments) ? body.attachments : [];
+    const validatedAttachments = rawAttachments
+      .filter((att: any) => att && typeof att.mimeType === 'string' && typeof att.base64Data === 'string' && att.base64Data)
+      .slice(0, 5);
+    const attachmentParts = validatedAttachments.map((att: any) => ({
+      inlineData: {
+        mimeType: att.mimeType,
+        data: att.base64Data,
+      },
+    }));
+    const attachmentNotice =
+      validatedAttachments.length > 0
+        ? `\n\n[TỆP ĐÍNH KÈM TỪ NGƯỜI DÙNG]: Người dùng có đính kèm ${validatedAttachments.length} tệp tài liệu/hình ảnh (${validatedAttachments.map((a: any) => a.name || 'tệp đính kèm').join(', ')}). Hãy phân tích kỹ các tệp đính kèm này kết hợp với hồ sơ y tế để giải đáp câu hỏi của người dùng.`
+        : '';
+    const contentsToSend =
+      attachmentParts.length > 0
+        ? [{ text: prompt + attachmentNotice }, ...attachmentParts]
+        : [{ text: prompt }];
+
     const onToolCall = (options as {
       onToolCall?: (calls: GeminiToolCall[]) => Promise<GeminiToolResponse[]>;
     }).onToolCall;
     const { text, modelUsed } = await executeGeminiWithPool({
       task: 'assistant',
-      contents: [{ text: prompt }],
+      contents: contentsToSend,
       systemInstruction: HEALTH_ASSISTANT_SYSTEM_INSTRUCTION,
       ...(onToolCall
         ? {
@@ -2282,6 +2441,7 @@ export async function streamHealthAssistant(
             : {}),
           detailLevel,
           enableLookupTool: true,
+          ...(options.attachments?.length ? { attachments: options.attachments } : {}),
         },
         proxyEmitter.pushChunk,
         instrumentedSources,
@@ -2423,12 +2583,29 @@ export async function streamHealthAssistant(
         options.availableFamilyMembers,
       );
 
+      const directAttachmentParts = (options.attachments || [])
+        .filter((a) => a.base64Data && a.mimeType)
+        .map((a) => ({
+          inlineData: {
+            mimeType: a.mimeType,
+            data: a.base64Data!,
+          },
+        }));
+      const directAttachmentNotice =
+        directAttachmentParts.length > 0
+          ? `\n\n[TỆP ĐÍNH KÈM TỪ NGƯỜI DÙNG]: Người dùng có đính kèm ${directAttachmentParts.length} tệp tài liệu/hình ảnh (${(options.attachments || []).map((a) => a.name || 'tệp đính kèm').join(', ')}). Hãy phân tích kỹ các tệp đính kèm này kết hợp với hồ sơ y tế để giải đáp câu hỏi của người dùng.`
+          : '';
+      const directContents =
+        directAttachmentParts.length > 0
+          ? [{ text: prompt + directAttachmentNotice }, ...directAttachmentParts]
+          : [{ text: prompt }];
+
       const directEmitter = createIncrementalSafeChunkEmitter(emitChunk);
       try {
         const { text, modelUsed } = await executeGeminiStreamWithPool(
           {
             task: 'assistant',
-            contents: [{ text: prompt }],
+            contents: directContents,
             systemInstruction: HEALTH_ASSISTANT_SYSTEM_INSTRUCTION,
             tools: [{ functionDeclarations: HEALTH_CHAT_TOOL_DECLARATIONS }],
             onToolCall: executeToolCalls,
@@ -2469,7 +2646,7 @@ export async function streamHealthAssistant(
         );
         const { text, modelUsed } = await executeGeminiWithPool({
           task: 'assistant',
-          contents: [{ text: prompt }],
+          contents: directContents,
           systemInstruction: HEALTH_ASSISTANT_SYSTEM_INSTRUCTION,
           tools: [{ functionDeclarations: HEALTH_CHAT_TOOL_DECLARATIONS }],
           onToolCall: executeToolCalls,

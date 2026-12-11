@@ -176,4 +176,67 @@ describe('buildCurrentHealthSnapshot', () => {
 
     expect(JSON.stringify(snapshot).length).toBeLessThanOrEqual(4_000);
   });
+
+  it('includes aiDeepAnalysis.chronicSurveillance when medicalHistory is absent and keeps historical diagnoses alongside recent multi-diagnosis visits', () => {
+    const profile: HealthProfile = {
+      schemaVersion: 2,
+      member,
+      timeline: [
+        {
+          id: 'recent-gi',
+          sourceFileId: 's-gi',
+          sourceFileName: 'gi.pdf',
+          type: 'prescription',
+          title: 'Khám tiêu hóa',
+          date: '2026-12-04',
+          recordedAt: '2026-12-04T08:00:00.000Z',
+          diagnoses: Array.from({ length: 8 }, (_, idx) => `Chẩn đoán tiêu hóa số ${idx + 1}`),
+          medications: [],
+          metrics: [],
+        },
+        {
+          id: 'breast-followup',
+          sourceFileId: 's-breast',
+          sourceFileName: 'tai-kham-vu.pdf',
+          type: 'medical_report',
+          title: 'Tái khám vú',
+          date: '2026-09-21',
+          recordedAt: '2026-09-21T08:00:00.000Z',
+          diagnoses: ['Ung thư vú phải pTisN0M0 đã mổ tái tạo (C50.9)'],
+          medications: [],
+          metrics: [],
+        },
+      ],
+      sources: [],
+      summary: { latestDiagnoses: [], latestMetrics: {} },
+      aiDeepAnalysis: {
+        analyzedAt: '2026-12-05T00:00:00.000Z',
+        healthScore: 80,
+        overallAssessment: 'Theo dõi đa chuyên khoa.',
+        crossCorrelations: [],
+        velocityTrends: [],
+        chronicSurveillance: [
+          {
+            conditionName: 'Ung thư vú phải (pTisN0M0) đã mổ tái tạo',
+            status: 'monitored',
+            comparisonOverTime: 'Siêu âm ổn định.',
+            recommendation: 'Tái khám định kỳ 12 tháng.',
+          },
+        ],
+        roadmap: {
+          criticalAlerts: [],
+          specialistReferrals: [],
+          timeBoundPlan: { next3Months: [], next6Months: [], next12Months: [] },
+        },
+      },
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-12-05T00:00:00.000Z',
+    };
+
+    const snapshot = buildCurrentHealthSnapshot(member, profile, new Date('2026-12-10T00:00:00.000Z'));
+    expect(snapshot.trackedConditions).toEqual([
+      { name: 'Ung thư vú phải (pTisN0M0) đã mổ tái tạo', status: 'monitored' },
+    ]);
+    expect(snapshot.recentDiagnoses.some((d) => d.name.includes('Ung thư vú phải'))).toBe(true);
+  });
 });

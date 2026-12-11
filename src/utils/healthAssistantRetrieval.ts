@@ -45,35 +45,131 @@ export const MAX_ASSISTANT_EVENT_CHARACTERS = 5_500;
 const STOP_WORDS = new Set([
   'cua', 'la', 'va', 'co', 'khong', 'nhu', 'the', 'nao', 'gi', 'bao', 'nhieu',
   'toi', 'minh', 'ban', 'nay', 'do', 've', 'trong', 'voi', 'cho', 'duoc',
-  'gan', 'nhat', 'xem', 'ho', 'so', 'thanh', 'vien', 'ket', 'qua',
+  'gan', 'nhat', 'xem', 'ho', 'so', 'chi', 'thanh', 'vien', 'ket', 'qua',
+  'khi', 'luc', 'truoc', 'sau', 'cac', 'nhung', 'moi', 'vua', 'dang', 'da',
+  'se', 'chua', 'tung', 'hay', 'hoac', 'den', 'toi', 'tu', 'ngoai', 'tren',
+  'duoi', 'hien', 'tai', 'benh', 'nhan', 'can', 'nen', 'phai', 'lam',
 ]);
-const CLINICAL_SYNONYM_GROUPS: string[][] = [
-  ['sinh thiet', 'mo benh hoc', 'giai phau benh'],
-  ['tieu duong', 'dai thao duong', 'duong huyet', 'hba1c', 'glucose'],
-  ['men gan', 'ast', 'alt', 'ggt', 'sgot', 'sgpt'],
-  ['mo mau', 'roi loan mo mau', 'cholesterol', 'triglyceride', 'triglycerid', 'ldl', 'hdl'],
-  ['chuc nang than', 'creatinin', 'creatinine', 'egfr', 'ure'],
-  ['axit uric', 'acid uric', 'gout', 'gut'],
-  ['tuyen giap', 'tsh', 'ft3', 'ft4'],
-  ['cong thuc mau', 'huyet hoc', 'hong cau', 'bach cau', 'tieu cau', 'hemoglobin', 'rbc', 'wbc', 'plt'],
-  ['da day', 'hp', 'h pylori', 'helicobacter pylori'],
-  ['huyet ap', 'tang huyet ap', 'cao huyet ap'],
-  [
-    'kinh nguyet',
-    'chu ky',
-    'chu ky kinh nguyet',
-    'hanh kinh',
-    'ky kinh',
-    'rong kinh',
-    'rong huyet',
-    'tre kinh',
-    'cham kinh',
-    'rung trung',
-    'phu khoa',
-    'menstrual',
-    'period',
-    'ovulation',
-  ],
+const DIACRITIC_STOP_WORDS = new Set([
+  'năm', 'lần', 'nào', 'đâu', 'nữa', 'cũng', 'vẫn', 'đang', 'đã', 'sẽ', 'từng',
+  'chưa', 'mới', 'vừa', 'hiện', 'tại', 'trước', 'sau', 'khi', 'lúc', 'những',
+  'các', 'mọi', 'toàn', 'bộ', 'nhiều', 'lắm', 'rất', 'hơi', 'thêm', 'nên',
+  'cần', 'phải', 'được', 'bị', 'mắc', 'làm', 'gì', 'sao', 'thế', 'vậy', 'nhé',
+  'nhỉ', 'ạ', 'ơi', 'tôi', 'mình', 'bạn', 'anh', 'chị', 'em', 'ông', 'bà',
+  'bố', 'mẹ', 'con', 'chú', 'bác', 'cô', 'cháu', 'bé', 'của', 'với', 'cho',
+  'từ', 'đến', 'tới', 'vào', 'ra', 'lên', 'xuống', 'qua', 'theo', 'trong',
+  'ngoài', 'trên', 'dưới', 'gần', 'nhất', 'hay', 'hoặc', 'và', 'là', 'có',
+  'không', 'kết', 'quả', 'hồ', 'sơ', 'thành', 'viên', 'bệnh', 'viện', 'tháng',
+  'ngày', 'xem', 'hỏi', 'nói', 'biết', 'còn', 'nếu', 'về', 'uống', 'dùng', 'chỉ', 'số',
+]);
+
+interface ClinicalSynonymGroup {
+  triggers: string[];
+  expandTokens: string[];
+  expandPhrases: string[];
+}
+
+const CLINICAL_SYNONYM_GROUPS: ClinicalSynonymGroup[] = [
+  {
+    triggers: ['sinh thiet', 'mo benh hoc', 'giai phau benh'],
+    expandTokens: ['biopsy', 'histopathology'],
+    expandPhrases: ['sinh thiet', 'mo benh hoc', 'giai phau benh'],
+  },
+  {
+    triggers: ['ung thu vu', 'k vu', 'u vu'],
+    expandTokens: ['ung', 'thu', 'vu', 'carcinoma', 'ptisn0m0', 'ctisn0m0', 'c50', 'mammography', 'birads'],
+    expandPhrases: ['ung thu vu', 'tuyen vu', 'u vu', 'nhu anh', 'giai phau benh', 'tai tao'],
+  },
+  {
+    triggers: ['ca 15-3', 'ca153'],
+    expandTokens: ['ca153'],
+    expandPhrases: ['cancer antigen 15'],
+  },
+  {
+    triggers: ['nhu anh', 'mammography', 'birads', 'bi-rads'],
+    expandTokens: ['birads', 'mammography', 'nhu'],
+    expandPhrases: ['nhu anh', 'bi rads'],
+  },
+  {
+    triggers: ['tieu duong', 'dai thao duong', 'duong huyet', 'hba1c', 'glucose'],
+    expandTokens: ['hba1c', 'glucose', 'duong'],
+    expandPhrases: ['tieu duong', 'dai thao duong', 'duong huyet'],
+  },
+  {
+    triggers: ['men gan', 'chuc nang gan', 'chi so gan', 'xet nghiem gan', 'gan than', 'ast', 'alt', 'ggt', 'sgot', 'sgpt', 'bilirubin'],
+    expandTokens: ['ast', 'alt', 'ggt', 'sgot', 'sgpt', 'bilirubin'],
+    expandPhrases: ['men gan', 'chuc nang gan'],
+  },
+  {
+    triggers: ['viem gan b', 'hbsag', 'hbsab', 'anti-hbs', 'anti hbs', 'hbv'],
+    expandTokens: ['hbsag', 'hbsab', 'hbv'],
+    expandPhrases: ['viem gan b', 'anti hbs'],
+  },
+  {
+    triggers: ['viem gan c', 'hcv', 'hcv ab', 'anti-hcv', 'anti hcv'],
+    expandTokens: ['hcv'],
+    expandPhrases: ['viem gan c', 'anti hcv', 'hcv ab'],
+  },
+  {
+    triggers: ['mo mau', 'roi loan mo mau', 'roi loan lipid', 'lipid mau', 'cholesterol', 'triglyceride', 'triglycerid', 'ldl', 'hdl'],
+    expandTokens: ['cholesterol', 'triglyceride', 'triglycerid', 'ldl', 'hdl', 'lipid'],
+    expandPhrases: ['mo mau', 'roi loan mo mau', 'roi loan lipid', 'lipid mau'],
+  },
+  {
+    triggers: ['chuc nang than', 'chi so than', 'xet nghiem than', 'gan than', 'suy than', 'creatinin', 'creatinine', 'egfr', 'ure', 'urea'],
+    expandTokens: ['creatinin', 'creatinine', 'egfr', 'ure', 'urea'],
+    expandPhrases: ['chuc nang than', 'suy than'],
+  },
+  {
+    triggers: ['axit uric', 'acid uric', 'gout', 'gut'],
+    expandTokens: ['uric', 'gout', 'gut'],
+    expandPhrases: ['axit uric', 'acid uric'],
+  },
+  {
+    triggers: ['tuyen giap', 'nhan giap', 'buou co', 'tirads', 'ti-rads', 'tsh', 'ft3', 'ft4'],
+    expandTokens: ['tsh', 'ft3', 'ft4', 'tirads'],
+    expandPhrases: ['tuyen giap', 'nhan giap', 'buou co'],
+  },
+  {
+    triggers: ['cong thuc mau', 'huyet hoc', 'hong cau', 'bach cau', 'tieu cau', 'hemoglobin', 'rbc', 'wbc', 'plt'],
+    expandTokens: ['hemoglobin', 'rbc', 'wbc', 'plt'],
+    expandPhrases: ['cong thuc mau', 'huyet hoc', 'hong cau', 'bach cau', 'tieu cau'],
+  },
+  {
+    triggers: ['da day', 'noi soi', 'hp', 'h pylori', 'helicobacter pylori', 'viem loet', 'trao nguoc'],
+    expandTokens: ['hp', 'pylori', 'helicobacter', 'noi', 'soi'],
+    expandPhrases: ['da day', 'noi soi', 'h pylori', 'helicobacter pylori', 'trao nguoc'],
+  },
+  {
+    triggers: ['huyet ap', 'tang huyet ap', 'cao huyet ap'],
+    expandTokens: ['huyet', 'mmhg'],
+    expandPhrases: ['huyet ap', 'tang huyet ap', 'cao huyet ap'],
+  },
+  {
+    triggers: ['di ung', 'phan ung thuoc', 'phat ban'],
+    expandTokens: ['ung', 'phat', 'ban'],
+    expandPhrases: ['di ung', 'phan ung thuoc', 'phat ban'],
+  },
+  {
+    triggers: [
+      'kinh nguyet',
+      'chu ky',
+      'chu ky kinh nguyet',
+      'hanh kinh',
+      'ky kinh',
+      'rong kinh',
+      'rong huyet',
+      'tre kinh',
+      'cham kinh',
+      'rung trung',
+      'phu khoa',
+      'menstrual',
+      'period',
+      'ovulation',
+    ],
+    expandTokens: ['kinh', 'nguyet', 'menstrual', 'period', 'ovulation'],
+    expandPhrases: ['kinh nguyet', 'chu ky', 'hanh kinh', 'rong kinh', 'rong huyet', 'tre kinh', 'cham kinh', 'rung trung', 'phu khoa'],
+  },
 ];
 
 export interface SearchDocument {
@@ -96,6 +192,7 @@ interface InvertedSearchIndex {
   normalizedEventTitles: string[];
   normalizedFields: string[];
   normalizedPlainTexts: string[];
+  lowerPlainTexts: string[];
   tokenSets: Set<string>[];
   inverted: Map<string, number[]>;
 }
@@ -105,7 +202,7 @@ const documentInvertedIndexCache = new WeakMap<SearchDocument[], InvertedSearchI
 const profileFingerprintCache = new WeakMap<HealthProfile, Promise<string>>();
 const warmedProfileFingerprintCache = new WeakMap<HealthProfile, string>();
 const pendingIndexWarmups = new WeakMap<HealthProfile, Promise<void>>();
-export const SEARCH_INDEX_SCHEMA_VERSION = 3;
+export const SEARCH_INDEX_SCHEMA_VERSION = 4;
 
 const NON_CLINICAL_PROFILE_KEYS = new Set([
   'medicationLogs',
@@ -143,9 +240,30 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
 }
 
+function extractCompoundClinicalCodes(normalized: string): string[] {
+  if (!normalized) return [];
+  const codes = new Set<string>();
+  const pattern = /\b([a-z]{1,6})[\s-]+(\d{1,4})(?:[\s-]+(\d{1,3}))?\b/g;
+  for (const match of normalized.matchAll(pattern)) {
+    const prefix = match[1];
+    const num1 = match[2];
+    const num2 = match[3];
+    if (/^(?:ngay|thang|nam|lan|muc|trang|so|tu|den)$/.test(prefix)) continue;
+    const joined = `${prefix}${num1}${num2 || ''}`;
+    if (joined.length >= 3) codes.add(joined);
+  }
+  for (const radMatch of normalized.matchAll(/\b(bi|ti)[\s-]+rads?\b/g)) {
+    codes.add(`${radMatch[1]}rads`);
+  }
+  return Array.from(codes);
+}
+
 function tokenizeNormalizedText(normalized: string): string[] {
   if (!normalized) return [];
-  return normalized.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  const baseTokens = normalized.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  const compoundCodes = extractCompoundClinicalCodes(normalized);
+  if (compoundCodes.length === 0) return baseTokens;
+  return [...baseTokens, ...compoundCodes];
 }
 
 function formatSearchableDates(dateValue?: string): string {
@@ -177,54 +295,140 @@ function textMatchesToken(normalizedHaystack: string, token: string, tokenSet?: 
   if (!token || !normalizedHaystack) return false;
   if (tokenSet) {
     if (tokenSet.has(token)) return true;
-    if (token.length <= 3) return false;
+    if (token.length < 6) return false;
     for (const candidate of tokenSet) {
-      if (candidate.startsWith(token) || (token.length >= 5 && candidate.includes(token))) {
+      if (candidate.startsWith(token) || candidate.includes(token)) {
         return true;
       }
     }
     return false;
   }
-  if (token.length <= 3) {
+  if (token.length < 6) {
     return new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(token)}(?:$|[^a-z0-9])`).test(normalizedHaystack);
   }
   return normalizedHaystack.includes(token);
 }
 
-function queryTokens(question: string): string[] {
+interface ParsedQuerySemantics {
+  tokens: string[];
+  coreTokens: string[];
+  strongTokens: string[];
+  phrases: string[];
+  diacriticWords: string[];
+  isRecencyQuery: boolean;
+}
+
+function parseQuerySemantics(question: string): ParsedQuerySemantics {
   const normalizedQuestion = normalizeVietnamese(question);
-  const tokens = new Set(
-    normalizedQuestion
-      .split(/[^\p{L}\p{N}]+/u)
-      .filter((token) => token.length > 1 && !STOP_WORDS.has(token)),
-  );
-  // Extract single-character clinical markers (blood types A/B/O, Vitamin C/D/E, Potassium K, Hepatitis A/B/C)
-  const rawUpperMatches = question.matchAll(/(?<![\p{L}\p{N}])([ABCDEKO])(?![\p{L}\p{N}])/gu);
-  for (const match of rawUpperMatches) {
-    const code = match[1].toLowerCase();
-    tokens.add(code);
-    if (code === 'k') tokens.add('kali');
+  const rawWords = question
+    .toLocaleLowerCase()
+    .split(/[^\p{L}\p{M}\p{N}]+/u)
+    .filter(Boolean);
+
+  const tokens = new Set<string>();
+  const coreTokens = new Set<string>();
+  const strongTokens = new Set<string>();
+  const diacriticWords = new Set<string>();
+
+  for (const rawWord of rawWords) {
+    if (DIACRITIC_STOP_WORDS.has(rawWord)) continue;
+    const normWord = normalizeVietnamese(rawWord);
+    if (!normWord || normWord.length <= 1) continue;
+    if (STOP_WORDS.has(normWord)) continue;
+    tokens.add(normWord);
+    coreTokens.add(normWord);
+    if (/[^\x00-\x7f]/.test(rawWord) && rawWord.length >= 2) {
+      diacriticWords.add(rawWord);
+    }
   }
+
+  // Compound biomarker codes (CA 15-3 -> ca153, BI-RADS -> birads, etc.)
+  const compoundCodes = extractCompoundClinicalCodes(normalizedQuestion);
+  for (const code of compoundCodes) {
+    tokens.add(code);
+    coreTokens.add(code);
+    strongTokens.add(code);
+  }
+  // If CA 15-3 / CA 125 / CA 19-9 was parsed as compound, strip stray numeric parts '15','3' so they don't match dates
+  for (const match of normalizedQuestion.matchAll(/\bca[\s-]+(\d{1,3})(?:[\s-]+(\d{1,2}))?\b/g)) {
+    tokens.delete('ca');
+    coreTokens.delete('ca');
+    if (match[1]) {
+      tokens.delete(match[1]);
+      coreTokens.delete(match[1]);
+    }
+    if (match[2]) {
+      tokens.delete(match[2]);
+      coreTokens.delete(match[2]);
+    }
+  }
+  for (const match of normalizedQuestion.matchAll(/\b(?:bi|ti)[\s-]+rads?\b/g)) {
+    for (const part of ['bi', 'ti', 'rads', 'rad']) {
+      tokens.delete(part);
+      coreTokens.delete(part);
+    }
+    const radToken = match[0].includes('bi') ? 'birads' : 'tirads';
+    tokens.add(radToken);
+    coreTokens.add(radToken);
+    strongTokens.add(radToken);
+  }
+
+  // Contextual single-character clinical markers (blood types A/B/O, Vitamin C/D/E/K, Potassium K)
   const contextualSingleChars = normalizedQuestion.matchAll(
-    /\b(?:nhom mau|mau|vitamin|viem gan|chi so|xet nghiem|kali|loai|tuyp|type)\s+([abcdeko])\b/g,
+    /\b(?:nhom mau|vitamin|chi so|xet nghiem|kali|loai|tuyp|type)\s+([abcdeko])\b/g,
   );
   for (const match of contextualSingleChars) {
     const code = match[1];
     tokens.add(code);
-    if (code === 'k') tokens.add('kali');
+    coreTokens.add(code);
+    if (code === 'k') {
+      tokens.add('kali');
+      coreTokens.add('kali');
+    }
   }
+
+  const phrases = new Set<string>();
   for (const group of CLINICAL_SYNONYM_GROUPS) {
-    const matchedPhrase = group.some((phrase) =>
+    const matchedPhrase = group.triggers.some((phrase) =>
       new RegExp(`(?:^|[^\\p{L}\\p{N}])${escapeRegExp(phrase)}(?:$|[^\\p{L}\\p{N}])`, 'u').test(normalizedQuestion),
     );
     if (!matchedPhrase) continue;
-    for (const phrase of group) {
-      for (const token of phrase.split(' ')) {
-        if (token.length > 1 && !STOP_WORDS.has(token)) tokens.add(token);
+    for (const token of group.expandTokens) {
+      if (token.length > 1) {
+        tokens.add(token);
+        if (token.length >= 3) {
+          strongTokens.add(token);
+        }
       }
     }
+    for (const phrase of group.expandPhrases) {
+      phrases.add(phrase);
+    }
   }
-  return Array.from(tokens);
+
+  // Also extract meaningful non-stop 2-word phrases from the user's question for exact phrase boost
+  const meaningfulWords = normalizedQuestion
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter((token) => token.length > 1 && !STOP_WORDS.has(token));
+  for (let i = 0; i < meaningfulWords.length - 1; i++) {
+    phrases.add(`${meaningfulWords[i]} ${meaningfulWords[i + 1]}`);
+  }
+
+  const isRecencyQuery =
+    /(?:gan nhat|moi nhat|hien tai|gan day|dang uong|hom nay|lan cuoi|moi kham|vua kham)/.test(normalizedQuestion);
+
+  return {
+    tokens: Array.from(tokens),
+    coreTokens: Array.from(coreTokens),
+    strongTokens: Array.from(strongTokens),
+    phrases: Array.from(phrases),
+    diacriticWords: Array.from(diacriticWords),
+    isRecencyQuery,
+  };
+}
+
+function queryTokens(question: string): string[] {
+  return parseQuerySemantics(question).tokens;
 }
 
 function splitIntoSearchableChunks(value: string): string[] {
@@ -334,6 +538,7 @@ function getOrCreateInvertedIndex(documents: SearchDocument[]): InvertedSearchIn
   const normalizedEventTitles: string[] = new Array(documents.length);
   const normalizedFields: string[] = new Array(documents.length);
   const normalizedPlainTexts: string[] = new Array(documents.length);
+  const lowerPlainTexts: string[] = new Array(documents.length);
   const tokenSets: Set<string>[] = new Array(documents.length);
   const inverted = new Map<string, number[]>();
 
@@ -343,6 +548,7 @@ function getOrCreateInvertedIndex(documents: SearchDocument[]): InvertedSearchIn
     normalizedEventTitles[i] = normalizeVietnamese(doc.eventTitle || '');
     normalizedFields[i] = normalizeVietnamese(doc.field || '');
     normalizedPlainTexts[i] = normalizeVietnamese(doc.text);
+    lowerPlainTexts[i] = `${doc.sourceTitle} ${doc.eventTitle || ''} ${doc.text}`.toLocaleLowerCase();
 
     const tokens = new Set(tokenizeNormalizedText(doc.normalizedText));
     tokenSets[i] = tokens;
@@ -359,6 +565,7 @@ function getOrCreateInvertedIndex(documents: SearchDocument[]): InvertedSearchIn
     normalizedEventTitles,
     normalizedFields,
     normalizedPlainTexts,
+    lowerPlainTexts,
     tokenSets,
     inverted,
   };
@@ -373,10 +580,10 @@ function findCandidateIndices(index: InvertedSearchIndex, tokens: string[]): Set
     if (exact) {
       for (const idx of exact) candidates.add(idx);
     }
-    if (token.length >= 4) {
+    if (token.length >= 6) {
       for (const [vocabKey, indices] of index.inverted.entries()) {
         if (vocabKey === token) continue;
-        if (vocabKey.startsWith(token) || (token.length >= 5 && vocabKey.includes(token))) {
+        if (vocabKey.startsWith(token) || vocabKey.includes(token)) {
           for (const idx of indices) candidates.add(idx);
         }
       }
@@ -448,10 +655,12 @@ function buildSearchDocuments(
     const otherProfileFields: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(profile as unknown as Record<string, unknown>)) {
       if (
+        key === 'member' ||
         key === 'timeline' ||
         key === 'sources' ||
         key === 'cycles' ||
         key === 'cycleSettings' ||
+        key === 'summary' ||
         NON_CLINICAL_PROFILE_KEYS.has(key)
       ) {
         continue;
@@ -459,6 +668,51 @@ function buildSearchDocuments(
       otherProfileFields[key] = value;
     }
     addTree(otherProfileFields, 'profile', 'Hồ sơ sức khỏe');
+
+    if (profile.summary) {
+      const summary = profile.summary;
+      const cleanSummary: Record<string, unknown> = {
+        ...(summary.bloodType ? { bloodType: summary.bloodType } : {}),
+        ...(summary.narrative ? { narrative: summary.narrative } : {}),
+        ...(summary.nextFollowUp ? { nextFollowUp: summary.nextFollowUp } : {}),
+        ...(Array.isArray(summary.latestDiagnoses) && summary.latestDiagnoses.length > 0
+          ? { latestDiagnoses: summary.latestDiagnoses }
+          : {}),
+        ...(Array.isArray(summary.clinicalPendingItems) && summary.clinicalPendingItems.length > 0
+          ? { clinicalPendingItems: summary.clinicalPendingItems }
+          : {}),
+        ...(summary.latestExtractedData && Object.keys(summary.latestExtractedData).length > 0
+          ? { latestExtractedData: summary.latestExtractedData }
+          : {}),
+      };
+      addTree(cleanSummary, 'profile', 'Hồ sơ sức khỏe', summary.latestEventDate, 'summary');
+
+      if (summary.latestMetrics && isRecord(summary.latestMetrics)) {
+        for (const [metricKey, rawMetric] of Object.entries(summary.latestMetrics)) {
+          if (!isRecord(rawMetric)) continue;
+          const metricName = typeof rawMetric.name === 'string' && rawMetric.name.trim()
+            ? rawMetric.name.trim()
+            : metricKey;
+          const metricVal = rawMetric.value !== undefined && rawMetric.value !== null ? String(rawMetric.value) : '';
+          if (!metricVal) continue;
+          const unit = typeof rawMetric.unit === 'string' && rawMetric.unit.trim() ? ` ${rawMetric.unit.trim()}` : '';
+          const status = typeof rawMetric.status === 'string' && rawMetric.status.trim() ? ` (${rawMetric.status.trim()})` : '';
+          const date = typeof rawMetric.date === 'string' ? rawMetric.date : summary.latestEventDate;
+          pushDocument(
+            {
+              memberId: member.id,
+              memberName: member.name,
+              sourceType: 'profile',
+              sourceTitle: 'Hồ sơ sức khỏe',
+              date,
+              field: `summary.chi_so_gan_nhat.${metricKey}`,
+              text: `${metricName}: ${metricVal}${unit}${status}`,
+            },
+            metricKey,
+          );
+        }
+      }
+    }
 
     const cycleContext = buildAssistantMenstrualCycleContext(profile, 24);
     if (cycleContext) {
@@ -578,7 +832,8 @@ function buildSearchDocuments(
     for (const event of profile.timeline || []) {
       const eventDate = event.documentIssuedDate || event.date;
       const eventTitle = event.title || 'Sự kiện y tế';
-      const eventContextExtra = `${eventTitle} ${event.facility || ''} ${event.doctorName || ''} ${event.sourceFileName || ''}`;
+      const hasMedications = Boolean(event.medications?.length || event.type === 'prescription');
+      const eventContextExtra = `${eventTitle} ${event.facility || ''} ${event.doctorName || ''} ${event.sourceFileName || ''}${hasMedications ? ' don thuoc thuoc dang uong' : ''}`;
 
       const headerParts = [
         `[${event.type}] ${eventTitle}`,
@@ -789,15 +1044,23 @@ function buildSearchDocuments(
         }
       });
 
-      addTree(
-        sourceMetadata,
-        'document',
+      const fileNames = [
         source.fileName || 'Tài liệu y tế',
-        primaryDate,
-        'Thông tin tài liệu',
-        undefined,
-        primaryEvent?.title,
-        primaryEvent?.id,
+        ...((sourceMetadata.sourceContributions || []).map((c) => c.fileName).filter(Boolean)),
+      ];
+      const uniqueFileNames = Array.from(new Set(fileNames)).join(' · ');
+      pushDocument(
+        {
+          memberId: member.id,
+          memberName: member.name,
+          sourceType: 'document',
+          sourceTitle: source.fileName || 'Tài liệu y tế',
+          ...(primaryEvent?.id ? { eventId: primaryEvent.id } : {}),
+          ...(primaryEvent?.title ? { eventTitle: primaryEvent.title } : {}),
+          date: primaryDate,
+          field: 'Thông tin tài liệu.fileName',
+          text: uniqueFileNames,
+        },
         `${allEventTitles} ${allEventDatesExtra}`,
       );
     }
@@ -941,8 +1204,9 @@ function scoreDocumentIndexed(
   index: InvertedSearchIndex,
   docIdx: number,
   normalizedQuestion: string,
-  tokens: string[],
+  semantics: ParsedQuerySemantics,
 ): number {
+  const { tokens, coreTokens, strongTokens, phrases, diacriticWords } = semantics;
   if (tokens.length === 0) return 0;
   const document = index.documents[docIdx];
   const docTokenSet = index.tokenSets[docIdx];
@@ -951,12 +1215,32 @@ function scoreDocumentIndexed(
 
   const isLeafItem =
     Boolean(document.field?.startsWith('timeline.chi_so.')) ||
-    Boolean(document.field?.startsWith('timeline.thuoc.'));
-  const coverage = matches.length / tokens.length;
-  const exactPhrase = normalizedQuestion.length > 0 && index.normalizedPlainTexts[docIdx].includes(normalizedQuestion);
+    Boolean(document.field?.startsWith('timeline.thuoc.')) ||
+    Boolean(document.field?.startsWith('summary.chi_so_gan_nhat.'));
+  const isUnindexedFileMeta =
+    document.sourceType === 'document' &&
+    !document.completeness &&
+    !document.field?.startsWith('Nội dung OCR');
+
+  const coverageDenominator = Math.max(1, coreTokens.length);
+  const coverage = Math.min(1, matches.length / coverageDenominator);
+  const strongMatches = strongTokens.filter((token) =>
+    textMatchesToken(document.normalizedText, token, docTokenSet),
+  ).length;
+  const normalizedPlain = index.normalizedPlainTexts[docIdx];
   const normalizedTitle = index.normalizedTitles[docIdx];
   const normalizedEventTitle = index.normalizedEventTitles[docIdx];
   const normalizedField = index.normalizedFields[docIdx];
+  const lowerPlain = index.lowerPlainTexts[docIdx];
+
+  const exactPhrase = normalizedQuestion.length > 0 && normalizedPlain.includes(normalizedQuestion);
+  const phraseMatches = phrases.filter(
+    (phrase) => normalizedPlain.includes(phrase) || (!isLeafItem && normalizedTitle.includes(phrase)),
+  ).length;
+  const diacriticMatches = diacriticWords.filter((word) =>
+    new RegExp(`(?:^|[^\\p{L}\\p{N}])${escapeRegExp(word)}(?:$|[^\\p{L}\\p{N}])`, 'u').test(lowerPlain),
+  ).length;
+
   const titleMatches = isLeafItem
     ? 0
     : tokens.filter((token) => textMatchesToken(normalizedTitle, token)).length;
@@ -967,22 +1251,42 @@ function scoreDocumentIndexed(
   const normalizedMember = normalizeVietnamese(document.memberName);
   const memberMatches = tokens.filter((token) => textMatchesToken(normalizedMember, token)).length;
   const completenessBoost = document.completeness === 'complete' ? 1 : 0;
-  return coverage * 12 + matches.length * 2 + titleMatches * 8 + eventTitleMatches * 3 +
-    fieldMatches + memberMatches * 4 + (exactPhrase ? 8 : 0) + completenessBoost;
+
+  const rawScore =
+    coverage * 12 +
+    matches.length * 2 +
+    strongMatches * 14 +
+    titleMatches * 8 +
+    eventTitleMatches * 3 +
+    fieldMatches +
+    memberMatches * 4 +
+    (exactPhrase ? 8 : 0) +
+    Math.min(3, phraseMatches) * 10 +
+    Math.min(4, diacriticMatches) * 4 +
+    completenessBoost;
+
+  const onlyWeakDiacriticMismatch =
+    matches.every((token) => token.length <= 3) &&
+    diacriticWords.length > 0 &&
+    diacriticMatches === 0 &&
+    strongMatches === 0 &&
+    phraseMatches === 0;
+
+  return (isUnindexedFileMeta ? rawScore * 0.25 : rawScore) * (onlyWeakDiacriticMismatch ? 0.35 : 1);
 }
 
 function queryIndexedDocuments(
   entries: readonly HealthAssistantProfileInput[],
   normalizedQuestion: string,
-  tokens: string[],
+  semantics: ParsedQuerySemantics,
 ): Array<{ document: SearchDocument; score: number }> {
   const scored: Array<{ document: SearchDocument; score: number }> = [];
   for (const entry of entries) {
     const profileDocs = buildSearchDocuments([entry]);
     const index = getOrCreateInvertedIndex(profileDocs);
-    const candidateIndices = findCandidateIndices(index, tokens);
+    const candidateIndices = findCandidateIndices(index, semantics.tokens);
     for (const docIdx of candidateIndices) {
-      const score = scoreDocumentIndexed(index, docIdx, normalizedQuestion, tokens);
+      const score = scoreDocumentIndexed(index, docIdx, normalizedQuestion, semantics);
       if (score > 0) {
         scored.push({ document: index.documents[docIdx], score });
       }
@@ -1021,12 +1325,69 @@ export function sanitizeHealthAssistantValue(value: unknown): unknown {
   return sanitizeAssistantValue(value);
 }
 
+function computeSemanticMatchScore(
+  semantics: ParsedQuerySemantics | undefined,
+  rawText: string,
+): number {
+  if (!semantics || semantics.tokens.length === 0 || !rawText) return 0;
+  const normalized = normalizeVietnamese(rawText);
+  if (!normalized) return 0;
+  const tokenSet = new Set(tokenizeNormalizedText(normalized));
+  const lower = rawText.toLocaleLowerCase();
+  let score = 0;
+  for (const token of semantics.tokens) {
+    if (textMatchesToken(normalized, token, tokenSet)) {
+      score += semantics.strongTokens.includes(token) ? 6 : 2;
+    }
+  }
+  if (score === 0) return 0;
+  for (const phrase of semantics.phrases) {
+    if (normalized.includes(phrase)) score += 6;
+  }
+  for (const word of semantics.diacriticWords) {
+    if (new RegExp(`(?:^|[^\\p{L}\\p{N}])${escapeRegExp(word)}(?:$|[^\\p{L}\\p{N}])`, 'u').test(lower)) {
+      score += 3;
+    }
+  }
+  return score;
+}
+
+function prioritizeEventArray<T>(
+  items: readonly T[],
+  semantics: ParsedQuerySemantics | undefined,
+  maxItems: number,
+  toSearchable: (item: T) => string,
+  isPriority?: (item: T) => boolean,
+): { selected: T[]; matchedCount: number } {
+  const scored = items.map((item, idx) => ({
+    item,
+    idx,
+    matchScore: computeSemanticMatchScore(semantics, toSearchable(item)),
+    priority: isPriority ? isPriority(item) : false,
+  }));
+  scored.sort((a, b) => {
+    if (a.matchScore !== b.matchScore) return b.matchScore - a.matchScore;
+    if (a.priority !== b.priority) return Number(b.priority) - Number(a.priority);
+    return a.idx - b.idx;
+  });
+  const matchedCount = scored.filter((entry) => entry.matchScore > 0).length;
+  const effectiveMax = matchedCount > maxItems ? Math.min(items.length, matchedCount + 4) : maxItems;
+  return {
+    selected: scored.slice(0, effectiveMax).map((entry) => entry.item),
+    matchedCount: Math.min(effectiveMax, matchedCount),
+  };
+}
+
 export function sanitizeHealthEventForAssistant(
   event: HealthEvent,
-  options: { includeSourceIds?: boolean; maxCharacters?: number } = {},
+  options: { includeSourceIds?: boolean; maxCharacters?: number; question?: string } = {},
 ): Record<string, unknown> {
   const maxCharacters = Math.max(1_000, options.maxCharacters ?? MAX_ASSISTANT_EVENT_CHARACTERS);
   const includeSourceIds = options.includeSourceIds ?? true;
+  const semantics = options.question ? parseQuerySemantics(options.question) : undefined;
+  const protectedCounts: Partial<Record<'metrics' | 'medications' | 'diagnoses', number>> = {};
+  const matchedFields = new Set<string>();
+
   const result: Record<string, unknown> = {
     ...(event.type ? { type: event.type } : {}),
     ...(event.title ? { title: event.title.slice(0, 240) } : {}),
@@ -1036,7 +1397,7 @@ export function sanitizeHealthEventForAssistant(
     ...(includeSourceIds && event.sourceFileId ? { sourceFileId: event.sourceFileId.slice(0, 200) } : {}),
     ...(event.additionalSources?.length
       ? {
-          additionalSources: event.additionalSources.slice(0, 8).map((source) => ({
+          additionalSources: event.additionalSources.slice(0, 12).map((source) => ({
             ...(source.fileName ? { fileName: source.fileName.slice(0, 240) } : {}),
             ...(includeSourceIds && source.driveFileId
               ? { driveFileId: source.driveFileId.slice(0, 200) }
@@ -1045,7 +1406,118 @@ export function sanitizeHealthEventForAssistant(
         }
       : {}),
   };
-  const clinicalFields: Array<keyof HealthEvent> = [
+
+  if (Array.isArray(event.diagnoses) && event.diagnoses.length > 0) {
+    const { selected, matchedCount } = prioritizeEventArray(
+      event.diagnoses,
+      semantics,
+      16,
+      (item) => item,
+    );
+    const cleaned = selected
+      .map((item) => sanitizeAssistantValue(item))
+      .filter((item): item is unknown => item !== undefined);
+    if (cleaned.length > 0) {
+      result.diagnoses = cleaned;
+      protectedCounts.diagnoses = matchedCount;
+      if (matchedCount > 0) matchedFields.add('diagnoses');
+    }
+  }
+
+  if (Array.isArray(event.medications) && event.medications.length > 0) {
+    const { selected, matchedCount } = prioritizeEventArray(
+      event.medications,
+      semantics,
+      24,
+      (med) => `${med.name} ${med.dosage || ''} ${med.instructions || ''}`,
+    );
+    const cleaned = selected
+      .map((item) => sanitizeAssistantValue(item))
+      .filter((item): item is unknown => item !== undefined);
+    if (cleaned.length > 0) {
+      result.medications = cleaned;
+      protectedCounts.medications = matchedCount;
+      if (matchedCount > 0) matchedFields.add('medications');
+    }
+  }
+
+  if (Array.isArray(event.metrics) && event.metrics.length > 0) {
+    const { selected, matchedCount } = prioritizeEventArray(
+      event.metrics,
+      semantics,
+      36,
+      (m) => `${m.name} ${m.standardKey || ''} ${m.category || ''} ${m.value} ${m.interpretationNote || ''}`,
+      (m) => Boolean(m.needsAttention || (m.status && m.status !== 'normal' && m.status !== 'optimal')),
+    );
+    const cleaned = selected
+      .map((item) => sanitizeAssistantValue(item))
+      .filter((item): item is unknown => item !== undefined);
+    if (cleaned.length > 0) {
+      result.metrics = cleaned;
+      protectedCounts.metrics = matchedCount;
+      if (matchedCount > 0) matchedFields.add('metrics');
+    }
+  }
+
+  if (Array.isArray(event.imagingResults) && event.imagingResults.length > 0) {
+    const { selected, matchedCount } = prioritizeEventArray(
+      event.imagingResults,
+      semantics,
+      12,
+      (img) => `${img.modality} ${img.findings} ${img.conclusion}`,
+    );
+    const cleaned = selected
+      .map((item) => sanitizeAssistantValue(item))
+      .filter((item): item is unknown => item !== undefined);
+    if (cleaned.length > 0) {
+      result.imagingResults = cleaned;
+      if (matchedCount > 0) matchedFields.add('imagingResults');
+    }
+  }
+
+  if (Array.isArray(event.vaccinations) && event.vaccinations.length > 0) {
+    const { selected, matchedCount } = prioritizeEventArray(
+      event.vaccinations,
+      semantics,
+      12,
+      (vac) => `${vac.vaccineName} ${vac.targetDisease || ''}`,
+    );
+    const cleaned = selected
+      .map((item) => sanitizeAssistantValue(item))
+      .filter((item): item is unknown => item !== undefined);
+    if (cleaned.length > 0) {
+      result.vaccinations = cleaned;
+      if (matchedCount > 0) matchedFields.add('vaccinations');
+    }
+  }
+
+  if (event.extractedData && isRecord(event.extractedData)) {
+    const rawEntries = Object.entries(event.extractedData)
+      .filter(([key]) =>
+        !/^(?:id|driveFileId|localFileId|sourceDriveFileId|fileHash|originalFileHash|createdAt|updatedAt|recordedAt|syncPending)$/i.test(key) &&
+        !isBillingOrTechnicalNoiseKey(key),
+      )
+      .map(([key, val], idx) => ({
+        key,
+        val,
+        idx,
+        matchScore: computeSemanticMatchScore(semantics, `${key} ${JSON.stringify(val) || ''}`),
+      }))
+      .sort((a, b) => (b.matchScore - a.matchScore) || (a.idx - b.idx));
+    const hasExtractedMatch = rawEntries.some((entry) => entry.matchScore > 0);
+    const sanitizedExtracted = Object.fromEntries(
+      rawEntries.slice(0, 28).flatMap(({ key, val }) => {
+        const sanitized = sanitizeAssistantValue(val);
+        return sanitized === undefined ? [] : [[key, sanitized]];
+      }),
+    );
+    if (Object.keys(sanitizedExtracted).length > 0) {
+      result.extractedData = sanitizedExtracted;
+      if (hasExtractedMatch) matchedFields.add('extractedData');
+    }
+  }
+
+  const scalarAndObjectFields: Array<keyof HealthEvent> = [
     'facility',
     'doctorName',
     'customCategory',
@@ -1053,11 +1525,6 @@ export function sanitizeHealthEventForAssistant(
     'labMetadata',
     'vitals',
     'physicalExam',
-    'diagnoses',
-    'medications',
-    'metrics',
-    'imagingResults',
-    'vaccinations',
     'hospitalization',
     'recommendations',
     'advice',
@@ -1068,15 +1535,19 @@ export function sanitizeHealthEventForAssistant(
     'patientName',
     'patientBirthDate',
     'patientGender',
-    'extractedData',
     'needsReview',
     'reviewNote',
   ];
-  for (const field of clinicalFields) {
+  for (const field of scalarAndObjectFields) {
     const value = event[field];
     if (value === undefined || value === null || value === '') continue;
     const sanitized = sanitizeAssistantValue(value);
-    if (sanitized !== undefined) result[field] = sanitized;
+    if (sanitized !== undefined) {
+      result[field] = sanitized;
+      if (computeSemanticMatchScore(semantics, JSON.stringify(sanitized) || '') > 0) {
+        matchedFields.add(field);
+      }
+    }
   }
 
   const serialize = () => JSON.stringify(result);
@@ -1094,6 +1565,18 @@ export function sanitizeHealthEventForAssistant(
     'advice',
     'expectedResultDescription',
   ];
+  for (const field of lowPriorityFields) {
+    if (serialize().length <= maxCharacters) break;
+    if (matchedFields.has(field)) continue;
+    delete result[field];
+  }
+  for (const field of ['metrics', 'medications', 'diagnoses'] as const) {
+    if (serialize().length <= maxCharacters) break;
+    const items = result[field];
+    if (!Array.isArray(items)) continue;
+    const minKeep = Math.max(1, protectedCounts[field] ?? 0);
+    while (items.length > minKeep && serialize().length > maxCharacters) items.pop();
+  }
   for (const field of lowPriorityFields) {
     if (serialize().length <= maxCharacters) break;
     delete result[field];
@@ -1115,15 +1598,27 @@ export function sanitizeHealthEventForAssistant(
 
 function queryMatchesText(tokens: string[], value: unknown): boolean {
   const normalized = normalizeVietnamese(String(value || ''));
-  return tokens.some((token) => textMatchesToken(normalized, token));
+  if (!normalized) return false;
+  const tokenSet = new Set(tokenizeNormalizedText(normalized));
+  return tokens.some((token) => textMatchesToken(normalized, token, tokenSet));
 }
 
 function summarizeHealthEventForVoice(event: HealthEvent, question: string): Record<string, unknown> {
-  const tokens = queryTokens(question);
+  const semantics = parseQuerySemantics(question);
+  const tokens = semantics.tokens;
   const normalizedQuestion = normalizeVietnamese(question);
-  const metricMatches = (event.metrics || []).filter((metric) =>
-    queryMatchesText(tokens, `${metric.name} ${metric.standardKey || ''} ${metric.category || ''}`),
-  );
+  const metricMatches = (event.metrics || [])
+    .map((metric, idx) => ({
+      metric,
+      idx,
+      score: computeSemanticMatchScore(
+        semantics,
+        `${metric.name} ${metric.standardKey || ''} ${metric.category || ''}`,
+      ),
+    }))
+    .filter((entry) => entry.score > 0)
+    .sort((a, b) => (b.score - a.score) || (a.idx - b.idx))
+    .map((entry) => entry.metric);
   const genericMetricTokens = new Set([
     'bat', 'thuong', 'dang', 'chu', 'y', 'gan', 'day', 'moi', 'nhat',
     'chi', 'so', 'xet', 'nghiem', 'ket', 'qua', 'nao',
@@ -1139,7 +1634,7 @@ function summarizeHealthEventForVoice(event: HealthEvent, question: string): Rec
           (metric.status !== 'normal' && metric.status !== 'optimal'),
         )
       : []
-  ).slice(0, 5);
+  ).slice(0, 6);
   const diagnosisMatches = (event.diagnoses || []).filter((diagnosis) =>
     queryMatchesText(tokens, diagnosis),
   );
@@ -1153,7 +1648,7 @@ function summarizeHealthEventForVoice(event: HealthEvent, question: string): Rec
   const medications = (medicationMatches.length > 0
     ? medicationMatches
     : event.medications || []
-  ).slice(0, medicationTopic ? 4 : 3);
+  ).slice(0, medicationTopic ? 5 : 3);
 
   const imagingMatches = (event.imagingResults || []).filter((img) =>
     queryMatchesText(tokens, `${img.modality} ${img.findings} ${img.conclusion}`),
@@ -1169,9 +1664,9 @@ function summarizeHealthEventForVoice(event: HealthEvent, question: string): Rec
     ? Object.entries(event.extractedData)
         .filter(([key]) => !isBillingOrTechnicalNoiseKey(key))
         .sort(([keyA, valA], [keyB, valB]) => {
-          const matchA = queryMatchesText(tokens, `${keyA} ${JSON.stringify(valA)}`) ? 1 : 0;
-          const matchB = queryMatchesText(tokens, `${keyB} ${JSON.stringify(valB)}`) ? 1 : 0;
-          return matchB - matchA;
+          const scoreA = computeSemanticMatchScore(semantics, `${keyA} ${JSON.stringify(valA) || ''}`);
+          const scoreB = computeSemanticMatchScore(semantics, `${keyB} ${JSON.stringify(valB) || ''}`);
+          return scoreB - scoreA;
         })
         .slice(0, 4)
         .reduce<Record<string, unknown>>((acc, [key, value]) => {
@@ -1265,7 +1760,7 @@ function summarizeHealthEventForVoice(event: HealthEvent, question: string): Rec
   };
 
   // Bound serialized Voice event size to keep WebSocket tool payloads fast
-  const maxVoiceChars = 2_400;
+  const maxVoiceChars = 1_350;
   for (const field of ['recommendations', 'physicalExam', 'vitals', 'advice', 'extractedData'] as const) {
     if (JSON.stringify(summary).length <= maxVoiceChars) break;
     delete summary[field];
@@ -1278,11 +1773,11 @@ export function retrieveAssistantMatchedEvents(
   entries: readonly HealthAssistantProfileInput[],
   mode: HealthAssistantRetrievalMode,
 ): Array<Record<string, unknown>> {
-  const maxEvents = mode === 'voice' ? 3 : 4;
+  const maxEvents = mode === 'voice' ? 3 : 5;
   return retrieveRelevantHealthEvents(question, entries, maxEvents).map(({ event }) =>
     mode === 'voice'
       ? summarizeHealthEventForVoice(event, question)
-      : sanitizeHealthEventForAssistant(event),
+      : sanitizeHealthEventForAssistant(event, { question }),
   );
 }
 
@@ -1292,12 +1787,20 @@ export function retrieveHealthAssistantEvidence(
   limit = MAX_EVIDENCE_RESULTS,
   maxExcerptLength = MAX_EXCERPT_LENGTH,
 ): HealthAssistantEvidence[] {
-  const tokens = queryTokens(question);
-  if (tokens.length === 0 || entries.length === 0 || limit <= 0) return [];
+  const semantics = parseQuerySemantics(question);
+  if (semantics.tokens.length === 0 || entries.length === 0 || limit <= 0) return [];
   const normalizedQuestion = normalizeVietnamese(question).trim();
 
-  const scored = queryIndexedDocuments(entries, normalizedQuestion, tokens)
+  const rawScored = queryIndexedDocuments(entries, normalizedQuestion, semantics)
     .sort((left, right) => right.score - left.score);
+  const substantiveScored = rawScored.filter(
+    ({ document }) =>
+      document.sourceType === 'profile' ||
+      Boolean(document.completeness) ||
+      Boolean(document.field?.startsWith('Nội dung OCR')),
+  );
+  const scored = substantiveScored.length > 0 ? substantiveScored : rawScored;
+
   const groupedBySource = new Map<string, typeof scored>();
   for (const item of scored) {
     const sourceKey = `${item.document.memberName}\u0000${item.document.sourceTitle}`;
@@ -1342,13 +1845,13 @@ export function retrieveRelevantHealthEvents(
   entries: readonly HealthAssistantProfileInput[],
   limit = 6,
 ): RelevantHealthEvent[] {
-  const tokens = queryTokens(question);
-  if (tokens.length === 0 || entries.length === 0 || limit <= 0) return [];
+  const semantics = parseQuerySemantics(question);
+  if (semantics.tokens.length === 0 || entries.length === 0 || limit <= 0) return [];
 
   const entryByMemberId = new Map(entries.map((entry) => [entry.member.id, entry]));
   const normalizedQuestion = normalizeVietnamese(question).trim();
   const scores = new Map<string, { memberId: string; eventId: string; score: number }>();
-  for (const { document, score } of queryIndexedDocuments(entries, normalizedQuestion, tokens)) {
+  for (const { document, score } of queryIndexedDocuments(entries, normalizedQuestion, semantics)) {
     const isOcrChunk =
       document.sourceType === 'document' &&
       Boolean(document.field?.startsWith('Nội dung OCR'));
@@ -1360,13 +1863,30 @@ export function retrieveRelevantHealthEvents(
     else scores.set(key, { memberId: document.memberId, eventId: document.eventId, score: adjustedScore });
   }
 
-  return [...scores.values()]
+  const matched = [...scores.values()]
     .map(({ memberId, eventId, score }) => {
       const entry = entryByMemberId.get(memberId);
       const event = entry?.profile.timeline.find((item) => item.id === eventId);
       return entry && event ? { member: entry.member, event, score } : undefined;
     })
-    .filter((item): item is RelevantHealthEvent => Boolean(item))
+    .filter((item): item is RelevantHealthEvent => Boolean(item));
+
+  if (matched.length > 1 && semantics.isRecencyQuery) {
+    const topScore = Math.max(...matched.map((item) => item.score));
+    const timestamps = matched.map(
+      (item) => Date.parse(item.event.documentIssuedDate || item.event.date || item.event.recordedAt) || 0,
+    );
+    const minTs = Math.min(...timestamps);
+    const maxTs = Math.max(...timestamps);
+    const span = Math.max(1, maxTs - minTs);
+    for (let i = 0; i < matched.length; i++) {
+      if (matched[i].score >= topScore * 0.4 && timestamps[i] > 0) {
+        matched[i].score += ((timestamps[i] - minTs) / span) * 16;
+      }
+    }
+  }
+
+  return matched
     .sort((left, right) =>
       right.score - left.score ||
       (Date.parse(right.event.documentIssuedDate || right.event.date || right.event.recordedAt) || 0) -
@@ -1381,7 +1901,8 @@ export function findRelevantUnindexedHealthSources(
   limit = 3,
   includeAllLinkedSources = false,
 ): UnindexedHealthSource[] {
-  const tokens = queryTokens(question);
+  const semantics = parseQuerySemantics(question);
+  const tokens = semantics.tokens;
   if (tokens.length === 0 || limit <= 0) return [];
   const relevantEvents = retrieveRelevantHealthEvents(question, entries, Math.max(12, limit * 4));
   const eventScores = new Map(
@@ -1410,9 +1931,20 @@ export function findRelevantUnindexedHealthSources(
         ...(source.sourceContributions || []).map((contribution) => contribution.fileName),
       ];
       const normalizedFileNames = sourceFileNames.map(normalizeVietnamese);
-      const fileNameMatches = filenameTokens.filter((token) =>
+      const spaceNormalizedFileNames = normalizedFileNames.map((fileName) =>
+        fileName.replace(/[-_./]+/g, ' '),
+      );
+      const tokenMatchesInFileName = filenameTokens.filter((token) =>
         normalizedFileNames.some((fileName) => fileName.includes(token)),
       ).length;
+      const phraseMatchesInFileName = semantics.phrases.filter((phrase) => {
+        const phraseWords = phrase.split(' ').filter(Boolean);
+        if (phraseWords.length > 0 && phraseWords.every((word) => ['da', 'day'].includes(word))) {
+          return false;
+        }
+        return spaceNormalizedFileNames.some((fileName) => fileName.includes(phrase));
+      }).length;
+      const fileNameMatches = tokenMatchesInFileName + phraseMatchesInFileName * 2;
       const indexedSourceDates = [
         source.digitizedAt,
         source.uploadedAt,

@@ -879,6 +879,28 @@ async function startServer() {
         req.body.detailLevel === 'concise' || req.body.detailLevel === 'detailed'
           ? req.body.detailLevel
           : 'balanced';
+
+      const rawAttachments = Array.isArray(req.body.attachments) ? req.body.attachments : [];
+      const validatedAttachments = rawAttachments
+        .filter((att: unknown): att is { name?: string; mimeType: string; base64Data: string; size?: number } =>
+          isRecord(att) &&
+          typeof att.mimeType === 'string' &&
+          typeof att.base64Data === 'string' &&
+          att.base64Data.length > 0 &&
+          att.base64Data.length <= 15_000_000,
+        )
+        .slice(0, 5);
+      const attachmentParts = validatedAttachments.map((att) => ({
+        inlineData: {
+          mimeType: att.mimeType,
+          data: att.base64Data,
+        },
+      }));
+      const attachmentNotice =
+        validatedAttachments.length > 0
+          ? `\n\n[TỆP ĐÍNH KÈM TỪ NGƯỜI DÙNG]: Người dùng có đính kèm ${validatedAttachments.length} tệp tài liệu/hình ảnh (${validatedAttachments.map((a) => a.name || 'tệp đính kèm').join(', ')}). Hãy phân tích kỹ các tệp đính kèm này kết hợp với hồ sơ y tế để giải đáp câu hỏi của người dùng.`
+          : '';
+
       const enableLookupTool = req.body.enableLookupTool === true;
       const toolContinuation =
         isRecord(req.body.toolContinuation) &&
@@ -887,10 +909,9 @@ async function startServer() {
         req.body.toolContinuation.contents.length <= 16
           ? (req.body.toolContinuation as { contents: unknown[]; allowMoreTools?: boolean })
           : null;
-      const assistantTools =
-        enableLookupTool && (!toolContinuation || toolContinuation.allowMoreTools !== false)
-          ? [{ functionDeclarations: HEALTH_CHAT_TOOL_DECLARATIONS }]
-          : undefined;
+      const assistantTools = enableLookupTool
+        ? [{ functionDeclarations: HEALTH_CHAT_TOOL_DECLARATIONS }]
+        : undefined;
       const requestContext = getOrCreateSharedGeminiRequestContext(resolveServerGeminiKeys(req.body.clientGeminiKeys));
 
       if (stream) {
@@ -950,7 +971,10 @@ async function startServer() {
               availableFamilyMembers,
             );
             writeSse(res, { type: 'sources', citations: research.citations });
-            contentsToSend = prompt;
+            contentsToSend =
+              attachmentParts.length > 0
+                ? [{ text: prompt + attachmentNotice }, ...attachmentParts]
+                : prompt;
           }
 
           try {
@@ -1027,7 +1051,10 @@ async function startServer() {
           detailLevel,
           availableFamilyMembers,
         );
-        contentsToSend = [{ text: prompt }];
+        contentsToSend =
+          attachmentParts.length > 0
+            ? [{ text: prompt + attachmentNotice }, ...attachmentParts]
+            : [{ text: prompt }];
       }
 
       try {

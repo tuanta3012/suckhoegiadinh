@@ -1464,4 +1464,154 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
     expect(guardChunks.join('')).toBe('Huyết áp đo ngày 10/10/2026 là 125/80 mmHg.');
     expect(guardRes.answer).toBe('Huyết áp đo ngày 10/10/2026 là 125/80 mmHg.');
   });
+
+  it('preserves detailedHealthLookup matched events and evidence when compacted profile is already near 28KB budget', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(false);
+    vi.stubEnv('VITE_BACKEND_URL', 'https://api.example.com');
+
+    const bulkyProfile: HealthProfile = {
+      ...profile,
+      timeline: [
+        ...Array.from({ length: 5 }, (_, idx) => ({
+          id: `gi-recent-${idx}`,
+          date: `2026-12-0${idx + 1}`,
+          recordedAt: `2026-12-0${idx + 1}T08:00:00.000Z`,
+          type: 'prescription' as const,
+          title: `Đơn thuốc dạ dày rất dài số ${idx + 1}`,
+          sourceFileId: `s-gi-${idx}`,
+          sourceFileName: `gi-${idx}.pdf`,
+          diagnoses: [`Viêm dạ dày HP số ${idx + 1}`],
+          medications: Array.from({ length: 6 }, (__, mIdx) => ({
+            name: `Thuốc tiêu hóa số ${mIdx + 1} `.repeat(3),
+            dosage: '40mg uống sáng tối trước ăn 30 phút',
+          })),
+          metrics: Array.from({ length: 8 }, (__, metricIdx) => ({
+            name: `Chỉ số sinh hóa ${metricIdx + 1}`,
+            value: 120 + metricIdx,
+            unit: 'U/L',
+            status: 'warning_high' as const,
+          })),
+          extractedData: { note: 'Nội soi dạ dày '.repeat(350) },
+        })),
+        {
+          id: 'breast-event-1',
+          date: '2024-06-06',
+          recordedAt: '2024-06-06T08:00:00.000Z',
+          type: 'discharge' as const,
+          title: 'Mổ vú',
+          sourceFileId: 's-vu-1',
+          sourceFileName: 'mo-vu.pdf',
+          diagnoses: ['Ung thư vú phải cTisN0M0 (C50)'],
+          medications: [],
+          metrics: [],
+        },
+      ],
+      sources: [],
+      summary: {
+        ...profile.summary,
+        latestExtractedData: {
+          report: {
+            key: 'report',
+            value: 'Dữ liệu gần nhất '.repeat(350),
+            date: '2026-12-01',
+          },
+        },
+      },
+    };
+
+    const guardLookupHandler = vi.fn().mockResolvedValue({
+      found: true,
+      memberName: member.name,
+      currentHealthSnapshot: { largeSnapshot: 's'.repeat(3_600) },
+      assistantOverview: { largeOverview: 'o'.repeat(8_000) },
+      matchedTopicCount: 2,
+      events: [
+        { date: '2026-09-21', title: 'Tái khám vú', diagnoses: ['Ung thư vú phải pTisN0M0'] },
+        { date: '2024-06-06', title: 'Mổ vú', diagnoses: ['Ung thư vú phải cTisN0M0'] },
+      ],
+      evidence: [
+        { sourceTitle: 'mo-vu.pdf', excerpt: 'Ung thư vú phải cTisN0M0 đã phẫu thuật tái tạo.' },
+      ],
+      searchAudit: { exhaustiveSearchCompleted: true, checkedTimelineEvents: 6 },
+    });
+
+    globalThis.fetch = vi
+      .fn()
+      .mockResolvedValueOnce(sseResponse([{ text: 'Hiện tại hồ sơ chưa có dữ liệu ung thư vú.' }, { type: 'done' }]))
+      .mockResolvedValueOnce(sseResponse([{ text: 'Hồ sơ ghi nhận Ung thư vú phải pTisN0M0 đã mổ ngày 06/06/2024.' }, { type: 'done' }]));
+
+    const res = await streamHealthAssistant(
+      'ung thư vú',
+      member,
+      bulkyProfile,
+      () => {},
+      [],
+      undefined,
+      [],
+      'balanced',
+      [],
+      { onLookupFamilyDetails: guardLookupHandler },
+    );
+
+    expect(guardLookupHandler).toHaveBeenCalledOnce();
+    const secondCallBody = JSON.parse(String(vi.mocked(globalThis.fetch).mock.calls[1][1]?.body));
+    expect(JSON.stringify(secondCallBody.profile).length).toBeLessThanOrEqual(28_000);
+    expect(secondCallBody.profile.detailedHealthLookup.events).toHaveLength(2);
+    expect(secondCallBody.profile.detailedHealthLookup.evidence).toHaveLength(1);
+    expect(JSON.stringify(secondCallBody.profile.detailedHealthLookup)).toContain('Ung thư vú phải');
+    expect(res.answer).toContain('Ung thư vú phải');
+  });
+
+  it('triggers preflight lookup on broad historical comparison queries when timeline exceeds top matched events', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(false);
+    vi.stubEnv('VITE_BACKEND_URL', 'https://api.example.com');
+
+    const longitudinalProfile: HealthProfile = {
+      ...profile,
+      timeline: Array.from({ length: 8 }, (_, idx) => ({
+        id: `visit-${idx + 1}`,
+        date: `2025-0${idx + 1}-15`,
+        recordedAt: `2025-0${idx + 1}-15T08:00:00.000Z`,
+        type: 'medical_report' as const,
+        title: `Tái khám định kỳ lần ${idx + 1}`,
+        sourceFileId: `src-${idx + 1}`,
+        sourceFileName: `kham-${idx + 1}.pdf`,
+        diagnoses: ['Theo dõi vú'],
+        medications: [],
+        metrics: [],
+      })),
+    };
+
+    const preflightLookupHandler = vi.fn().mockResolvedValue({
+      found: true,
+      memberName: member.name,
+      totalTimelineEvents: 8,
+      matchedTopicCount: 5,
+      events: [{ date: '2025-08-15', title: 'Tái khám định kỳ lần 8' }],
+      timelineCatalog: longitudinalProfile.timeline.map((e) => ({ date: e.date, title: e.title })),
+      searchAudit: { exhaustiveSearchCompleted: true, checkedTimelineEvents: 8 },
+    });
+
+    globalThis.fetch = vi.fn().mockResolvedValue(
+      sseResponse([{ text: 'Tổng hợp toàn bộ 8 lần khám đã được kiểm tra.' }, { type: 'done' }]),
+    );
+
+    const result = await streamHealthAssistant(
+      'Tổng hợp toàn bộ các lần tái khám qua các năm',
+      member,
+      longitudinalProfile,
+      () => {},
+      [],
+      undefined,
+      [],
+      'balanced',
+      [],
+      { onLookupFamilyDetails: preflightLookupHandler },
+    );
+
+    expect(preflightLookupHandler).toHaveBeenCalledOnce();
+    const requestBody = JSON.parse(String(vi.mocked(globalThis.fetch).mock.calls[0][1]?.body));
+    expect(requestBody.profile.detailedHealthLookup.timelineCatalog).toHaveLength(8);
+    expect(result.answer).toContain('Tổng hợp toàn bộ 8 lần khám');
+  });
 });
