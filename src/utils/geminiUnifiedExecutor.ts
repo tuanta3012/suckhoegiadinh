@@ -648,6 +648,8 @@ async function callGeminiSingleAttempt(
   deadline: number,
   minimumAttemptMs: number,
   signal?: AbortSignal,
+  passIndex = 0,
+  attemptNumber = 1,
 ): Promise<string> {
   if (signal?.aborted) throw buildCallerCancellationError(signal);
 
@@ -685,8 +687,10 @@ async function callGeminiSingleAttempt(
       config.temperature = options.temperature;
     }
     if (!config.thinkingConfig && (targetSdkModel.includes('gemini-4') || targetSdkModel.includes('gemini-3.8'))) {
+      const isFirstAttempt = passIndex === 0 && attemptNumber <= 1;
+      const defaultThinking = options.task === 'analysis' ? (isFirstAttempt ? ThinkingLevel.HIGH : ThinkingLevel.MEDIUM) : ThinkingLevel.LOW;
       config.thinkingConfig = {
-        thinkingLevel: options.task === 'analysis' ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
+        thinkingLevel: defaultThinking,
       };
     }
 
@@ -941,6 +945,8 @@ export async function executeGeminiWithPool(
             modelDeadline,
             minimumAttemptMs,
             options.signal,
+            pass,
+            attemptedProjectIds.size,
           );
           const attemptDurationMs = Date.now() - attemptStartedAt;
           options.onAttempt?.({
@@ -1352,8 +1358,10 @@ export async function executeGeminiStreamWithPool(
             config.temperature = options.temperature;
           }
           if (!config.thinkingConfig && (targetSdkModel.includes('gemini-4') || targetSdkModel.includes('gemini-3.8'))) {
+            const isFirstAttempt = pass === 0 && attemptedProjectIds.size <= 1;
+            const defaultThinking = options.task === 'analysis' ? (isFirstAttempt ? ThinkingLevel.HIGH : ThinkingLevel.MEDIUM) : ThinkingLevel.LOW;
             config.thinkingConfig = {
-              thinkingLevel: options.task === 'analysis' ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
+              thinkingLevel: defaultThinking,
             };
           }
 

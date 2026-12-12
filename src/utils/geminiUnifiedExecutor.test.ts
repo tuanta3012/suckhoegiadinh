@@ -501,11 +501,11 @@ describe('Gemini unified executor', () => {
     expect(result.modelUsed).toBe('gemini-3.8-flash');
     expect(generateContentMock).toHaveBeenCalledTimes(2);
 
-    // Verify the clinical analysis task defaults to MEDIUM thinking for reliable latency while allowing explicit overrides.
+    // Verify the clinical analysis task uses HIGH thinking on first attempt and HIGH on retry fallback as well.
     const firstCallConfig = generateContentMock.mock.calls[0][0].config;
-    expect(firstCallConfig.thinkingConfig).toEqual({ thinkingLevel: 'MEDIUM' });
+    expect(firstCallConfig.thinkingConfig).toEqual({ thinkingLevel: 'HIGH' });
     const fallbackCallConfig = generateContentMock.mock.calls[1][0].config;
-    expect(fallbackCallConfig.thinkingConfig).toEqual({ thinkingLevel: 'MEDIUM' });
+    expect(fallbackCallConfig.thinkingConfig).toEqual({ thinkingLevel: 'HIGH' });
   });
 
   it('keeps digitization strictly on gemini-3.5-flash-lite across all 6 keys without failing over to other models on 429 plan/billing quota', async () => {
