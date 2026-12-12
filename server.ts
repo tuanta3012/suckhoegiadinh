@@ -725,9 +725,7 @@ async function startServer() {
 
       const requestedModel =
         normalizeModelName(req.body.model, TASK_MODELS.analysis[0]);
-      const fallbackModels = TASK_MODELS.analysis
-        .map((model) => normalizeModelName(model))
-        .filter((model) => model !== requestedModel);
+      const fallbackModels: string[] = [];
 
       let signal = getGeminiRequestSignal(res);
       if (req.body.stream) {
@@ -762,7 +760,7 @@ async function startServer() {
         }, 8_000);
         analysisTimeout = setTimeout(
           () => streamController?.abort(new Error('Yêu cầu phân tích chuyên sâu vượt quá thời gian chờ tối đa.')),
-          GEMINI_TIMEOUTS.analysisTotalMs,
+          GEMINI_TIMEOUTS.analysisTotalMs + 5_000,
         );
         res.on('close', () => {
           if (!res.writableEnded) streamController?.abort(new Error('Client disconnected.'));
@@ -771,9 +769,17 @@ async function startServer() {
         });
       }
 
+      const promptText = buildComprehensiveAnalysisPrompt(memberName, member, profile);
+      if (req.body.stream || res.headersSent) {
+        writeSse(res, {
+          type: 'meta',
+          promptCharacterCount: promptText.length,
+        });
+      }
+
       const { text, modelUsed } = await executeGeminiWithPool({
         task: 'analysis',
-        contents: [{ text: buildComprehensiveAnalysisPrompt(memberName, member, profile) }],
+        contents: [{ text: promptText }],
         requestId: getGeminiRequestId(res),
         responseMimeType: 'application/json',
         responseSchema: COMPREHENSIVE_ANALYSIS_RESPONSE_SCHEMA,
@@ -787,6 +793,11 @@ async function startServer() {
         onProgress: (message) => {
           if (req.body.stream || res.headersSent) {
             writeSse(res, { type: 'progress', message });
+          }
+        },
+        onAttempt: (attempt) => {
+          if (req.body.stream || res.headersSent) {
+            writeSse(res, { type: 'attempt', attempt });
           }
         },
       });
@@ -810,6 +821,7 @@ async function startServer() {
           lastAnalyzedDate: new Date().toISOString().slice(0, 10),
         },
         modelUsed,
+        promptCharacterCount: promptText.length,
       };
 
       if (req.body.stream || res.headersSent) {

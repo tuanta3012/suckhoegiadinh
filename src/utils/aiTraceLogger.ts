@@ -177,6 +177,15 @@ export class AiTraceHandle {
     return this;
   }
 
+  setInputDetails(details: Partial<AiTraceRecord['inputDetails']>): this {
+    this.record.inputDetails = {
+      ...this.record.inputDetails,
+      ...sanitizeDeep(details),
+    };
+    this.onUpdate(this.record);
+    return this;
+  }
+
   recordAttempt(attempt: Omit<AiTraceAttempt, 'attemptNumber'>): this {
     const attemptNumber = this.record.attempts.length + 1;
     this.record.attempts.push({

@@ -213,6 +213,9 @@ export function AiResourcesModal({ isOpen, folderId, isAdmin, onClose }: AiResou
                     }),
                   )}
                 />
+                <p className="text-[11px] text-slate-400">
+                  Phân tích chuyên sâu luôn chạy cố định theo model này và chỉ xoay vòng API key, không tự chuyển sang model khác.
+                </p>
               </div>
               <button
                 type="button"

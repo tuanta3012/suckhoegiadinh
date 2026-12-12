@@ -588,4 +588,55 @@ describe('prepareDataForDeepDive', () => {
     expect(prepared.tm[0].metrics?.map((m) => m.key)).toEqual(['GGT']);
     expect(prepared.tm[1].metrics?.map((m) => m.key)).toEqual(['ALP', 'GGT']);
   });
+
+  it('caps in-focus event metrics at 30, ranks abnormal metrics first, and omits redundant ref on normal metrics', () => {
+    const today = new Date().toISOString().slice(0, 10);
+    const manyNormalMetrics = Array.from({ length: 40 }, (_, i) => ({
+      name: `Chỉ số bình thường ${i + 1}`,
+      value: 10 + i,
+      unit: 'U/L',
+      refRange: '0 - 100',
+      status: 'normal' as const,
+    }));
+
+    const profile: HealthProfile = {
+      schemaVersion: 2,
+      member: femaleMember,
+      timeline: [
+        {
+          id: 'many-metrics',
+          sourceFileId: 's-many',
+          sourceFileName: 'many.pdf',
+          type: 'comprehensive_exam',
+          title: 'Khám tổng quát nhiều chỉ số',
+          date: today,
+          diagnoses: [],
+          medications: [],
+          metrics: [
+            ...manyNormalMetrics,
+            {
+              name: 'ALT (GPT)',
+              value: 85,
+              unit: 'U/L',
+              refRange: '< 35',
+              status: 'high',
+            },
+          ],
+          recordedAt: `${today}T08:00:00.000Z`,
+        },
+      ],
+      sources: [],
+      summary: { latestDiagnoses: [], latestMetrics: {} },
+      createdAt: `${today}T00:00:00.000Z`,
+      updatedAt: `${today}T08:00:00.000Z`,
+    };
+
+    const prepared = prepareDataForDeepDive(femaleMember, profile);
+    const metrics = prepared.tm[0].metrics || [];
+    expect(metrics).toHaveLength(30);
+    expect(metrics[0].name).toBe('ALT (GPT)');
+    expect(metrics[0].ref).toBe('< 35');
+    expect(metrics[1].st).toBe('normal');
+    expect(metrics[1].ref).toBeUndefined();
+  });
 });

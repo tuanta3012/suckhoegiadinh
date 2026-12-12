@@ -50,6 +50,7 @@ import {
   executeGeminiWithPool,
   GEMINI_TIMEOUTS,
   researchHealthQuestionWithPool,
+  type GeminiAttemptTelemetry,
   type GeminiToolCall,
   type GeminiToolResponse,
 } from './geminiUnifiedExecutor';
@@ -745,13 +746,6 @@ export function resetGeminiGatewayCircuitBreaker(): void {
   gatewayUnavailableUntilByOrigin.clear();
 }
 
-function getAnalysisFallbackModels(primaryModel: string): string[] {
-  const normalizedPrimary = normalizeModelName(primaryModel, TASK_MODELS.analysis[0]);
-  return TASK_MODELS.analysis
-    .map((model) => normalizeModelName(model))
-    .filter((model) => model !== normalizedPrimary);
-}
-
 function shouldFallbackToDirectGemini(error: unknown): boolean {
   return isNativeApkRuntime() && isBackendUnavailableError(error);
 }
@@ -813,14 +807,20 @@ async function runDirectGeminiFallback<T>(
   } else if (endpoint === 'analyze-comprehensive') {
     const member = body.member as FamilyMember;
     const profile = body.profile as HealthProfile;
-    const model = normalizeModelName(body.model, TASK_MODELS.analysis[0]);
+    const model = normalizeModelName(body.model, getPreferredAnalysisModel?.() || TASK_MODELS.analysis[0]);
+    const promptText = buildComprehensiveAnalysisPrompt(member.name, member, profile);
+    const directOptions = options as {
+      onAttempt?: (attempt: GeminiAttemptTelemetry) => void;
+      onInputDetails?: (details: { promptCharacterCount?: number }) => void;
+    };
+    directOptions.onInputDetails?.({ promptCharacterCount: promptText.length });
     const { text, modelUsed } = await executeGeminiWithPool({
       task: 'analysis',
-      contents: [{ text: buildComprehensiveAnalysisPrompt(member.name, member, profile) }],
+      contents: [{ text: promptText }],
       responseMimeType: 'application/json',
       responseSchema: COMPREHENSIVE_ANALYSIS_RESPONSE_SCHEMA,
       preferredModel: model,
-      fallbackModels: getAnalysisFallbackModels(model),
+      fallbackModels: [],
       maxPoolPasses: 2,
       attemptTimeoutMs: GEMINI_TIMEOUTS.analysisAttemptMs,
       timeoutMs: GEMINI_TIMEOUTS.analysisTotalMs,
@@ -828,11 +828,13 @@ async function runDirectGeminiFallback<T>(
       requestId,
       signal: options.signal,
       onProgress: options.onProgress,
+      onAttempt: directOptions.onAttempt,
     });
     result = {
       success: true,
       ...normalizeComprehensiveAnalysisPayload(parseRobustJson(text), member.name),
       modelUsed,
+      promptCharacterCount: promptText.length,
     };
   } else if (endpoint === 'ask-assistant') {
     const question = typeof body.question === 'string' ? body.question.trim() : '';
@@ -973,6 +975,8 @@ async function callGemini<T>(
   options: {
     signal?: AbortSignal;
     onProgress?: (message: string) => void;
+    onAttempt?: (attempt: GeminiAttemptTelemetry) => void;
+    onInputDetails?: (details: { promptCharacterCount?: number }) => void;
     onToolCall?: (calls: GeminiToolCall[]) => Promise<GeminiToolResponse[]>;
   } = {},
 ): Promise<T> {
@@ -1193,6 +1197,12 @@ async function callGemini<T>(
                 continue;
               }
               if (!isRecord(event)) continue;
+              if (event.type === 'meta' && typeof event.promptCharacterCount === 'number') {
+                options.onInputDetails?.({ promptCharacterCount: event.promptCharacterCount });
+              }
+              if (event.type === 'attempt' && isRecord(event.attempt)) {
+                options.onAttempt?.(event.attempt as unknown as GeminiAttemptTelemetry);
+              }
               if (event.type === 'progress' && typeof event.message === 'string') {
                 options.onProgress?.(event.message);
               }
@@ -1213,6 +1223,9 @@ async function callGemini<T>(
         data = completedPayload;
       } else {
         data = await readApiJson<T>(response, `Server Gemini (${endpoint})`);
+        if (isRecord(data) && typeof data.promptCharacterCount === 'number') {
+          options.onInputDetails?.({ promptCharacterCount: data.promptCharacterCount });
+        }
       }
       const durationMs = getDuration();
       digitizationLogger.log(
@@ -2801,6 +2814,12 @@ export async function analyzeComprehensiveHealth(
         trace.addMilestone('progress', { message: msg });
         options.onProgress?.(msg);
       },
+      onAttempt: (attempt: GeminiAttemptTelemetry) => {
+        trace.recordAttempt(attempt);
+      },
+      onInputDetails: (details: { promptCharacterCount?: number }) => {
+        trace.setInputDetails(details);
+      },
     };
 
     const data = await callGemini<{
@@ -2808,6 +2827,7 @@ export async function analyzeComprehensiveHealth(
       result: AiDeepAnalysisResult;
       aiAnalysis?: AiAnalysisBlock;
       modelUsed?: string;
+      promptCharacterCount?: number;
     }>(
       'analyze-comprehensive',
       {
@@ -2857,7 +2877,7 @@ export async function analyzeComprehensiveHealth(
       fullText: result.overallAssessment,
     }, {
       resolvedModel: finalModel,
-      transportMode: 'gateway_http',
+      transportMode: isNativeApkRuntime() ? 'direct_sdk' : 'gateway_sse',
     });
 
     return {

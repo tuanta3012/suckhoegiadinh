@@ -490,23 +490,40 @@ export function prepareDataForDeepDive(member: any, profile: any) {
   };
 
   const prunedEvents = perEventDistilled.map(({ evt, inFocus3Y, distilled, candidateMetrics }, eventIdx) => {
-    const filteredMetrics = candidateMetrics
-      .filter((m) => {
-        if (m.isAbnormal || m.needsReview || dynamicSeriesKeys.has(m.seriesKey)) {
-          return true;
-        }
-        const stat = seriesStats.get(m.seriesKey);
-        return stat?.latestEventIndex === eventIdx;
-      })
+    const metricCap = inFocus3Y ? 30 : 20;
+    const candidateForEvent = candidateMetrics.filter((m) => {
+      if (m.isAbnormal || m.needsReview || dynamicSeriesKeys.has(m.seriesKey)) {
+        return true;
+      }
+      const stat = seriesStats.get(m.seriesKey);
+      return stat?.latestEventIndex === eventIdx;
+    });
+    const keepSet =
+      candidateForEvent.length > metricCap
+        ? new Set(
+            [...candidateForEvent]
+              .sort((a, b) => {
+                const score = (m: PreDistilledMetricEntry) =>
+                  (m.isAbnormal || m.needsReview ? 4 : 0) +
+                  (dynamicSeriesKeys.has(m.seriesKey) ? 2 : 0) +
+                  (m.isCore ? 1 : 0);
+                return score(b) - score(a);
+              })
+              .slice(0, metricCap),
+          )
+        : null;
+    const filteredMetrics = (keepSet
+      ? candidateForEvent.filter((m) => keepSet.has(m))
+      : candidateForEvent
+    )
       .sort((a, b) => Number(b.isAbnormal || b.needsReview) - Number(a.isAbnormal || a.needsReview))
-      .slice(0, inFocus3Y ? 45 : 25)
       .map((m) => ({
         name: m.name,
         key: m.key,
         val: m.val,
         unit: m.unit,
         st: m.st,
-        ...(m.ref ? { ref: m.ref } : {}),
+        ...(m.ref && (m.isAbnormal || m.needsReview || m.st !== 'normal') ? { ref: m.ref } : {}),
         ...(m.needsReview
           ? {
               needsReview: true,

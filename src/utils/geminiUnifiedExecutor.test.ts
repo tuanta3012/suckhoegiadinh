@@ -501,11 +501,11 @@ describe('Gemini unified executor', () => {
     expect(result.modelUsed).toBe('gemini-3.8-flash');
     expect(generateContentMock).toHaveBeenCalledTimes(2);
 
-    // Verify the clinical analysis task requests the strongest supported reasoning level.
+    // Verify the clinical analysis task defaults to MEDIUM thinking for reliable latency while allowing explicit overrides.
     const firstCallConfig = generateContentMock.mock.calls[0][0].config;
-    expect(firstCallConfig.thinkingConfig).toEqual({ thinkingLevel: 'HIGH' });
+    expect(firstCallConfig.thinkingConfig).toEqual({ thinkingLevel: 'MEDIUM' });
     const fallbackCallConfig = generateContentMock.mock.calls[1][0].config;
-    expect(fallbackCallConfig.thinkingConfig).toEqual({ thinkingLevel: 'HIGH' });
+    expect(fallbackCallConfig.thinkingConfig).toEqual({ thinkingLevel: 'MEDIUM' });
   });
 
   it('keeps digitization strictly on gemini-3.5-flash-lite across all 6 keys without failing over to other models on 429 plan/billing quota', async () => {
@@ -874,6 +874,91 @@ describe('Gemini unified executor', () => {
     expect(generateContentStreamMock).toHaveBeenCalledTimes(2);
     expect(chunks.join('')).toBe('Kỳ kinh gần nhất bắt đầu ngày 03/12.');
     expect(res.text).toBe('Kỳ kinh gần nhất bắt đầu ngày 03/12.');
+  });
+
+  it('escalates early from primary model across 6 keys when 2 distinct keys hit 503/504 and records onAttempt telemetry', async () => {
+    vi.useFakeTimers();
+    try {
+      const err503 = Object.assign(
+        new Error('{"error":{"code":503,"message":"UNAVAILABLE: high demand","status":"UNAVAILABLE"}}'),
+        { status: 503 },
+      );
+      const err504 = Object.assign(new Error('Lần gọi gemini-4-hydrogen vượt quá thời gian chờ.'), {
+        name: 'TimeoutError',
+        status: 504,
+      });
+
+      const calledModels: string[] = [];
+      generateContentMock
+        .mockImplementationOnce(async ({ model }: { model: string }) => {
+          calledModels.push(model);
+          throw err503;
+        })
+        .mockImplementationOnce(async ({ model }: { model: string }) => {
+          calledModels.push(model);
+          throw err504;
+        })
+        .mockImplementationOnce(async ({ model }: { model: string }) => {
+          calledModels.push(model);
+          return { text: 'Phân tích 4 lớp thành công qua mô hình dự phòng.' };
+        });
+
+      const sixKeys = Array.from(
+        { length: 6 },
+        (_, i) => `AIzaSy-escalate-key-${i + 1}-01234567890123456789012345`,
+      );
+      const requestContext = createGeminiRequestContext(sixKeys);
+      const attempts: Array<{ model: string; status: number | string; wasFallback: boolean }> = [];
+      const progressMessages: string[] = [];
+
+      const promise = executeGeminiWithPool({
+        task: 'analysis',
+        preferredModel: 'gemini-4-hydrogen',
+        fallbackModels: ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite'],
+        contents: [{ text: 'Deep 4-layer analysis' }],
+        requestContext,
+        maxPoolPasses: 2,
+        attemptTimeoutMs: 45_000,
+        timeoutMs: 180_000,
+        onAttempt: (a) => attempts.push({ model: a.model, status: a.status, wasFallback: a.wasFallback }),
+        onProgress: (m) => progressMessages.push(m),
+      });
+
+      await vi.runAllTimersAsync();
+      const result = await promise;
+
+      expect(result.modelUsed).toBe('gemini-3.8-flash');
+      expect(result.text).toBe('Phân tích 4 lớp thành công qua mô hình dự phòng.');
+      expect(calledModels).toEqual(['gemini-4-hydrogen', 'gemini-4-hydrogen', 'gemini-3.8-flash']);
+      expect(attempts).toHaveLength(3);
+      expect(attempts.map((a) => ({ model: a.model, wasFallback: a.wasFallback }))).toEqual([
+        { model: 'gemini-4-hydrogen', wasFallback: false },
+        { model: 'gemini-4-hydrogen', wasFallback: false },
+        { model: 'gemini-3.8-flash', wasFallback: true },
+      ]);
+      expect(progressMessages.some((m) => m.includes('gemini-3.8-flash'))).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('honors explicit generationConfig.thinkingConfig override for analysis tasks', async () => {
+    generateContentMock.mockResolvedValueOnce({ text: 'Override OK' });
+    const requestContext = createGeminiRequestContext([
+      'AIzaSy-override-key-012345678901234567890123456789',
+    ]);
+
+    await executeGeminiWithPool({
+      task: 'analysis',
+      preferredModel: 'gemini-4-hydrogen',
+      contents: [{ text: 'Analyze with explicit HIGH override' }],
+      generationConfig: { thinkingConfig: { thinkingLevel: 'HIGH' as any } },
+      requestContext,
+      maxPoolPasses: 1,
+    });
+
+    const callConfig = generateContentMock.mock.calls[0][0].config;
+    expect(callConfig.thinkingConfig).toEqual({ thinkingLevel: 'HIGH' });
   });
 });
 

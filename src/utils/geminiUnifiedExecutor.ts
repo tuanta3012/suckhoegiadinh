@@ -23,9 +23,9 @@ import { sleep } from './healthRecordService';
 export { TASK_MODELS } from './geminiModels';
 
 export const GEMINI_TIMEOUTS = {
-  analysisAttemptMs: 28_000,
+  analysisAttemptMs: 45_000,
   digitizationAttemptMs: 300_000,
-  analysisTotalMs: 160_000,
+  analysisTotalMs: 180_000,
   ocrTotalMs: 600_000,
   projectCooldownMs: 3_000,
 } as const;
@@ -600,6 +600,17 @@ function normalizeModelFunctionCalls(rawCalls: unknown): GeminiToolCall[] {
     .filter((item): item is GeminiToolCall => item !== null);
 }
 
+export interface GeminiAttemptTelemetry {
+  model: string;
+  projectId: string;
+  status: number | 'ok' | 'timeout' | 'error';
+  durationMs: number;
+  errorName?: string;
+  errorMessage?: string;
+  backoffMs?: number;
+  wasFallback: boolean;
+}
+
 export interface UnifiedExecuteOptions {
   task: GeminiTask;
   contents: unknown;
@@ -609,6 +620,7 @@ export interface UnifiedExecuteOptions {
   timeoutMs?: number;
   attemptTimeoutMs?: number;
   onProgress?: (message: string) => void;
+  onAttempt?: (attempt: GeminiAttemptTelemetry) => void;
   signal?: AbortSignal;
   preferredProjectId?: string;
   preferredModel?: string;
@@ -674,7 +686,7 @@ async function callGeminiSingleAttempt(
     }
     if (!config.thinkingConfig && (targetSdkModel.includes('gemini-4') || targetSdkModel.includes('gemini-3.8'))) {
       config.thinkingConfig = {
-        thinkingLevel: options.task === 'analysis' ? ThinkingLevel.HIGH : ThinkingLevel.LOW,
+        thinkingLevel: options.task === 'analysis' ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
       };
     }
 
@@ -829,18 +841,34 @@ export async function executeGeminiWithPool(
     lastAttemptedModel = targetModel;
     const quota = getModelQuota(targetModel);
     const dailyQuotaExhaustedProjectIds = new Set<string>();
+    const modelWideTransientProjects = new Set<string>();
     let stoppedForCallerFallback = false;
+    let escalateToNextModel = false;
+
+    const remainingFallbackModels = candidateModels.length - 1 - modelIdx;
+    const totalRemainingMs = deadline - Date.now();
+    const modelBudgetMs =
+      remainingFallbackModels > 0
+        ? Math.max(
+            minimumAttemptMs,
+            Math.min(
+              totalRemainingMs - Math.min(remainingFallbackModels * minimumAttemptMs, Math.floor(totalRemainingMs * 0.4)),
+              Math.floor(totalRemainingMs * 0.55),
+            ),
+          )
+        : totalRemainingMs;
+    const modelDeadline = Math.min(deadline, Date.now() + modelBudgetMs);
 
     if (modelIdx > 0) {
       options.onProgress?.(
-        `Mô hình ${candidateModels[modelIdx - 1]} đang bận hoặc không khả dụng; tự động chuyển sang ${targetModel}...`,
+        `Mô hình ${candidateModels[modelIdx - 1]} đang bận hoặc quá thời gian; tự động chuyển sang ${targetModel}...`,
       );
-      await sleep(Math.min(500, Math.max(100, deadline - Date.now() - minimumAttemptMs)), options.signal);
+      await sleep(Math.min(500, Math.max(100, modelDeadline - Date.now() - minimumAttemptMs)), options.signal);
     }
 
     for (let pass = 0; pass < maxPoolPasses; pass++) {
       if (options.signal?.aborted) throw buildCallerCancellationError(options.signal);
-      if (Date.now() >= deadline - minimumAttemptMs) break;
+      if (Date.now() >= modelDeadline - minimumAttemptMs) break;
 
       const attemptedProjectIds = new Set<string>();
       let sawRetryableFailureInPass = false;
@@ -849,11 +877,11 @@ export async function executeGeminiWithPool(
 
       while (
         new Set([...attemptedProjectIds, ...dailyQuotaExhaustedProjectIds]).size < projects.length &&
-        Date.now() < deadline - minimumAttemptMs
+        Date.now() < modelDeadline - minimumAttemptMs
       ) {
         if (options.signal?.aborted) throw buildCallerCancellationError(options.signal);
 
-        const remainingAcquireMs = Math.max(1, deadline - Date.now() - minimumAttemptMs);
+        const remainingAcquireMs = Math.max(1, modelDeadline - Date.now() - minimumAttemptMs);
         const acquireTimeoutMs = remainingAcquireMs;
         const excludedProjectIds = new Set([...attemptedProjectIds, ...dailyQuotaExhaustedProjectIds]);
 
@@ -910,10 +938,18 @@ export async function executeGeminiWithPool(
             targetModel,
             project.id,
             options,
-            deadline,
+            modelDeadline,
             minimumAttemptMs,
             options.signal,
           );
+          const attemptDurationMs = Date.now() - attemptStartedAt;
+          options.onAttempt?.({
+            model: targetModel,
+            projectId: project.id,
+            status: 'ok',
+            durationMs: attemptDurationMs,
+            wasFallback: modelIdx > 0,
+          });
           digitizationLogger.log(
             'info',
             'gemini_attempt_complete',
@@ -924,9 +960,9 @@ export async function executeGeminiWithPool(
               model: targetModel,
               projectId: project.id,
               pass: pass + 1,
-              durationMs: Date.now() - attemptStartedAt,
+              durationMs: attemptDurationMs,
             },
-            Date.now() - attemptStartedAt,
+            attemptDurationMs,
           );
           digitizationLogger.log(
             'info',
@@ -960,6 +996,7 @@ export async function executeGeminiWithPool(
           refundRpm = isNetworkOrTimeoutBeforeProvider(error);
           const details = describeGeminiError(error);
           const errInfo = getRawErrorText(error);
+          const attemptDurationMs = Date.now() - attemptStartedAt;
           lastError =
             error instanceof Error
               ? error
@@ -996,22 +1033,56 @@ export async function executeGeminiWithPool(
               sawRetryableFailureInPass = true;
             }
 
-            if (!shouldRetry) throw lastError;
+            if (!shouldRetry) {
+              options.onAttempt?.({
+                model: targetModel,
+                projectId: project.id,
+                status: details.status || 'error',
+                durationMs: attemptDurationMs,
+                errorName: errInfo.errorName,
+                errorMessage: errInfo.errorMessage,
+                wasFallback: modelIdx > 0,
+              });
+              throw lastError;
+            }
           }
 
-          if (details.status === 503 && !stopForFallback) {
+          if (
+            remainingFallbackModels > 0 &&
+            projects.length >= 2 &&
+            !stopForFallback &&
+            (details.status === 503 || details.status === 504)
+          ) {
+            modelWideTransientProjects.add(project.id);
+            if (modelWideTransientProjects.size >= 2) {
+              escalateToNextModel = true;
+            }
+          }
+
+          if (details.status === 503 && !stopForFallback && !escalateToNextModel) {
             consecutive503Count += 1;
             const remainingProjectsInPass =
               projects.length - new Set([...attemptedProjectIds, ...dailyQuotaExhaustedProjectIds]).size;
             if (remainingProjectsInPass > 0) {
               const baseDelay = Math.min(1_500, 450 + (consecutive503Count - 1) * 350);
               const jitter = Math.floor(Math.random() * 250);
-              const maxAffordable = Math.max(0, deadline - Date.now() - minimumAttemptMs - 250);
+              const maxAffordable = Math.max(0, modelDeadline - Date.now() - minimumAttemptMs - 250);
               shouldDelay503Ms = Math.min(1_500, baseDelay + jitter, maxAffordable);
             }
           } else {
             consecutive503Count = 0;
           }
+
+          options.onAttempt?.({
+            model: targetModel,
+            projectId: project.id,
+            status: details.status === 504 ? 'timeout' : (details.status || 'error'),
+            durationMs: attemptDurationMs,
+            errorName: errInfo.errorName,
+            errorMessage: errInfo.errorMessage,
+            ...(shouldDelay503Ms >= 150 ? { backoffMs: shouldDelay503Ms } : {}),
+            wasFallback: modelIdx > 0,
+          });
 
           digitizationLogger.log(
             'warn',
@@ -1028,10 +1099,27 @@ export async function executeGeminiWithPool(
               errorName: errInfo.errorName,
               errorMessage: errInfo.errorMessage,
               errorCategory: getErrorCategory(details),
-              durationMs: Date.now() - attemptStartedAt,
+              durationMs: attemptDurationMs,
             },
-            Date.now() - attemptStartedAt,
+            attemptDurationMs,
           );
+
+          if (escalateToNextModel) {
+            digitizationLogger.log(
+              'warn',
+              'gemini_model_fallback_escalated',
+              `Mô hình ${targetModel} liên tiếp gặp sự cố (${details.status}) trên ${modelWideTransientProjects.size} key; chuyển sớm sang mô hình dự phòng ${candidateModels[modelIdx + 1]}.`,
+              {
+                requestId: options.requestId,
+                task: options.task,
+                failedModel: targetModel,
+                nextModel: candidateModels[modelIdx + 1],
+                affectedProjectIds: Array.from(modelWideTransientProjects),
+                remainingTotalMs: Math.max(0, deadline - Date.now()),
+              },
+            );
+            break;
+          }
 
           options.onProgress?.(`${project.id} gặp sự cố; tự động chuyển sang key khả dụng kế tiếp...`);
         } finally {
@@ -1044,10 +1132,11 @@ export async function executeGeminiWithPool(
       }
 
       if (
+        escalateToNextModel ||
         sawAbortForFallback ||
         !sawRetryableFailureInPass ||
         pass >= maxPoolPasses - 1 ||
-        Date.now() >= deadline - minimumAttemptMs
+        Date.now() >= modelDeadline - minimumAttemptMs
       ) {
         break;
       }
@@ -1055,7 +1144,7 @@ export async function executeGeminiWithPool(
       const backoffMs = Math.min(
         Math.pow(2, pass + 1) * 1_500,
         10_000,
-        Math.max(1_000, deadline - Date.now() - minimumAttemptMs),
+        Math.max(1_000, modelDeadline - Date.now() - minimumAttemptMs),
       );
       options.onProgress?.(`Tất cả API key đều đang bận; thử lại lượt ${pass + 2}/${maxPoolPasses} sau ${Math.ceil(backoffMs / 1000)}s...`);
       await sleep(backoffMs, options.signal);
@@ -1149,25 +1238,41 @@ export async function executeGeminiStreamWithPool(
     lastAttemptedModel = targetModel;
     const quota = getModelQuota(targetModel);
     const dailyQuotaExhaustedProjectIds = new Set<string>();
+    const modelWideTransientProjects = new Set<string>();
+    let escalateToNextModel = false;
+
+    const remainingFallbackModels = candidateModels.length - 1 - modelIdx;
+    const totalRemainingMs = deadline - Date.now();
+    const modelBudgetMs =
+      remainingFallbackModels > 0
+        ? Math.max(
+            minimumAttemptMs,
+            Math.min(
+              totalRemainingMs - Math.min(remainingFallbackModels * minimumAttemptMs, Math.floor(totalRemainingMs * 0.4)),
+              Math.floor(totalRemainingMs * 0.55),
+            ),
+          )
+        : totalRemainingMs;
+    const modelDeadline = Math.min(deadline, Date.now() + modelBudgetMs);
 
     if (modelIdx > 0) {
-      await sleep(Math.min(300, Math.max(50, deadline - Date.now() - minimumAttemptMs)), options.signal);
+      await sleep(Math.min(300, Math.max(50, modelDeadline - Date.now() - minimumAttemptMs)), options.signal);
     }
 
     for (let pass = 0; pass < maxPoolPasses; pass++) {
       if (options.signal?.aborted) throw new Error('Gemini stream was cancelled.');
-      if (Date.now() >= deadline - minimumAttemptMs) break;
+      if (Date.now() >= modelDeadline - minimumAttemptMs) break;
 
       const attemptedProjectIds = new Set<string>();
       let sawRetryableFailureInPass = false;
 
       while (
         new Set([...attemptedProjectIds, ...dailyQuotaExhaustedProjectIds]).size < projects.length &&
-        Date.now() < deadline - minimumAttemptMs
+        Date.now() < modelDeadline - minimumAttemptMs
       ) {
         if (options.signal?.aborted) throw new Error('Gemini stream was cancelled.');
 
-        const remainingAcquireMs = Math.max(1, deadline - Date.now() - minimumAttemptMs);
+        const remainingAcquireMs = Math.max(1, modelDeadline - Date.now() - minimumAttemptMs);
         const streamAcquireTimeoutMs = remainingAcquireMs;
         const excludedProjectIds = new Set([...attemptedProjectIds, ...dailyQuotaExhaustedProjectIds]);
 
@@ -1212,7 +1317,7 @@ export async function executeGeminiStreamWithPool(
           attempt: attemptedProjectIds.size,
         });
 
-        const remainingTime = Math.max(1_000, deadline - Date.now());
+        const remainingTime = Math.max(1_000, modelDeadline - Date.now());
         const requestedAttemptTimeout = options.attemptTimeoutMs || getAttemptTimeout(options.task);
         const calculatedTimeoutMs = Math.min(requestedAttemptTimeout, remainingTime);
 
@@ -1241,9 +1346,14 @@ export async function executeGeminiStreamWithPool(
             config.tools = options.tools;
           }
           if (options.systemInstruction) config.systemInstruction = options.systemInstruction;
+          if (options.responseMimeType) config.responseMimeType = options.responseMimeType;
+          if (options.responseSchema) config.responseSchema = options.responseSchema;
+          if (targetSdkModel.includes('flash-lite') && typeof options.temperature === 'number') {
+            config.temperature = options.temperature;
+          }
           if (!config.thinkingConfig && (targetSdkModel.includes('gemini-4') || targetSdkModel.includes('gemini-3.8'))) {
             config.thinkingConfig = {
-              thinkingLevel: options.task === 'analysis' ? ThinkingLevel.HIGH : ThinkingLevel.LOW,
+              thinkingLevel: options.task === 'analysis' ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
             };
           }
 
@@ -1322,6 +1432,14 @@ export async function executeGeminiStreamWithPool(
             }
 
             if (!hasOutput) throw new Error('Gemini returned an empty stream.');
+            const attemptDurationMs = Date.now() - attemptStartedAt;
+            options.onAttempt?.({
+              model: targetModel,
+              projectId: lease.project.id,
+              status: 'ok',
+              durationMs: attemptDurationMs,
+              wasFallback: modelIdx > 0,
+            });
             digitizationLogger.log(
               'info',
               'gemini_stream_attempt_complete',
@@ -1332,9 +1450,9 @@ export async function executeGeminiStreamWithPool(
                 model: targetModel,
                 projectId: lease.project.id,
                 pass: pass + 1,
-                durationMs: Date.now() - attemptStartedAt,
+                durationMs: attemptDurationMs,
               },
-              Date.now() - attemptStartedAt,
+              attemptDurationMs,
             );
             digitizationLogger.log(
               'info',
@@ -1378,6 +1496,7 @@ export async function executeGeminiStreamWithPool(
           refundRpm = !hasOutput && isNetworkOrTimeoutBeforeProvider(error);
           const details = describeGeminiError(error);
           const errInfo = getRawErrorText(error);
+          const attemptDurationMs = Date.now() - attemptStartedAt;
           lastError =
             error instanceof Error
               ? error
@@ -1407,14 +1526,37 @@ export async function executeGeminiStreamWithPool(
             sawRetryableFailureInPass = true;
           }
 
-          if (details.status === 503 && !hasOutput) {
+          if (
+            remainingFallbackModels > 0 &&
+            projects.length >= 2 &&
+            !hasOutput &&
+            (details.status === 503 || details.status === 504)
+          ) {
+            modelWideTransientProjects.add(lease.project.id);
+            if (modelWideTransientProjects.size >= 2) {
+              escalateToNextModel = true;
+            }
+          }
+
+          if (details.status === 503 && !hasOutput && !escalateToNextModel) {
             const remainingProjectsInPass =
               projects.length - new Set([...attemptedProjectIds, ...dailyQuotaExhaustedProjectIds]).size;
             if (remainingProjectsInPass > 0) {
-              const maxAffordable = Math.max(0, deadline - Date.now() - minimumAttemptMs - 250);
+              const maxAffordable = Math.max(0, modelDeadline - Date.now() - minimumAttemptMs - 250);
               shouldDelay503Ms = Math.min(1_000, 450 + Math.floor(Math.random() * 250), maxAffordable);
             }
           }
+
+          options.onAttempt?.({
+            model: targetModel,
+            projectId: lease.project.id,
+            status: details.status === 504 ? 'timeout' : (details.status || 'error'),
+            durationMs: attemptDurationMs,
+            errorName: errInfo.errorName,
+            errorMessage: errInfo.errorMessage,
+            ...(shouldDelay503Ms >= 150 ? { backoffMs: shouldDelay503Ms } : {}),
+            wasFallback: modelIdx > 0,
+          });
 
           digitizationLogger.log(
             'warn',
@@ -1432,12 +1574,13 @@ export async function executeGeminiStreamWithPool(
               errorMessage: errInfo.errorMessage,
               errorCategory: getErrorCategory(details),
               hasOutput,
-              durationMs: Date.now() - attemptStartedAt,
+              durationMs: attemptDurationMs,
             },
-            Date.now() - attemptStartedAt,
+            attemptDurationMs,
           );
           if (hasOutput) throw lastError;
           if (!shouldRetry) throw lastError;
+          if (escalateToNextModel) break;
         } finally {
           clearTimeout(attemptTimeout);
           options.signal?.removeEventListener('abort', cancelAttempt);
@@ -1450,9 +1593,10 @@ export async function executeGeminiStreamWithPool(
       }
 
       if (
+        escalateToNextModel ||
         !sawRetryableFailureInPass ||
         pass >= maxPoolPasses - 1 ||
-        Date.now() >= deadline - minimumAttemptMs
+        Date.now() >= modelDeadline - minimumAttemptMs
       ) {
         break;
       }
@@ -1460,7 +1604,7 @@ export async function executeGeminiStreamWithPool(
       const backoffMs = Math.min(
         Math.pow(2, pass + 1) * 1_500,
         10_000,
-        Math.max(1_000, deadline - Date.now() - minimumAttemptMs),
+        Math.max(1_000, modelDeadline - Date.now() - minimumAttemptMs),
       );
       await sleep(backoffMs, options.signal);
     }

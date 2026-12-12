@@ -1249,15 +1249,18 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
     expect(generateContentStreamMock).toHaveBeenCalledOnce();
   });
 
-  it('uses direct APK execution and keeps the selected analysis model fallback behavior', async () => {
+  it('uses direct APK execution and keeps the configured analysis model fixed without falling back to other models', async () => {
     vi.useFakeTimers();
     try {
       vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
       vi.stubEnv('VITE_APP_MODE', 'apk');
       vi.stubEnv('VITE_BACKEND_URL', 'https://api.example.com');
-      vi.mocked(getSharedGeminiKeysForRequest).mockResolvedValue(['AIzaSy-circuit-key-01234567890123456789012345']);
+      vi.mocked(getSharedGeminiKeysForRequest).mockResolvedValue([
+        'AIzaSy-fixed-key-1-01234567890123456789012345',
+        'AIzaSy-fixed-key-2-01234567890123456789012345',
+      ]);
 
-      // Analysis remains independently configured; APK routes it directly and preserves its current model pool.
+      // Analysis remains pinned strictly to the configured model; APK routes directly and rotates keys only.
       globalThis.fetch = vi.fn();
       const err503 = Object.assign(
         new Error('{"error":{"code":503,"message":"UNAVAILABLE","status":"UNAVAILABLE"}}'),
@@ -1265,7 +1268,7 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
       );
       const validDeepPayload = JSON.stringify({
         healthScore: 84,
-        overallAssessment: 'Tổng hợp ổn định qua fallback.',
+        overallAssessment: 'Tổng hợp ổn định với key thứ 2 trên cùng model.',
         crossCorrelations: [],
         velocityTrends: [],
         chronicSurveillance: [],
@@ -1276,28 +1279,38 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
         },
       });
       generateContentMock
-        .mockRejectedValueOnce(err503) // gemini-4-hydrogen pass 1
-        .mockRejectedValueOnce(err503) // gemini-4-hydrogen pass 2 (maxPoolPasses: 2)
-        .mockResolvedValueOnce({ text: validDeepPayload }); // gemini-3.8-flash succeeds
+        .mockRejectedValueOnce(err503) // gemini-4-hydrogen key 1 fails
+        .mockResolvedValueOnce({ text: validDeepPayload }); // gemini-4-hydrogen key 2 succeeds
 
-      const progressMessages: string[] = [];
-      const firstPromise = analyzeComprehensiveHealth(member, profile, 'gemini-4-hydrogen', {
-        onProgress: (msg) => progressMessages.push(msg),
-      });
+      const firstPromise = analyzeComprehensiveHealth(member, profile, 'gemini-4-hydrogen');
       await vi.runAllTimersAsync();
       const first = await firstPromise;
 
-      expect(first.modelUsed).toBe('gemini-3.8-flash');
+      expect(first.modelUsed).toBe('gemini-4-hydrogen');
       expect(first.result.healthScore).toBe(84);
       expect(globalThis.fetch).not.toHaveBeenCalled();
       expect(generateContentMock.mock.calls.map(([, args]) => (args as { model: string }).model)).toEqual([
         'gemini-4-hydrogen',
         'gemini-4-hydrogen',
-        'gemini-3.8-flash',
       ]);
-      expect(progressMessages.some((m) => m.includes('gemini-3.8-flash'))).toBe(true);
+
+      // Even if all passes on the configured model fail, it must NOT switch to gemini-3.8-flash or any other model.
+      generateContentMock.mockReset();
+      generateContentMock.mockRejectedValue(err503);
+      vi.mocked(getSharedGeminiKeysForRequest).mockResolvedValue([
+        'AIzaSy-fixed-only-key-01234567890123456789012345',
+      ]);
+      const failPromise = analyzeComprehensiveHealth(member, profile, 'gemini-3.6-flash');
+      const handledRejection = failPromise.catch((err) => err);
+      await vi.runAllTimersAsync();
+      const caughtError = await handledRejection;
+      expect(caughtError).toBeInstanceOf(Error);
+      const attemptedModels = generateContentMock.mock.calls.map(([, args]) => (args as { model: string }).model);
+      expect(attemptedModels.length).toBeGreaterThan(0);
+      expect(attemptedModels.every((m) => m === 'gemini-3.6-flash')).toBe(true);
 
       // Summaries also run directly on APK using the single assistant model.
+      generateContentMock.mockReset();
       generateContentMock.mockResolvedValueOnce({ text: JSON.stringify({ summary: 'Tóm tắt nhanh.' }) });
       const summaryPromise = summarizeHealthProfile(member, profile);
       await vi.runAllTimersAsync();
@@ -1305,7 +1318,7 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
 
       expect(summaryText).toBe('Tóm tắt nhanh.');
       expect(globalThis.fetch).not.toHaveBeenCalled();
-      expect((generateContentMock.mock.calls[3][1] as { model: string }).model).toBe('gemini-3.5-flash-lite');
+      expect((generateContentMock.mock.calls[0][1] as { model: string }).model).toBe('gemini-3.5-flash-lite');
     } finally {
       vi.useRealTimers();
     }
