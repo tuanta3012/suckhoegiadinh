@@ -34,9 +34,14 @@ import {
   parseMetricNumericWithOperator,
 } from './healthMetricService';
 import {
+  extractBloodPressureFromLabeledText,
+  isAdviceLeakedBloodPressure,
+  isAdviceOrGoalText,
+  isBloodPressureRangeOrGoalString,
   normalizeMetricUnitToken,
   sanitizeMetricCrossColumnLeak,
   standardizeMetricKey,
+  stripAdviceAndGoalTextForVitals,
 } from './healthRecordService';
 import { normalizeClinicalStandardKey } from './clinicalProfileNormalizer';
 import { createNarrativeSummarySourceSnapshot } from './deepDiveDataPrep';
@@ -2663,12 +2668,11 @@ function extractLabeledNumber(
 }
 
 function extractSourceVitals(text: string): RecoveredVitals {
-  const normalized = removeVietnameseAccents(text).toLowerCase().replace(/\r/g, '\n');
+  const safeText = stripAdviceAndGoalTextForVitals(text);
+  const normalized = removeVietnameseAccents(safeText).toLowerCase().replace(/\r/g, '\n');
   const result: RecoveredVitals = {};
-  const bpMatch = normalized.match(
-    /(?:^|[^a-z])(?:huyet ap|blood pressure|bp)\s*[:=]?\s*(\d{2,3})\s*[/-]\s*(\d{2,3})/i,
-  );
-  if (bpMatch) result.bloodPressure = `${bpMatch[1]}/${bpMatch[2]}`;
+  const bloodPressure = extractBloodPressureFromLabeledText(text);
+  if (bloodPressure) result.bloodPressure = bloodPressure;
 
   const heightCm = extractLabeledNumber(normalized, 'chieu cao|height');
   if (heightCm !== undefined && heightCm >= 50 && heightCm <= 250) result.heightCm = heightCm;
@@ -2719,28 +2723,29 @@ function reconcileTimelineWithSourceIndexes(
         (linkedIds.has(source.driveFileId) ||
           Boolean(source.mergedIntoFileId && linkedIds.has(source.mergedIntoFileId))),
     );
-    if (relatedSources.length === 0) return event;
 
     const { cleaned: sanitizedExistingReviewNote, stripped: strippedFalsePositiveBp } =
       stripEquivalentBloodPressureReviewNotes(event.reviewNote);
 
     const reviewedEpoch = parseComparableEpoch(event.reviewedAt);
     const hasUnreviewedSource =
-      reviewedEpoch === null ||
-      relatedSources.some((source) => {
-        if (source.status !== 'processed') return false;
-        const sourceEpoch = parseComparableEpoch(source.digitizedAt || source.uploadedAt);
-        return sourceEpoch === null || sourceEpoch > reviewedEpoch;
-      });
+      relatedSources.length > 0 &&
+      (reviewedEpoch === null ||
+        relatedSources.some((source) => {
+          if (source.status !== 'processed') return false;
+          const sourceEpoch = parseComparableEpoch(source.digitizedAt || source.uploadedAt);
+          return sourceEpoch === null || sourceEpoch > reviewedEpoch;
+        }));
 
     const sourceTexts = relatedSources
       .filter((source) => source.status === 'processed')
       .flatMap((source) => source.contentIndexPages || []);
     const sourceText = sourceTexts.join('\n');
+    const sourceTextWithPageBreaks = sourceTexts.join('\f');
     const recoveredByField: Partial<Record<keyof RecoveredVitals, Array<{ value: string | number; source: string }>>> = {};
     for (const source of relatedSources) {
       if (source.status !== 'processed') continue;
-      const vitals = extractSourceVitals((source.contentIndexPages || []).join('\n'));
+      const vitals = extractSourceVitals((source.contentIndexPages || []).join('\f'));
       for (const [field, value] of Object.entries(vitals) as Array<[keyof RecoveredVitals, string | number]>) {
         const values = recoveredByField[field] || [];
         values.push({ value, source: source.fileName });
@@ -2754,30 +2759,96 @@ function reconcileTimelineWithSourceIndexes(
     const eventDateIso = normalizeSourceDate(event.date || '');
     const documentIssuedDateIso = normalizeSourceDate(event.documentIssuedDate || '');
     const appointmentReferenceDate = documentIssuedDateIso || eventDateIso;
-    for (const date of extractLabeledFollowUpDates(sourceText, appointmentReferenceDate)) {
-      if (eventDateIso && date <= eventDateIso) continue;
-      appointmentDates.add(date);
-    }
-    let dateMatch: RegExpExecArray | null;
-    const resultPattern =
-      /(?:ket qua\s+)?(giai phau benh|sinh thiet|mo benh hoc|te bao hoc)[\s\S]{0,100}?(?:du kien|expected)[\s\S]{0,60}?(\d{1,2}[/-]\d{1,2}[/-]\d{4})/g;
-    while ((dateMatch = resultPattern.exec(normalizedSourceText))) {
-      const date = normalizeSourceDate(dateMatch[2]);
-      if (!date) continue;
-      const label = /sinh thiet/.test(dateMatch[1])
-        ? 'Kết quả sinh thiết'
-        : /te bao hoc/.test(dateMatch[1])
-          ? 'Kết quả tế bào học'
-          : 'Kết quả giải phẫu bệnh';
-      const labels = resultDates.get(date) || new Set<string>();
-      labels.add(label);
-      resultDates.set(date, labels);
+    if (relatedSources.length > 0) {
+      for (const date of extractLabeledFollowUpDates(sourceText, appointmentReferenceDate)) {
+        if (eventDateIso && date <= eventDateIso) continue;
+        appointmentDates.add(date);
+      }
+      let dateMatch: RegExpExecArray | null;
+      const resultPattern =
+        /(?:ket qua\s+)?(giai phau benh|sinh thiet|mo benh hoc|te bao hoc)[\s\S]{0,100}?(?:du kien|expected)[\s\S]{0,60}?(\d{1,2}[/-]\d{1,2}[/-]\d{4})/g;
+      while ((dateMatch = resultPattern.exec(normalizedSourceText))) {
+        const date = normalizeSourceDate(dateMatch[2]);
+        if (!date) continue;
+        const label = /sinh thiet/.test(dateMatch[1])
+          ? 'Kết quả sinh thiết'
+          : /te bao hoc/.test(dateMatch[1])
+            ? 'Kết quả tế bào học'
+            : 'Kết quả giải phẫu bệnh';
+        const labels = resultDates.get(date) || new Set<string>();
+        labels.add(label);
+        resultDates.set(date, labels);
+      }
     }
 
     const nextVitals = event.vitals
       ? { ...event.vitals }
       : { bloodPressure: null, heightCm: null, weightKg: null };
     const nextPhysicalExam = event.physicalExam ? { ...event.physicalExam } : {};
+    const hasOtherPhysicalExamVitals = Boolean(
+      nextPhysicalExam.height_cm !== undefined ||
+        nextPhysicalExam.weight_kg !== undefined ||
+        nextPhysicalExam.pulse_bpm !== undefined ||
+        nextPhysicalExam.bmi !== undefined ||
+        nextPhysicalExam.temperature_c !== undefined ||
+        nextPhysicalExam.spo2_percent !== undefined ||
+        nextPhysicalExam.respiratory_rate_per_min !== undefined ||
+        nextVitals.heightCm != null ||
+        nextVitals.weightKg != null ||
+        nextVitals.pulseBpm != null,
+    );
+    const sourceMeasuredBp =
+      typeof recoveredByField.bloodPressure?.[0]?.value === 'string'
+        ? recoveredByField.bloodPressure[0].value
+        : undefined;
+    const bpAdviceCheckContext = {
+      advice: event.advice,
+      recommendations: event.recommendations,
+      notes: event.notes,
+      extraSourceText: sourceTextWithPageBreaks || undefined,
+      type: event.type,
+      sourceMeasuredBp,
+      hasSourcePages: sourceText.trim().length > 0,
+      hasOtherPhysicalExamVitals,
+      isReviewed: Boolean(event.reviewedAt?.trim()),
+    };
+    let clearedAdviceLeakedBp = false;
+    if (
+      nextPhysicalExam.bp_mmHg &&
+      isAdviceLeakedBloodPressure(nextPhysicalExam.bp_mmHg, bpAdviceCheckContext)
+    ) {
+      delete nextPhysicalExam.bp_mmHg;
+      clearedAdviceLeakedBp = true;
+    }
+    if (
+      nextVitals.bloodPressure &&
+      isAdviceLeakedBloodPressure(nextVitals.bloodPressure, bpAdviceCheckContext)
+    ) {
+      nextVitals.bloodPressure = null;
+      clearedAdviceLeakedBp = true;
+    }
+    const nextMetrics = Array.isArray(event.metrics)
+      ? event.metrics.filter((metric) => {
+          if (!metric || typeof metric.name !== 'string') return true;
+          const label = removeVietnameseAccents(`${metric.standardKey || ''} ${metric.name}`).toLowerCase();
+          const isBpMetric =
+            label.includes('huyet ap') || label.includes('blood pressure') || /\bbp\b/.test(label);
+          if (!isBpMetric) return true;
+          if (isAdviceOrGoalText(metric.name)) {
+            clearedAdviceLeakedBp = true;
+            return false;
+          }
+          const rawVal = String(metric.value ?? '');
+          if (
+            isBloodPressureRangeOrGoalString(rawVal) ||
+            isAdviceLeakedBloodPressure(rawVal, bpAdviceCheckContext)
+          ) {
+            clearedAdviceLeakedBp = true;
+            return false;
+          }
+          return true;
+        })
+      : event.metrics;
     const reviewNotes: string[] = [];
     const numericTolerance: Partial<Record<keyof RecoveredVitals, number>> = {
       heightCm: 1,
@@ -2971,10 +3042,12 @@ function reconcileTimelineWithSourceIndexes(
     }
 
     const recoveredAny =
+      clearedAdviceLeakedBp ||
       JSON.stringify(canonicalizeJsonValue(nextVitals)) !==
         JSON.stringify(canonicalizeJsonValue(event.vitals || { bloodPressure: null, heightCm: null, weightKg: null })) ||
       JSON.stringify(canonicalizeJsonValue(nextPhysicalExam)) !==
         JSON.stringify(canonicalizeJsonValue(event.physicalExam || {})) ||
+      (Array.isArray(nextMetrics) && Array.isArray(event.metrics) && nextMetrics.length !== event.metrics.length) ||
       nextFollowUp !== event.nextFollowUp ||
       expectedResultDate !== event.expectedResultDate ||
       expectedResultDescription !== event.expectedResultDescription;
@@ -3003,11 +3076,18 @@ function reconcileTimelineWithSourceIndexes(
     }
     const normalizeReviewNote = (value: string) =>
       removeVietnameseAccents(value).toLowerCase().replace(/\s+/g, ' ').trim();
-    const normalizedSanitizedReviewNote = normalizeReviewNote(sanitizedExistingReviewNote);
+    const cleanedReviewNoteForBp = clearedAdviceLeakedBp
+      ? sanitizedExistingReviewNote
+          .replace(/Sinh hiệu bloodPressure trong nguồn (?:(?!; cần đối chiếu\.).)+?; cần đối chiếu\.?/gi, '')
+          .replace(/Nguồn OCR bổ sung ghi nhận nhiều giá trị khác nhau cho sinh hiệu bloodPressure \([^()]+\); cần đối chiếu\.?/gi, '')
+          .replace(/\s{2,}/g, ' ')
+          .trim()
+      : sanitizedExistingReviewNote;
+    const normalizedSanitizedReviewNote = normalizeReviewNote(cleanedReviewNoteForBp);
     const newReviewNotes = reviewNotes.filter(
       (note) => !normalizedSanitizedReviewNote.includes(normalizeReviewNote(note)),
     );
-    const reviewNote = [sanitizedExistingReviewNote, ...newReviewNotes].filter(Boolean).join(' ');
+    const reviewNote = [cleanedReviewNoteForBp, ...newReviewNotes].filter(Boolean).join(' ');
     const {
       needsReview: _prevNr,
       reviewNote: _prevRn,
@@ -3016,7 +3096,7 @@ function reconcileTimelineWithSourceIndexes(
       expectedResultDescription: _prevExpectedResultDescription,
       ...eventWithoutReconciledMeta
     } = event;
-    const baseEvent = strippedFalsePositiveBp
+    const baseEvent = strippedFalsePositiveBp || clearedAdviceLeakedBp
       ? eventWithoutReconciledMeta
       : {
           ...eventWithoutReconciledMeta,
@@ -3025,6 +3105,7 @@ function reconcileTimelineWithSourceIndexes(
         };
     const reconciledEvent: HealthEvent = {
       ...baseEvent,
+      ...(Array.isArray(nextMetrics) ? { metrics: nextMetrics } : {}),
       ...(Object.keys(nextPhysicalExam).length > 0 ? { physicalExam: nextPhysicalExam } : {}),
       ...(Object.values(nextVitals).some((value) => value !== null && value !== undefined)
         ? { vitals: nextVitals }
@@ -3037,7 +3118,7 @@ function reconcileTimelineWithSourceIndexes(
       ...(expectedResultDescription ? { expectedResultDescription } : {}),
       ...(reviewNotes.length > 0
         ? { needsReview: true, reviewNote }
-        : strippedFalsePositiveBp && reviewNote
+        : (strippedFalsePositiveBp || clearedAdviceLeakedBp) && reviewNote
           ? { ...(event.needsReview ? { needsReview: true } : {}), reviewNote }
           : {}),
     };

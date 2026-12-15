@@ -1,5 +1,11 @@
 import type { HealthEvent, HealthMetric } from '../types';
-import { sanitizeMetricCrossColumnLeak, standardizeMetricKey } from './healthRecordService';
+import {
+  isAdviceLeakedBloodPressure,
+  isAdviceOrGoalText,
+  parseValidBloodPressureReading,
+  sanitizeMetricCrossColumnLeak,
+  standardizeMetricKey,
+} from './healthRecordService';
 import { DEFAULT_CYCLE_LENGTH, DEFAULT_PERIOD_LENGTH, addDaysToIso, diffDaysIso } from './menstrualCycleService';
 
 export const VITAL_HEIGHT_KEY = 'VITAL_HEIGHT';
@@ -299,23 +305,8 @@ function normalizeMetricForChart(
 }
 
 function parseBloodPressure(raw?: string): { systolic: number; diastolic: number } | undefined {
-  if (!raw || typeof raw !== 'string') return undefined;
-  const match = raw.trim().match(/(\d{2,3})\s*[/\\-]\s*(\d{2,3})/);
-  if (!match) return undefined;
-  const systolic = Number(match[1]);
-  const diastolic = Number(match[2]);
-  if (
-    !Number.isFinite(systolic) ||
-    !Number.isFinite(diastolic) ||
-    systolic <= diastolic ||
-    systolic < 50 ||
-    systolic > 300 ||
-    diastolic < 20 ||
-    diastolic > 200
-  ) {
-    return undefined;
-  }
-  return { systolic, diastolic };
+  const parsed = parseValidBloodPressureReading(raw);
+  return parsed ? { systolic: parsed.systolic, diastolic: parsed.diastolic } : undefined;
 }
 
 function normalizeLabelForVitalMatch(value: string): string {
@@ -372,17 +363,45 @@ function extractVitalPointFromEvent(
   }
 
   if (standardKey === VITAL_BP_KEY) {
-    const fromExam = parseBloodPressure(event.physicalExam?.bp_mmHg);
-    if (fromExam) {
-      return {
-        value: fromExam.systolic,
-        secondaryValue: fromExam.diastolic,
-        unit: 'mmHg',
-      };
+    const hasOtherPhysicalExamVitals = Boolean(
+      event.physicalExam?.height_cm !== undefined ||
+        event.physicalExam?.weight_kg !== undefined ||
+        event.physicalExam?.pulse_bpm !== undefined ||
+        event.physicalExam?.bmi !== undefined ||
+        event.physicalExam?.temperature_c !== undefined ||
+        event.physicalExam?.spo2_percent !== undefined ||
+        event.physicalExam?.respiratory_rate_per_min !== undefined ||
+        event.vitals?.heightCm != null ||
+        event.vitals?.weightKg != null ||
+        event.vitals?.pulseBpm != null,
+    );
+    const bpCheckContext = {
+      advice: event.advice,
+      recommendations: event.recommendations,
+      notes: event.notes,
+      type: event.type,
+      hasSourcePages: false,
+      hasOtherPhysicalExamVitals,
+      isReviewed: Boolean(event.reviewedAt?.trim()),
+    };
+    const rawExamBp = event.physicalExam?.bp_mmHg ?? event.vitals?.bloodPressure ?? undefined;
+    if (rawExamBp && !isAdviceLeakedBloodPressure(rawExamBp, bpCheckContext)) {
+      const fromExam = parseBloodPressure(rawExamBp);
+      if (fromExam) {
+        return {
+          value: fromExam.systolic,
+          secondaryValue: fromExam.diastolic,
+          unit: 'mmHg',
+        };
+      }
     }
     const metric = (event.metrics || []).find((m) => {
       const label = normalizeLabelForVitalMatch(`${m.standardKey || ''} ${m.name}`);
-      return label.includes('huyet ap') || label.includes('blood pressure') || /\bbp\b/.test(label);
+      if (!(label.includes('huyet ap') || label.includes('blood pressure') || /\bbp\b/.test(label))) {
+        return false;
+      }
+      if (isAdviceOrGoalText(m.name)) return false;
+      return typeof m.value === 'string' && !isAdviceLeakedBloodPressure(m.value, bpCheckContext);
     });
     if (metric && typeof metric.value === 'string') {
       const fromMetric = parseBloodPressure(metric.value);

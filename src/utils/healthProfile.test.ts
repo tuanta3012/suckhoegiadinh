@@ -2488,6 +2488,121 @@ describe('health profile', () => {
       'Kết quả giải phẫu bệnh dự kiến 04/12/2026.',
     );
   });
+
+  it('never recovers vitals from doctor advice blocks and retroactively cleans advice-leaked BP readings idempotently', () => {
+    const rawProfileWithSource = {
+      schemaVersion: 2,
+      member,
+      timeline: [
+        {
+          ...event,
+          id: 'rx-2026-12-15',
+          sourceFileId: 'src-rx-1215',
+          sourceFileName: 'don-thuoc-2026-12-15.jpg',
+          type: 'prescription',
+          date: '2026-12-15',
+          title: 'Đơn thuốc điều trị rối loạn lipid máu',
+          physicalExam: { bp_mmHg: '100/60' },
+          vitals: { bloodPressure: '100/60', heightCm: null, weightKg: null },
+          recommendations: [
+            'Duy trì huyết áp từ 100/60–130/80mmHg, giảm ăn mặn, giảm stress.',
+          ],
+          advice: 'Duy trì huyết áp từ 100/60–130/80mmHg, giảm ăn mặn, giảm stress.',
+          metrics: [
+            { name: 'HbA1c', standardKey: 'HBA1C', value: 6.1, unit: '%' },
+            { name: 'Huyết áp mục tiêu', value: '100/60–130/80mmHg', unit: 'mmHg' },
+          ],
+        },
+        {
+          ...event,
+          id: 'rx-2026-12-16-no-source',
+          sourceFileId: 'missing-src',
+          type: 'prescription',
+          date: '2026-12-16',
+          title: 'Đơn thuốc không kèm source index',
+          physicalExam: { bp_mmHg: '100/60' },
+          vitals: { bloodPressure: '100/60', heightCm: null, weightKg: null },
+          advice: 'Duy trì huyết áp từ 100/60–130/80mmHg, giảm ăn mặn.',
+        },
+      ],
+      sources: [
+        {
+          driveFileId: 'src-rx-1215',
+          fileName: 'don-thuoc-2026-12-15.jpg',
+          mimeType: 'image/jpeg',
+          uploadedAt: '2026-12-15T10:00:00.000Z',
+          status: 'processed',
+          contentIndexPages: [
+            'ĐƠN THUỐC\nChẩn đoán: Rối loạn lipid máu\nLời dặn: Duy trì huyết áp từ 100/60–130/80mmHg, giảm ăn mặn, giảm stress.\nDuy trì cân nặng: 55 kg\nHẹn tái khám: 15/03/2027',
+          ],
+        },
+      ],
+      summary: { latestDiagnoses: [], latestMetrics: {} },
+    };
+
+    const parsedOnce = parseHealthProfile(rawProfileWithSource, member);
+    const cleanedWithSource = parsedOnce.timeline.find((item) => item.id === 'rx-2026-12-15')!;
+    const cleanedWithoutSource = parsedOnce.timeline.find((item) => item.id === 'rx-2026-12-16-no-source')!;
+
+    expect(cleanedWithSource.physicalExam?.bp_mmHg).toBeUndefined();
+    expect(cleanedWithSource.vitals?.bloodPressure).toBeNull();
+    expect(cleanedWithSource.vitals?.weightKg).toBeNull();
+    expect(cleanedWithSource.nextFollowUp).toBe('2027-03-15');
+    expect(cleanedWithSource.metrics.map((m) => m.name)).toEqual(['HbA1c']);
+
+    expect(cleanedWithoutSource.physicalExam?.bp_mmHg).toBeUndefined();
+    expect(cleanedWithoutSource.vitals?.bloodPressure).toBeNull();
+
+    const withFreshSummary: HealthProfile = {
+      ...parsedOnce,
+      summary: {
+        ...parsedOnce.summary,
+        narrative: 'Tóm tắt sạch sau khi loại huyết áp mục tiêu.',
+        narrativeUpdatedAt: new Date(
+          Date.parse(parsedOnce.timelineUpdatedAt || '') + 1000,
+        ).toISOString(),
+      },
+    };
+    const parsedTwice = parseHealthProfile(JSON.parse(JSON.stringify(withFreshSummary)), member);
+    expect(parsedTwice.timelineUpdatedAt).toBe(parsedOnce.timelineUpdatedAt);
+    expect(isNarrativeSummaryCurrent(parsedTwice)).toBe(true);
+  });
+
+  it('resets advice section filtering at page boundaries so page 2 measured BP is still recovered', () => {
+    const parsed = parseHealthProfile(
+      {
+        schemaVersion: 2,
+        member,
+        timeline: [
+          {
+            ...event,
+            id: 'multi-page-1',
+            sourceFileId: 'src-mp',
+            type: 'comprehensive_exam',
+            date: '2026-12-10',
+            physicalExam: undefined,
+            vitals: undefined,
+          },
+        ],
+        sources: [
+          {
+            driveFileId: 'src-mp',
+            fileName: 'kham-2-trang.pdf',
+            mimeType: 'application/pdf',
+            uploadedAt: '2026-12-10T08:00:00.000Z',
+            status: 'processed',
+            contentIndexPages: [
+              'Đơn thuốc cũ\nLời dặn: Duy trì huyết áp từ 100/60–130/80mmHg.',
+              'KHÁM THỂ LỰC\nHuyết áp: 122/78 mmHg\nCân nặng: 60 kg',
+            ],
+          },
+        ],
+        summary: { latestDiagnoses: [], latestMetrics: {} },
+      },
+      member,
+    );
+
+    expect(parsed.timeline[0].physicalExam?.bp_mmHg).toBe('122/78');
+    expect(parsed.timeline[0].physicalExam?.weight_kg).toBe(60);
+  });
 });
-
-

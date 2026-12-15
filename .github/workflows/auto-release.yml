@@ -389,7 +389,31 @@ jobs:
           path: dist-aab/*.aab
           retention-days: 30
 
-      # 10. Public GitHub Release chỉ chứa APK cài trực tiếp; AAB giữ trong Actions artifact.
+      # 10. Dọn sạch các bản release và tag cũ, chỉ giữ lại bản release mới nhất
+      - name: Clean up older GitHub Releases and Tags
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CURRENT_TAG: ${{ steps.auto_version.outputs.RELEASE_TAG }}
+        run: |
+          echo "Dọn dẹp các bản release cũ, chỉ giữ lại tag hiện tại: $CURRENT_TAG"
+          OLD_TAGS=$(gh release list --limit 100 --json tagName --jq '.[].tagName' | grep -v "^${CURRENT_TAG}$" || true)
+          for tag in $OLD_TAGS; do
+            if [ -n "$tag" ]; then
+              echo "Đang xóa release và tag cũ: $tag"
+              gh release delete "$tag" --yes --cleanup-tag || true
+              git push origin --delete "$tag" || true
+            fi
+          done
+          git fetch --tags --prune --prune-tags || true
+          for rtag in $(git tag -l | grep -v "^${CURRENT_TAG}$" || true); do
+            if [ -n "$rtag" ]; then
+              echo "Đang xóa tag phụ: $rtag"
+              git tag -d "$rtag" || true
+              git push origin --delete "$rtag" || true
+            fi
+          done
+
+      # 11. Public GitHub Release chỉ chứa APK cài trực tiếp; AAB giữ trong Actions artifact.
       - name: Create GitHub Release
         id: create_repo_release
         uses: softprops/action-gh-release@v2

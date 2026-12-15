@@ -1747,3 +1747,282 @@ export const sleep = (ms: number, signal?: AbortSignal): Promise<void> => {
     signal.addEventListener('abort', onAbort, { once: true });
   });
 };
+
+function normalizeTextForVitalGuard(value: string): string {
+  return value
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[đĐ]/g, 'd')
+    .toLowerCase()
+    .replace(/[–—~−]/g, '-')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const ADVICE_SECTION_HEADING_PATTERN =
+  /^(?:loi dan(?:\s+cua\s+bac\s+si)?|loi khuyen|dan do|khuyen nghi|khuyen cao|che do an(?:\s+uong)?|che do sinh hoat|huong dan(?:\s+(?:cham soc|dieu tri|tai nha))?)\b(?:\s*[:\-])?/i;
+
+const CLINICAL_SECTION_HEADING_PATTERN =
+  /^(?:kham lam sang|kham the luc|kham toan than|sinh hieu|dau hieu sinh ton|chi so sinh ton|chi so co the|the luc|ket qua xet nghiem|xet nghiem|ket qua kham|chan doan|chan doan hinh anh|ket luan|benh su|tien su|tom tat benh an)\b(?:\s*[:\-])?/i;
+
+const ADVICE_OR_GOAL_CLAUSE_PATTERN =
+  /(?:^|\b)(?:loi dan|loi khuyen|dan do|khuyen nghi|khuyen cao|muc tieu|che do an|che do sinh hoat|huong dan tai nha|tu van|duy tri|kiem soat|nen giu|can giu|can dat|nen dat|han che|tranh an|giam an|tap the duc|theo doi huyet ap tai nha|do huyet ap hang ngay|target|goal|maintain|recommendation|advice)(?:\b|$)/i;
+
+const BP_RANGE_PATTERN =
+  /\d{2,3}\s*[/\\]\s*\d{2,3}\s*(?:-|den|toi|to)\s*\d{2,3}\s*[/\\]\s*\d{2,3}/i;
+
+const BP_COMPARATOR_PATTERN =
+  /(?:[<>≤≥]|duoi|khong qua|khong vuot qua|toi da|toi thieu|it nhat)\s*\d{2,3}\s*[/\\]\s*\d{2,3}/i;
+
+export function isAdviceOrGoalText(text: string): boolean {
+  if (!text || typeof text !== 'string') return false;
+  const norm = normalizeTextForVitalGuard(text);
+  if (!norm) return false;
+  return (
+    ADVICE_SECTION_HEADING_PATTERN.test(norm) ||
+    ADVICE_OR_GOAL_CLAUSE_PATTERN.test(norm) ||
+    BP_RANGE_PATTERN.test(norm) ||
+    BP_COMPARATOR_PATTERN.test(norm)
+  );
+}
+
+export function isBloodPressureRangeOrGoalString(raw?: string | null): boolean {
+  if (!raw || typeof raw !== 'string') return false;
+  const norm = normalizeTextForVitalGuard(raw);
+  if (!norm) return false;
+  const pairMatches = norm.match(/\d{2,3}\s*[/\\]\s*\d{2,3}/g) || [];
+  if (pairMatches.length > 1) return true;
+  if (/[<>≤≥]/.test(norm)) return true;
+  if (/\d{2,3}\s*[/\\]\s*\d{2,3}\s*(?:-|den|toi|to)\s*\d/.test(norm)) return true;
+  return isAdviceOrGoalText(norm);
+}
+
+export function parseValidBloodPressureReading(
+  raw?: string | null,
+): { systolic: number; diastolic: number; canonical: string } | undefined {
+  if (!raw || typeof raw !== 'string') return undefined;
+  const norm = normalizeTextForVitalGuard(raw);
+  if (!norm) return undefined;
+  if (isBloodPressureRangeOrGoalString(norm)) return undefined;
+
+  const match = norm.match(
+    /^(?:(?:huyet ap|blood pressure|bp)\s*[:=]?\s*)?(\d{2,3})\s*([/\\-])\s*(\d{2,3})(?:\s*(?:mm\s*hg|mmhg))?(?:\s*\([^)]*\))?\.?$/,
+  );
+  if (!match) return undefined;
+
+  const systolic = Number(match[1]);
+  const diastolic = Number(match[3]);
+  if (
+    !Number.isFinite(systolic) ||
+    !Number.isFinite(diastolic) ||
+    systolic <= diastolic ||
+    systolic < 50 ||
+    systolic > 300 ||
+    diastolic < 20 ||
+    diastolic > 200
+  ) {
+    return undefined;
+  }
+
+  return {
+    systolic,
+    diastolic,
+    canonical: `${systolic}/${diastolic}`,
+  };
+}
+
+const PAGE_BREAK_SENTINEL = '__VITAL_GUARD_PAGE_BREAK__';
+
+function splitTextIntoVitalGuardClauses(text: string): string[] {
+  const pages = text.split('\f');
+  const clauses: string[] = [];
+  for (let pageIndex = 0; pageIndex < pages.length; pageIndex++) {
+    if (pageIndex > 0) {
+      clauses.push(PAGE_BREAK_SENTINEL);
+    }
+    const withInlineBreaks = pages[pageIndex]
+      .replace(/\r/g, '\n')
+      .replace(
+        /\s+(?=(?:lời\s*dặn|loi\s*dan|lời\s*khuyên|loi\s*khuyen|dặn\s*dò|dan\s*do|khuyến\s*nghị|khuyen\s*nghi|chế\s*độ\s*ăn|che\s*do\s*an|hướng\s*dẫn|huong\s*dan)\s*[:\-])/gi,
+        '\n',
+      );
+    const rawLines = withInlineBreaks.split('\n');
+    for (const line of rawLines) {
+      const parts = line.split(/\s*(?:;|(?<!\d)\.(?!\d))\s*/);
+      for (const part of parts) {
+        const trimmed = part.trim();
+        if (trimmed) clauses.push(trimmed);
+      }
+    }
+  }
+  return clauses;
+}
+
+export function stripAdviceAndGoalTextForVitals(text: string): string {
+  if (!text || typeof text !== 'string') return '';
+  const clauses = splitTextIntoVitalGuardClauses(text);
+  const kept: string[] = [];
+  let inAdviceSection = false;
+
+  for (const clause of clauses) {
+    if (clause === PAGE_BREAK_SENTINEL) {
+      inAdviceSection = false;
+      continue;
+    }
+    const norm = normalizeTextForVitalGuard(clause);
+    if (!norm) continue;
+
+    if (CLINICAL_SECTION_HEADING_PATTERN.test(norm)) {
+      inAdviceSection = false;
+    } else if (ADVICE_SECTION_HEADING_PATTERN.test(norm)) {
+      inAdviceSection = true;
+      continue;
+    }
+
+    if (inAdviceSection) {
+      continue;
+    }
+    if (isAdviceOrGoalText(clause)) {
+      continue;
+    }
+    kept.push(clause);
+  }
+
+  return kept.join('\n');
+}
+
+export function extractBloodPressureFromLabeledText(text: string): string | undefined {
+  const safeText = stripAdviceAndGoalTextForVitals(text);
+  if (!safeText) return undefined;
+  const normalizedLines = safeText.split('\n');
+  const labelPattern =
+    /(?:^|[^a-z])(?:huyet\s*ap|blood\s*pressure|bp)\s*[:=]?\s*([^;\n]+)/i;
+
+  for (const line of normalizedLines) {
+    const normLine = normalizeTextForVitalGuard(line);
+    const labelMatch = normLine.match(labelPattern);
+    if (!labelMatch) continue;
+    const candidateChunk = labelMatch[1].trim();
+    const trimmedChunk =
+      candidateChunk.match(/^(\d{2,3}\s*[/\\-]\s*\d{2,3}(?:\s*(?:-|den|toi|to)\s*\d{2,3}\s*[/\\-]\s*\d{2,3})?(?:\s*(?:mm\s*hg|mmhg))?)/i)?.[1] ||
+      candidateChunk;
+    const parsed = parseValidBloodPressureReading(trimmedChunk);
+    if (parsed) {
+      return parsed.canonical;
+    }
+  }
+
+  return undefined;
+}
+
+export function extractAdviceTargetBloodPressures(text: string): {
+  allTargets: Set<string>;
+  rangeTargets: Set<string>;
+} {
+  const allTargets = new Set<string>();
+  const rangeTargets = new Set<string>();
+  if (!text || typeof text !== 'string') {
+    return { allTargets, rangeTargets };
+  }
+
+  const clauses = splitTextIntoVitalGuardClauses(text);
+  let inAdviceSection = false;
+
+  for (const clause of clauses) {
+    if (clause === PAGE_BREAK_SENTINEL) {
+      inAdviceSection = false;
+      continue;
+    }
+    const norm = normalizeTextForVitalGuard(clause);
+    if (!norm) continue;
+
+    if (CLINICAL_SECTION_HEADING_PATTERN.test(norm)) {
+      inAdviceSection = false;
+    } else if (ADVICE_SECTION_HEADING_PATTERN.test(norm)) {
+      inAdviceSection = true;
+    }
+
+    const rangeRegex =
+      /(\d{2,3})\s*[/\\]\s*(\d{2,3})\s*(?:-|den|toi|to)\s*(\d{2,3})\s*[/\\]\s*(\d{2,3})/gi;
+    let rangeMatch: RegExpExecArray | null;
+    while ((rangeMatch = rangeRegex.exec(norm)) !== null) {
+      const pairs: Array<[number, number]> = [
+        [Number(rangeMatch[1]), Number(rangeMatch[2])],
+        [Number(rangeMatch[3]), Number(rangeMatch[4])],
+      ];
+      for (const [sys, dia] of pairs) {
+        if (sys > dia && sys >= 50 && sys <= 300 && dia >= 20 && dia <= 200) {
+          const canonical = `${sys}/${dia}`;
+          rangeTargets.add(canonical);
+          allTargets.add(canonical);
+        }
+      }
+    }
+
+    if (inAdviceSection || isAdviceOrGoalText(norm)) {
+      const bpPairRegex = /(\d{2,3})\s*[/\\]\s*(\d{2,3})/g;
+      let pairMatch: RegExpExecArray | null;
+      while ((pairMatch = bpPairRegex.exec(norm)) !== null) {
+        const sys = Number(pairMatch[1]);
+        const dia = Number(pairMatch[2]);
+        if (sys > dia && sys >= 50 && sys <= 300 && dia >= 20 && dia <= 200) {
+          allTargets.add(`${sys}/${dia}`);
+        }
+      }
+    }
+  }
+
+  return { allTargets, rangeTargets };
+}
+
+export interface AdviceBloodPressureCheckContext {
+  advice?: string;
+  recommendations?: string[];
+  notes?: string;
+  extraSourceText?: string;
+  type?: string;
+  sourceMeasuredBp?: string;
+  hasSourcePages?: boolean;
+  hasOtherPhysicalExamVitals?: boolean;
+  isReviewed?: boolean;
+}
+
+export function isAdviceLeakedBloodPressure(
+  bpRaw: string | undefined | null,
+  context: AdviceBloodPressureCheckContext,
+): boolean {
+  if (!bpRaw || typeof bpRaw !== 'string' || !bpRaw.trim()) return false;
+  if (isBloodPressureRangeOrGoalString(bpRaw)) return true;
+
+  const parsed = parseValidBloodPressureReading(bpRaw);
+  if (!parsed) return false;
+  if (context.isReviewed) return false;
+
+  const combinedAdviceText = [
+    context.advice,
+    ...(Array.isArray(context.recommendations) ? context.recommendations : []),
+    context.notes,
+    context.extraSourceText,
+  ]
+    .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    .join('\n');
+
+  if (!combinedAdviceText.trim()) return false;
+
+  const { allTargets, rangeTargets } = extractAdviceTargetBloodPressures(combinedAdviceText);
+  if (!allTargets.has(parsed.canonical)) return false;
+
+  if (context.hasSourcePages) {
+    if (context.sourceMeasuredBp) {
+      return false;
+    }
+    return true;
+  }
+
+  if (rangeTargets.has(parsed.canonical)) {
+    return context.type === 'prescription' || !context.hasOtherPhysicalExamVitals;
+  }
+
+  return false;
+}
+

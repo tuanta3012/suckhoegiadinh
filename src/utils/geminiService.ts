@@ -22,7 +22,15 @@ import {
   classifyHealthEventType,
   cleanHospitalizationRecord,
 } from './healthEventType';
-import { parseRobustJson, sanitizeMetricCrossColumnLeak, sleep } from './healthRecordService';
+import {
+  extractBloodPressureFromLabeledText,
+  isAdviceLeakedBloodPressure,
+  isAdviceOrGoalText,
+  isBloodPressureRangeOrGoalString,
+  parseRobustJson,
+  sanitizeMetricCrossColumnLeak,
+  sleep,
+} from './healthRecordService';
 import { auditProfileAnomalies, isNarrativeSummaryCurrent, summarizeTimeline } from './healthProfile';
 import { sanitizeOcrPatientName } from './ocrSubjectRouting';
 import { getFirebaseIdToken } from './googleDriveService';
@@ -3044,12 +3052,75 @@ function normalizeExtractedEvent(value: Record<string, unknown>, fileName?: stri
       })
     : [];
   const hospitalization: HospitalizationRecord | undefined = cleanHospitalizationRecord(value.hospitalization);
+  const eventType = classifyHealthEventType(value as Partial<HealthEvent> & Record<string, unknown>, fileName);
+  const adviceText = optionalString(value.advice);
+  const notesText = optionalString(value.notes);
+  const recommendations = Array.isArray(value.recommendations)
+    ? value.recommendations
+        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        .map((item) => item.trim())
+    : undefined;
+  const rawPageTexts = Array.isArray(value.pageTexts)
+    ? value.pageTexts.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    : Array.isArray(value.contentIndexPages)
+      ? value.contentIndexPages.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      : [];
+  const joinedPageText = rawPageTexts.join('\f');
+  const sourceMeasuredBp = joinedPageText
+    ? extractBloodPressureFromLabeledText(joinedPageText)
+    : undefined;
+
+  const rawExamBp = isRecord(value.physicalExam) ? optionalString(value.physicalExam.bp_mmHg) : undefined;
+  const rawVitalsBp = isRecord(value.vitals) ? optionalString(value.vitals.bloodPressure) : undefined;
+  const hasOtherPhysicalExamVitals = Boolean(
+    (isRecord(value.physicalExam) &&
+      (typeof value.physicalExam.height_cm === 'number' ||
+        typeof value.physicalExam.weight_kg === 'number' ||
+        typeof value.physicalExam.pulse_bpm === 'number' ||
+        typeof value.physicalExam.temperature_c === 'number' ||
+        typeof value.physicalExam.spo2_percent === 'number')) ||
+      (isRecord(value.vitals) &&
+        (typeof value.vitals.heightCm === 'number' ||
+          typeof value.vitals.weightKg === 'number' ||
+          typeof value.vitals.pulseBpm === 'number')),
+  );
+  const bpAdviceCheckContext = {
+    advice: adviceText,
+    recommendations,
+    notes: notesText,
+    extraSourceText: joinedPageText || undefined,
+    type: eventType,
+    sourceMeasuredBp,
+    hasSourcePages: joinedPageText.trim().length > 0,
+    hasOtherPhysicalExamVitals,
+  };
+
+  const sanitizedExamBp =
+    rawExamBp && !isAdviceLeakedBloodPressure(rawExamBp, bpAdviceCheckContext) ? rawExamBp : undefined;
+  const sanitizedVitalsBp =
+    rawVitalsBp && !isAdviceLeakedBloodPressure(rawVitalsBp, bpAdviceCheckContext) ? rawVitalsBp : null;
+
+  const filteredMetrics = metrics.filter((metric) => {
+    const label = `${metric.standardKey || ''} ${metric.name}`
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[đĐ]/g, 'd')
+      .toLowerCase();
+    const isBpMetric =
+      label.includes('huyet ap') || label.includes('blood pressure') || /\bbp\b/.test(label);
+    if (!isBpMetric) return true;
+    if (isAdviceOrGoalText(metric.name)) return false;
+    const rawVal = String(metric.value ?? '');
+    if (isBloodPressureRangeOrGoalString(rawVal)) return false;
+    return !isAdviceLeakedBloodPressure(rawVal, bpAdviceCheckContext);
+  });
+
   const rawPhysicalExam = isRecord(value.physicalExam)
     ? {
         height_cm: typeof value.physicalExam.height_cm === 'number' ? value.physicalExam.height_cm : undefined,
         weight_kg: typeof value.physicalExam.weight_kg === 'number' ? value.physicalExam.weight_kg : undefined,
         bmi: typeof value.physicalExam.bmi === 'number' ? value.physicalExam.bmi : undefined,
-        bp_mmHg: optionalString(value.physicalExam.bp_mmHg),
+        bp_mmHg: sanitizedExamBp,
         pulse_bpm: typeof value.physicalExam.pulse_bpm === 'number' ? value.physicalExam.pulse_bpm : undefined,
         temperature_c: typeof value.physicalExam.temperature_c === 'number'
           ? value.physicalExam.temperature_c
@@ -3103,7 +3174,7 @@ function normalizeExtractedEvent(value: Record<string, unknown>, fileName?: stri
 
   const vitals: VitalsSnapshot | undefined = isRecord(value.vitals)
     ? {
-        bloodPressure: optionalString(value.vitals.bloodPressure) || null,
+        bloodPressure: sanitizedVitalsBp,
         heightCm: typeof value.vitals.heightCm === 'number' && Number.isFinite(value.vitals.heightCm) ? value.vitals.heightCm : null,
         weightKg: typeof value.vitals.weightKg === 'number' && Number.isFinite(value.vitals.weightKg) ? value.vitals.weightKg : null,
         ...(typeof value.vitals.pulseBpm === 'number' && Number.isFinite(value.vitals.pulseBpm)
@@ -3125,17 +3196,11 @@ function normalizeExtractedEvent(value: Record<string, unknown>, fileName?: stri
       }
     : undefined;
 
-  const recommendations = Array.isArray(value.recommendations)
-    ? value.recommendations
-        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
-        .map((item) => item.trim())
-    : undefined;
-
   return {
     title: optionalString(value.title),
     documentIssuedDate: isIsoDate(value.documentIssuedDate) ? value.documentIssuedDate : undefined,
     date: isIsoDate(value.date) ? value.date : undefined,
-    type: classifyHealthEventType(value as Partial<HealthEvent> & Record<string, unknown>, fileName),
+    type: eventType,
     facility: optionalString(value.facility),
     doctorName: optionalString(value.doctorName),
     customCategory: optionalString(value.customCategory),
@@ -3149,16 +3214,16 @@ function normalizeExtractedEvent(value: Record<string, unknown>, fileName?: stri
           .map((item) => item.trim())
       : [],
     medications,
-    metrics,
+    metrics: filteredMetrics,
     imagingResults,
     vaccinations,
     hospitalization,
     ...(recommendations && recommendations.length > 0 ? { recommendations } : {}),
-    advice: optionalString(value.advice),
+    advice: adviceText,
     nextFollowUp: isIsoDate(value.nextFollowUp) ? value.nextFollowUp : undefined,
     expectedResultDate: optionalString(value.expectedResultDate),
     expectedResultDescription: optionalString(value.expectedResultDescription),
-    notes: optionalString(value.notes),
+    notes: notesText,
     patientName: optionalString(value.patientName),
     patientBirthDate: optionalString(value.patientBirthDate),
     patientGender: optionalString(value.patientGender),

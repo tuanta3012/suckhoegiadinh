@@ -11,8 +11,12 @@ import {
 import { classifyHealthMetricForDisplay } from './healthMetricService';
 import {
   areCompatibleMetricUnits,
+  extractBloodPressureFromLabeledText,
   extractSplitRecoveredMetrics,
+  isAdviceLeakedBloodPressure,
+  isAdviceOrGoalText,
   isAllowedSecondaryMetricUnit,
+  isBloodPressureRangeOrGoalString,
   normalizeMetricUnitToken,
   sanitizeMetricCrossColumnLeak,
   standardizeMetricKey,
@@ -241,7 +245,11 @@ function normalizeLabMetadata(raw: unknown): LabMetadata | undefined {
 
 function normalizeVitalsSnapshot(raw: unknown): VitalsSnapshot | undefined {
   if (!isRecord(raw)) return undefined;
-  const bloodPressure = cleanOptionalString(raw.blood_pressure ?? raw.bloodPressure) || null;
+  const rawBloodPressure = cleanOptionalString(raw.blood_pressure ?? raw.bloodPressure);
+  const bloodPressure =
+    rawBloodPressure && !isBloodPressureRangeOrGoalString(rawBloodPressure)
+      ? rawBloodPressure
+      : null;
   const heightCm = cleanOptionalNumber(raw.height_cm ?? raw.heightCm);
   const weightKg = cleanOptionalNumber(raw.weight_kg ?? raw.weightKg);
   const pulseBpm = cleanOptionalNumber(raw.pulse_bpm ?? raw.pulseBpm);
@@ -696,15 +704,69 @@ export function cleanExtractedJson(value: unknown): JsonRecord {
     result.metrics = Array.from(metrics.values());
   }
 
+  const rawSourcePageTexts = Array.isArray(result.pageTexts)
+    ? result.pageTexts.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    : Array.isArray(result.contentIndexPages)
+      ? result.contentIndexPages.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      : [];
+  const joinedSourcePageText = rawSourcePageTexts.join('\f');
+  const sourceMeasuredBp = joinedSourcePageText
+    ? extractBloodPressureFromLabeledText(joinedSourcePageText)
+    : undefined;
+  const bpAdviceCheckContext = {
+    advice: typeof result.advice === 'string' ? result.advice : undefined,
+    recommendations: Array.isArray(result.recommendations)
+      ? result.recommendations.filter((item): item is string => typeof item === 'string')
+      : undefined,
+    notes: typeof result.notes === 'string' ? result.notes : undefined,
+    extraSourceText: joinedSourcePageText || undefined,
+    type: typeof result.type === 'string' ? result.type : undefined,
+    sourceMeasuredBp,
+    hasSourcePages: joinedSourcePageText.trim().length > 0,
+    hasOtherPhysicalExamVitals: Boolean(
+      (isRecord(result.physicalExam) &&
+        (typeof result.physicalExam.height_cm === 'number' ||
+          typeof result.physicalExam.weight_kg === 'number' ||
+          typeof result.physicalExam.pulse_bpm === 'number' ||
+          typeof result.physicalExam.temperature_c === 'number' ||
+          typeof result.physicalExam.spo2_percent === 'number')) ||
+        (isRecord(result.vitals) &&
+          (typeof result.vitals.heightCm === 'number' ||
+            typeof result.vitals.weightKg === 'number' ||
+            typeof result.vitals.pulseBpm === 'number')),
+    ),
+  };
+
+  if (Array.isArray(result.metrics)) {
+    result.metrics = result.metrics.filter((metric) => {
+      if (!isRecord(metric) || typeof metric.name !== 'string') return true;
+      const normLabel = normalizeVietnamese(`${String(metric.standardKey || '')} ${metric.name}`);
+      const isBpMetric =
+        normLabel.includes('huyet ap') ||
+        normLabel.includes('blood pressure') ||
+        /\bbp\b/.test(normLabel);
+      if (!isBpMetric) return true;
+      if (isAdviceOrGoalText(metric.name)) return false;
+      const rawVal = typeof metric.value === 'string' ? metric.value : String(metric.value ?? '');
+      if (isBloodPressureRangeOrGoalString(rawVal)) return false;
+      return !isAdviceLeakedBloodPressure(rawVal, bpAdviceCheckContext);
+    });
+  }
+
   if (isRecord(result.physicalExam)) {
+    const rawBpMmHg =
+      typeof result.physicalExam.bp_mmHg === 'string' && result.physicalExam.bp_mmHg.trim()
+        ? result.physicalExam.bp_mmHg.trim()
+        : undefined;
+    const cleanedBpMmHg =
+      rawBpMmHg && !isAdviceLeakedBloodPressure(rawBpMmHg, bpAdviceCheckContext)
+        ? rawBpMmHg
+        : undefined;
     const cleanedPhysical = {
       height_cm: typeof result.physicalExam.height_cm === 'number' ? result.physicalExam.height_cm : undefined,
       weight_kg: typeof result.physicalExam.weight_kg === 'number' ? result.physicalExam.weight_kg : undefined,
       bmi: typeof result.physicalExam.bmi === 'number' ? result.physicalExam.bmi : undefined,
-      bp_mmHg:
-        typeof result.physicalExam.bp_mmHg === 'string' && result.physicalExam.bp_mmHg.trim()
-          ? result.physicalExam.bp_mmHg.trim()
-          : undefined,
+      bp_mmHg: cleanedBpMmHg,
       pulse_bpm: typeof result.physicalExam.pulse_bpm === 'number' ? result.physicalExam.pulse_bpm : undefined,
       temperature_c: typeof result.physicalExam.temperature_c === 'number'
         ? result.physicalExam.temperature_c
@@ -724,6 +786,19 @@ export function cleanExtractedJson(value: unknown): JsonRecord {
       result.physicalExam = cleanedPhysical;
     } else {
       delete result.physicalExam;
+    }
+  }
+
+  if (isRecord(result.vitals)) {
+    const rawSnapshotBp =
+      typeof result.vitals.bloodPressure === 'string' && result.vitals.bloodPressure.trim()
+        ? result.vitals.bloodPressure.trim()
+        : null;
+    if (rawSnapshotBp && isAdviceLeakedBloodPressure(rawSnapshotBp, bpAdviceCheckContext)) {
+      result.vitals = {
+        ...result.vitals,
+        bloodPressure: null,
+      };
     }
   }
 

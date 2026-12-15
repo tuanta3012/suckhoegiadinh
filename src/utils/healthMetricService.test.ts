@@ -974,6 +974,41 @@ describe('consecutive normal hiding rule for overview health metrics', () => {
       expect(isVitalOverviewMetricKey(MENSTRUAL_DAYS_KEY)).toBe(true);
     });
   });
-});
 
+  it('excludes blood pressure target ranges and advice-leaked BP readings from blood pressure chart data', () => {
+    const timeline: HealthEvent[] = [
+      {
+        ...makeEvent('2026-11-01', []),
+        type: 'medical_report',
+        physicalExam: { bp_mmHg: '125/80 mmHg', weight_kg: 62 },
+        advice: 'Duy trì huyết áp từ 100/60–130/80mmHg, giảm ăn mặn.',
+      },
+      {
+        ...makeEvent('2026-12-01', []),
+        type: 'prescription',
+        physicalExam: { bp_mmHg: '100/60–130/80mmHg' },
+        advice: 'Duy trì huyết áp từ 100/60–130/80mmHg.',
+      },
+      {
+        ...makeEvent('2026-12-15', []),
+        type: 'prescription',
+        physicalExam: { bp_mmHg: '100/60' },
+        vitals: { bloodPressure: '100/60', heightCm: null, weightKg: null },
+        recommendations: ['Duy trì huyết áp từ 100/60–130/80mmHg, giảm ăn mặn, giảm stress.'],
+        advice: 'Duy trì huyết áp từ 100/60–130/80mmHg, giảm ăn mặn, giảm stress.',
+      },
+    ];
+
+    const chartData = buildHealthMetricChartData(timeline, VITAL_BP_KEY);
+    expect(chartData).toEqual([
+      {
+        date: '2026-11-01',
+        value: 125,
+        secondaryValue: 80,
+        unit: 'mmHg',
+        facility: '',
+      },
+    ]);
+  });
+});
 

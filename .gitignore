@@ -1,12 +1,55 @@
+# Dependencies & package manager / build caches
 node_modules/
+.npm/
+.vite/
+.vitest/
+*.tsbuildinfo
+/bun.lock
+
+# Web, test coverage & release build artifacts
 build/
 dist/
 coverage/
-.DS_Store
-*.log
 /dist-release/
 /dist-aab/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+
+# Signing keystores & environment secrets (keep keystore/debug.keystore.b64 & .env.example)
 /keystore/*.keystore
+/keystore/*.jks
 /android/app/*.keystore
+/android/app/*.jks
 .env*
 !.env.example
+
+# AI Studio workspace metadata, chat uploads & root duplicate verification files not needed for APK build
+.aistudio/
+/public/assets/
+/google38e39784f53380bb.html
+
+# Generated Android / Gradle / Capacitor artifacts (rebuilt cleanly in CI)
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/app/release/
+/android/local.properties
+/android/capacitor-cordova-android-plugins/
+/android/app/src/main/assets/public/
+/android/app/src/main/assets/capacitor.config.json
+/android/app/src/main/assets/capacitor.plugins.json
+/android/app/src/main/res/xml/config.xml
+
+# Test reports, OS & IDE files
+playwright-report/
+test-results/
+.vscode/
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+*.log
+tmp/

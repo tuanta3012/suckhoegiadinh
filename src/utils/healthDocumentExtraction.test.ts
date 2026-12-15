@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { mergeExtractedBatches } from './healthDocumentExtraction';
+import { cleanExtractedJson, mergeExtractedBatches } from './healthDocumentExtraction';
 
 describe('mergeExtractedBatches', () => {
   it('does not invent a vaccination date when OCR cannot read one', () => {
@@ -503,5 +503,78 @@ describe('mergeExtractedBatches', () => {
     expect(byKey.get('PDW')).toMatchObject({ value: 13.8, unit: '10 GSD' });
     expect(byKey.get('CHOL_HDL_RATIO')).toMatchObject({ value: 2.75 });
   });
-});
 
+  it('strips blood pressure range strings and advice-leaked BP targets from vitals, physicalExam, and tests', () => {
+    const mergedFromAdvice = mergeExtractedBatches([
+      {
+        firstPage: 1,
+        lastPage: 1,
+        extracted: {
+          title: 'Đơn thuốc điều trị rối loạn lipid máu',
+          date: '2026-12-15',
+          type: 'prescription',
+          vitals: {
+            blood_pressure: '100/60',
+            height_cm: null,
+            weight_kg: null,
+          },
+          tests: [
+            {
+              category: 'Khác',
+              name: 'Huyết áp mục tiêu',
+              value: '100/60–130/80mmHg',
+              unit: 'mmHg',
+            },
+          ],
+          recommendations: [
+            'Duy trì huyết áp từ 100/60–130/80mmHg, giảm ăn mặn, giảm stress.',
+            'Hạn chế ăn muối, dầu mỡ, chất béo.',
+          ],
+          advice: 'Duy trì huyết áp từ 100/60–130/80mmHg, giảm ăn mặn, giảm stress.',
+          pageTexts: [
+            'ĐƠN THUỐC\nEzetimib + Atorvastatin\nLời dặn: Duy trì huyết áp từ 100/60–130/80mmHg, giảm ăn mặn, giảm stress.',
+          ],
+        },
+      },
+    ]);
+
+    expect(mergedFromAdvice.physicalExam).toBeUndefined();
+    expect((mergedFromAdvice.vitals as Record<string, unknown>)?.bloodPressure).toBeNull();
+    expect(mergedFromAdvice.metrics).toEqual([]);
+
+    const mergedRangeString = cleanExtractedJson({
+      type: 'prescription',
+      vitals: {
+        blood_pressure: '100/60–130/80mmHg',
+        height_cm: null,
+        weight_kg: null,
+      },
+      recommendations: ['Duy trì huyết áp từ 100/60–130/80mmHg.'],
+    });
+    expect(mergedRangeString.physicalExam).toBeUndefined();
+    expect((mergedRangeString.vitals as Record<string, unknown>)?.bloodPressure).toBeNull();
+
+    const mergedRealExam = mergeExtractedBatches([
+      {
+        firstPage: 1,
+        lastPage: 1,
+        extracted: {
+          title: 'Khám nội tổng quát',
+          date: '2026-12-15',
+          type: 'medical_report',
+          vitals: {
+            blood_pressure: '100/60 mmHg',
+            height_cm: null,
+            weight_kg: null,
+          },
+          recommendations: ['Duy trì huyết áp từ 100/60–130/80mmHg.'],
+          pageTexts: [
+            'KHÁM LÂM SÀNG\nHuyết áp: 100/60 mmHg\nLời dặn: Duy trì huyết áp từ 100/60–130/80mmHg.',
+          ],
+        },
+      },
+    ]);
+    expect((mergedRealExam.physicalExam as Record<string, unknown>)?.bp_mmHg).toBe('100/60 mmHg');
+    expect((mergedRealExam.vitals as Record<string, unknown>)?.bloodPressure).toBe('100/60 mmHg');
+  });
+});
