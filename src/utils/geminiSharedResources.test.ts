@@ -247,7 +247,7 @@ describe('shared Gemini resources', () => {
     expect(getPreferredAnalysisModel()).toBe('gemini-4-hydrogen');
 
     setPreferredAnalysisModel('gemini-3.5-flash-lite');
-    expect(getPreferredAnalysisModel()).toBe('gemini-helium');
+    expect(getPreferredAnalysisModel()).toBe('gemini-3.5-flash-lite');
 
     setPreferredAnalysisModel('unknown-model');
     expect(getPreferredAnalysisModel()).toBe('gemini-4-hydrogen');

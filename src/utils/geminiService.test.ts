@@ -1177,9 +1177,9 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
     expect(generateContentMock.mock.calls[2][1].model).toBe('gemini-4-hydrogen');
 
     const resLite = await analyzeComprehensiveHealth(member, profile, 'gemini-3.5-flash-lite');
-    expect(resLite.modelUsed).toBe('gemini-helium');
-    expect(resLite.result.modelUsed).toBe('gemini-helium');
-    expect(generateContentMock.mock.calls[3][1].model).toBe('gemini-helium');
+    expect(resLite.modelUsed).toBe('gemini-3.5-flash-lite');
+    expect(resLite.result.modelUsed).toBe('gemini-3.5-flash-lite');
+    expect(generateContentMock.mock.calls[3][1].model).toBe('gemini-3.5-flash-lite');
   });
 
   it('forwards progress events, retries transient pre-chunk 503 gateway errors, and strips split technical IDs mid-stream', async () => {
@@ -1327,6 +1327,16 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
       const heliumSummaryText = await heliumSummaryPromise;
 
       expect(heliumSummaryText).toBe('Tóm tắt nhanh.');
+      expect(globalThis.fetch).not.toHaveBeenCalled();
+      expect((generateContentMock.mock.calls[0][1] as { model: string }).model).toBe('gemini-3.5-flash-lite');
+
+      generateContentMock.mockReset();
+      generateContentMock.mockResolvedValueOnce({ text: JSON.stringify({ summary: 'Tóm tắt Lite.' }) });
+      const liteSummaryPromise = summarizeHealthProfile(member, profile, 'gemini-3.5-flash-lite');
+      await vi.runAllTimersAsync();
+      const liteSummaryText = await liteSummaryPromise;
+
+      expect(liteSummaryText).toBe('Tóm tắt Lite.');
       expect(globalThis.fetch).not.toHaveBeenCalled();
       expect((generateContentMock.mock.calls[0][1] as { model: string }).model).toBe('gemini-3.5-flash-lite');
     } finally {

@@ -4,7 +4,7 @@ export const GEMINI_HELIUM_MODEL = 'gemini-helium' as const;
 export const TASK_MODELS = {
   digitization: ['gemini-3.5-flash-lite'],
   summary: [GEMINI_HELIUM_MODEL],
-  analysis: ['gemini-4-hydrogen', GEMINI_HELIUM_MODEL],
+  analysis: ['gemini-4-hydrogen', GEMINI_HELIUM_MODEL, 'gemini-3.5-flash-lite'],
   assistant: [GEMINI_CHAT_MODEL],
   refinement: ['gemini-3.5-flash-lite'],
 } as const;
@@ -12,6 +12,7 @@ export const TASK_MODELS = {
 export const ANALYSIS_MODEL_OPTIONS = [
   { value: 'gemini-4-hydrogen', label: 'gemini-4-hydrogen (Mặc định)' },
   { value: 'gemini-helium', label: 'gemini-helium' },
+  { value: 'gemini-3.5-flash-lite', label: 'gemini-3.5-flash-lite' },
 ] as const;
 
 export type AnalysisModelId = (typeof ANALYSIS_MODEL_OPTIONS)[number]['value'];
@@ -21,6 +22,7 @@ export const DEFAULT_ANALYSIS_MODEL: AnalysisModelId = 'gemini-4-hydrogen';
 export const ANALYSIS_SUMMARY_MODEL_MAP: Record<AnalysisModelId, string> = {
   'gemini-4-hydrogen': GEMINI_HELIUM_MODEL,
   'gemini-helium': 'gemini-3.5-flash-lite',
+  'gemini-3.5-flash-lite': 'gemini-3.5-flash-lite',
 };
 
 const LEGACY_ANALYSIS_MODEL_ALIASES: Record<string, AnalysisModelId> = {
@@ -33,11 +35,10 @@ const LEGACY_ANALYSIS_MODEL_ALIASES: Record<string, AnalysisModelId> = {
   'gemini-4-flash': 'gemini-4-hydrogen',
   'gemini-hydrogen': 'gemini-4-hydrogen',
   'flash': 'gemini-4-hydrogen',
-  'gemini-3.5-flash-lite': 'gemini-helium',
-  'gemini-3.5-flash': 'gemini-helium',
-  'gemini-3.1-flash-lite': 'gemini-helium',
-  'gemini-flash-lite': 'gemini-helium',
-  'flash-lite': 'gemini-helium',
+  'gemini-3.5-flash': 'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite': 'gemini-3.5-flash-lite',
+  'gemini-flash-lite': 'gemini-3.5-flash-lite',
+  'flash-lite': 'gemini-3.5-flash-lite',
 };
 
 const LEGACY_SDK_MODEL_ALIASES: Record<string, string> = {
