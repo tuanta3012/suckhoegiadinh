@@ -135,8 +135,7 @@ function isNetworkOrTimeoutBeforeProvider(error: unknown): boolean {
 
 const MODEL_RPM_QUOTAS: Record<string, number> = {
   'gemini-4-hydrogen': 5,
-  'gemini-3.8-flash': 5,
-  'gemini-3.6-flash': 5,
+  'gemini-helium': 15,
   'gemini-3.5-flash-lite': 15,
 };
 
@@ -686,7 +685,7 @@ async function callGeminiSingleAttempt(
     if (targetSdkModel.includes('flash-lite') && typeof options.temperature === 'number') {
       config.temperature = options.temperature;
     }
-    if (!config.thinkingConfig && (targetSdkModel.includes('gemini-4') || targetSdkModel.includes('gemini-3.8'))) {
+    if (!config.thinkingConfig && targetSdkModel.includes('gemini-4')) {
       const isFirstAttempt = passIndex === 0 && attemptNumber <= 1;
       const defaultThinking = options.task === 'analysis' ? (isFirstAttempt ? ThinkingLevel.HIGH : ThinkingLevel.MEDIUM) : ThinkingLevel.LOW;
       config.thinkingConfig = {
@@ -1357,7 +1356,7 @@ export async function executeGeminiStreamWithPool(
           if (targetSdkModel.includes('flash-lite') && typeof options.temperature === 'number') {
             config.temperature = options.temperature;
           }
-          if (!config.thinkingConfig && (targetSdkModel.includes('gemini-4') || targetSdkModel.includes('gemini-3.8'))) {
+          if (!config.thinkingConfig && targetSdkModel.includes('gemini-4')) {
             const isFirstAttempt = pass === 0 && attemptedProjectIds.size <= 1;
             const defaultThinking = options.task === 'analysis' ? (isFirstAttempt ? ThinkingLevel.HIGH : ThinkingLevel.MEDIUM) : ThinkingLevel.LOW;
             config.thinkingConfig = {

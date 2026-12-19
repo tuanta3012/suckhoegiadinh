@@ -294,6 +294,10 @@ import {
   setSharedGeminiKeys,
   trackSharedGeminiKeysLoad,
 } from '../utils/geminiSharedResources';
+import {
+  formatAnalysisModelShortLabel,
+  getPairedSummaryModel,
+} from '../utils/geminiModels';
 import { clearLegacyHealthDemoData } from '../utils/legacyHealthDemo';
 import { compressImageIfNeeded } from '../utils/imageCompressor';
 import { compressPdfIfNeeded } from '../utils/pdfCompressor';
@@ -1924,11 +1928,12 @@ export function HealthDashboard({
   async function summarizeAndSaveLatestProfile(
     member: FamilyMember,
     profile: HealthProfile,
+    analysisModel?: string,
   ): Promise<HealthProfile | null> {
     let sourceProfile = profile;
     for (let attempt = 0; attempt < 3; attempt++) {
       const sourceSnapshot = createNarrativeSummarySourceSnapshot(sourceProfile);
-      const narrative = await summarizeHealthProfile(member, sourceProfile);
+      const narrative = await summarizeHealthProfile(member, sourceProfile, analysisModel);
       const sourceDataUpdatedAt = getProfileDataUpdatedAt(sourceProfile);
       const sourceDataEpoch = sourceDataUpdatedAt ? Date.parse(sourceDataUpdatedAt) : 0;
       const narrativeUpdatedAt = new Date(
@@ -2038,7 +2043,12 @@ export function HealthDashboard({
             `Bắt đầu chuẩn hóa hồ sơ sau OCR cho ${targetMember.name} (${currentProfile.timeline.length} sự kiện)`,
             { memberId, timelineCount: currentProfile.timeline.length },
           );
-          showToast(`Đang chuẩn hóa và tổng hợp hồ sơ của ${targetMember.name}...`, 'info');
+          showToast(
+            autoDeepAnalysisRef.current
+              ? `Đang chuẩn hóa và phân tích hồ sơ của ${targetMember.name}...`
+              : `Đang chuẩn hóa hồ sơ của ${targetMember.name}...`,
+            'info',
+          );
 
           const { organizedTimeline } = await refineAndOrganizeMemberData(
             targetMember,
@@ -2078,32 +2088,37 @@ export function HealthDashboard({
               targetMember,
             ),
           };
-          const summarySaved = await summarizeAndSaveLatestProfile(
-            targetMember,
-            {
-              ...refinedProfile,
-              aiDeepAnalysis: undefined,
-              aiAnalysis: undefined,
-              aiAnalysisInvalidatedAt: pipelineNow,
-            },
-          );
-          if (!summarySaved) {
-            if (autoDeepAnalysisRef.current) failedAnalysisMembers.push(targetMember.name);
-            continue;
-          }
+          const invalidatedProfile: HealthProfile = {
+            ...refinedProfile,
+            aiDeepAnalysis: undefined,
+            aiAnalysis: undefined,
+            aiAnalysisInvalidatedAt: pipelineNow,
+          };
+          let baseSavedProfile: HealthProfile = invalidatedProfile;
           let aiDeepAnalysis: HealthProfile['aiDeepAnalysis'] = undefined;
           let aiAnalysis: HealthProfile['aiAnalysis'] = undefined;
           let aiAnalysisInvalidatedAt: string | undefined = pipelineNow;
 
           if (autoDeepAnalysisRef.current) {
+            const preferredModel = getPreferredAnalysisModel();
+            const summarySaved = await summarizeAndSaveLatestProfile(
+              targetMember,
+              invalidatedProfile,
+              preferredModel,
+            );
+            if (!summarySaved) {
+              failedAnalysisMembers.push(targetMember.name);
+              continue;
+            }
+            baseSavedProfile = summarySaved;
             try {
               digitizationLogger.log(
                 'info',
                 'auto_deep_analysis_start',
                 `Bắt đầu phân tích 4 lớp tự động cho ${targetMember.name}.`,
-                { memberId, model: getPreferredAnalysisModel() },
+                { memberId, model: preferredModel },
               );
-              const deepRes = await analyzeComprehensiveHealth(targetMember, summarySaved, getPreferredAnalysisModel());
+              const deepRes = await analyzeComprehensiveHealth(targetMember, summarySaved, preferredModel);
               const resolvedModel = deepRes.result.modelUsed || deepRes.modelUsed;
               const analysisCompletedAt = new Date().toISOString();
               aiDeepAnalysis = {
@@ -2136,7 +2151,7 @@ export function HealthDashboard({
           }
 
           const updatedProfile: HealthProfile = {
-            ...summarySaved,
+            ...baseSavedProfile,
             aiDeepAnalysis,
             aiAnalysis,
             aiAnalysisInvalidatedAt,
@@ -10740,9 +10755,16 @@ export function HealthDashboard({
         profilesRef.current = { ...profilesRef.current, [selectedMember.id]: analysisProfile };
         setProfiles((previous) => ({ ...previous, [selectedMember.id]: analysisProfile }));
       }
+      const summaryModel = getPairedSummaryModel(model);
+      const summaryModelLabel = formatAnalysisModelShortLabel(summaryModel);
+      const analysisModelLabel = formatAnalysisModelShortLabel(model);
       if (!isNarrativeSummaryCurrent(analysisProfile)) {
-        showToast('Đang cập nhật bản tóm tắt hồ sơ trước khi phân tích...', 'info');
-        const savedSummary = await summarizeAndSaveLatestProfile(selectedMember, analysisProfile);
+        currentStep = 'summarize';
+        showToast(
+          `Đang tóm tắt hồ sơ bằng Gemini ${summaryModelLabel} trước khi phân tích...`,
+          'info',
+        );
+        const savedSummary = await summarizeAndSaveLatestProfile(selectedMember, analysisProfile, model);
         if (!savedSummary) {
           throw new Error('Không xác nhận được bản tóm tắt mới nhất; chưa thể chạy phân tích 4 lớp.');
         }
@@ -10751,7 +10773,7 @@ export function HealthDashboard({
       
       // Step 2: Comprehensive 4-Layer Analysis
       currentStep = 'analyze-comprehensive';
-      showToast('Đang phân tích 4 lớp y khoa chuyên sâu bằng AI...', 'info');
+      showToast(`Đang phân tích 4 lớp y khoa chuyên sâu bằng Gemini ${analysisModelLabel}...`, 'info');
       const deepRes = await analyzeComprehensiveHealth(selectedMember, analysisProfile, model, {
         onProgress: (message) => {
           if (/chuyển sang|lượt|quá tải/i.test(message)) {
@@ -10782,7 +10804,7 @@ export function HealthDashboard({
       profilesRef.current = { ...profilesRef.current, [selectedMember.id]: saved };
       setProfiles((prev) => ({ ...prev, [selectedMember.id]: saved }));
       digitizationLogger.log('info', 'analysis', 'Hoàn tất phân tích chuyên sâu', { memberId: selectedMember.id, model: deepRes.modelUsed || model }, analysisTimer());
-      showToast(`Đã hoàn tất phân tích 4 lớp y khoa chuyên sâu bằng AI!`, 'success');
+      showToast(`Đã hoàn tất phân tích 4 lớp y khoa chuyên sâu bằng Gemini ${analysisModelLabel}!`, 'success');
     } catch (error) {
       const rawMsg = error instanceof Error ? error.message : 'Không thể tạo tổng kết bệnh án.';
       const friendlyMsg = cleanErrorMessage(rawMsg);

@@ -1,4 +1,4 @@
-export type GeminiTask = 'digitization' | 'analysis' | 'assistant' | 'refinement';
+export type GeminiTask = 'digitization' | 'summary' | 'analysis' | 'assistant' | 'refinement';
 
 export interface GeminiProject {
   id: string;

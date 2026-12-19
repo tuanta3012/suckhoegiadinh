@@ -28,7 +28,7 @@ import {
   TASK_MODELS,
   testGeminiApiKeyDirect,
 } from './src/utils/geminiUnifiedExecutor.ts';
-import { normalizeAnalysisModelId, normalizeModelName } from './src/utils/geminiModels.ts';
+import { getPairedSummaryModel, normalizeAnalysisModelId, normalizeModelName } from './src/utils/geminiModels.ts';
 import {
   buildComprehensiveAnalysisPrompt,
   buildRefinePrompt,
@@ -279,15 +279,15 @@ async function startServer() {
       taskModels: TASK_MODELS,
       quotasPerProject: {
         digitization: getTaskQuota('digitization'),
+        summary: getTaskQuota('summary'),
         analysis: getTaskQuota('analysis'),
         assistant: getTaskQuota('assistant'),
         refinement: getTaskQuota('refinement'),
       },
       modelQuotas: {
         'gemini-3.5-flash-lite': getModelQuota('gemini-3.5-flash-lite'),
+        'gemini-helium': getModelQuota('gemini-helium'),
         'gemini-4-hydrogen': getModelQuota('gemini-4-hydrogen'),
-        'gemini-3.8-flash': getModelQuota('gemini-3.8-flash'),
-        'gemini-3.6-flash': getModelQuota('gemini-3.6-flash'),
       },
       ocr: {
         strategy: 'whole-pdf-first-with-context-chunk-fallback',
@@ -689,12 +689,21 @@ async function startServer() {
       const { member, profile } = req.body;
       const memberName = member?.name || 'Thành viên';
 
+      const pairedSummaryDefault = getPairedSummaryModel(req.body.analysisModel);
+      const lockedSummaryModel =
+        typeof req.body.model === 'string' && req.body.model.trim()
+          ? normalizeModelName(req.body.model, pairedSummaryDefault)
+          : pairedSummaryDefault;
+
       const { text, modelUsed } = await executeGeminiWithPool({
-        task: 'assistant',
+        task: 'summary',
         contents: [{ text: buildSummarizePrompt(memberName, member, profile) }],
         requestId: getGeminiRequestId(res),
         responseMimeType: 'application/json',
         responseSchema: SUMMARIZE_RESPONSE_SCHEMA,
+        preferredModel: lockedSummaryModel,
+        fallbackModels: [],
+        maxPoolPasses: 2,
         signal: getGeminiRequestSignal(res),
         clientGeminiKeys: resolveServerGeminiKeys(req.body.clientGeminiKeys),
       });
@@ -724,7 +733,7 @@ async function startServer() {
       }, undefined, 'server');
 
       const requestedModel =
-        normalizeModelName(req.body.model, TASK_MODELS.analysis[0]);
+        normalizeAnalysisModelId(req.body.model) || TASK_MODELS.analysis[0];
       const fallbackModels: string[] = [];
 
       let signal = getGeminiRequestSignal(res);

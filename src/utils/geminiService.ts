@@ -39,7 +39,7 @@ import { getPreferredAnalysisModel, getSharedGeminiKeysForRequest } from './gemi
 import { buildApiUrl } from './apiConfig';
 import { readApiJson } from './apiResponse';
 import { cleanErrorMessage, isRequestCancelledError } from './geminiErrorMessages';
-import { GEMINI_CHAT_MODEL, normalizeAnalysisModelId, normalizeModelName, TASK_MODELS } from './geminiModels';
+import { GEMINI_CHAT_MODEL, getPairedSummaryModel, normalizeAnalysisModelId, normalizeModelName, TASK_MODELS } from './geminiModels';
 import {
   buildComprehensiveAnalysisPrompt,
   buildRefinePrompt,
@@ -800,11 +800,22 @@ async function runDirectGeminiFallback<T>(
   } else if (endpoint === 'summarize') {
     const member = body.member as FamilyMember;
     const profile = body.profile as HealthProfile;
+    const pairedDefault = getPairedSummaryModel(
+      (typeof body.analysisModel === 'string' ? body.analysisModel : undefined) ||
+        getPreferredAnalysisModel?.(),
+    );
+    const summaryModel =
+      typeof body.model === 'string' && body.model.trim()
+        ? normalizeModelName(body.model, pairedDefault)
+        : pairedDefault;
     const { text, modelUsed } = await executeGeminiWithPool({
-      task: 'assistant',
+      task: 'summary',
       contents: [{ text: buildSummarizePrompt(member.name, member, profile) }],
       responseMimeType: 'application/json',
       responseSchema: SUMMARIZE_RESPONSE_SCHEMA,
+      preferredModel: summaryModel,
+      fallbackModels: [],
+      maxPoolPasses: 2,
       requestContext,
       requestId,
       signal: options.signal,
@@ -815,7 +826,10 @@ async function runDirectGeminiFallback<T>(
   } else if (endpoint === 'analyze-comprehensive') {
     const member = body.member as FamilyMember;
     const profile = body.profile as HealthProfile;
-    const model = normalizeModelName(body.model, getPreferredAnalysisModel?.() || TASK_MODELS.analysis[0]);
+    const model =
+      normalizeAnalysisModelId(body.model) ||
+      normalizeAnalysisModelId(getPreferredAnalysisModel?.()) ||
+      TASK_MODELS.analysis[0];
     const promptText = buildComprehensiveAnalysisPrompt(member.name, member, profile);
     const directOptions = options as {
       onAttempt?: (attempt: GeminiAttemptTelemetry) => void;
@@ -1785,19 +1799,27 @@ export async function refineAndOrganizeMemberData(
 export async function summarizeHealthProfile(
   member: FamilyMember,
   profile: HealthProfile,
+  analysisModel?: string,
 ): Promise<string> {
+  const effectiveAnalysisModel =
+    normalizeAnalysisModelId(analysisModel) ||
+    normalizeAnalysisModelId(getPreferredAnalysisModel?.()) ||
+    TASK_MODELS.analysis[0];
+  const summaryModel = getPairedSummaryModel(effectiveAnalysisModel);
   const getDuration = digitizationLogger.startTimer();
   digitizationLogger.log(
     'info',
     'summary_start',
-    `Bắt đầu tổng kết hồ sơ sức khỏe cho ${member.name} (${profile.timeline.length} sự kiện)`,
-    { memberId: member.id, eventCount: profile.timeline.length },
+    `Bắt đầu tổng kết hồ sơ sức khỏe cho ${member.name} (${profile.timeline.length} sự kiện, model ${summaryModel})`,
+    { memberId: member.id, eventCount: profile.timeline.length, model: summaryModel, analysisModel: effectiveAnalysisModel },
   );
   try {
     const compactedProfile = compactProfileForDeepDive(profile);
     const data = await callGemini<{ success: boolean; summary: string }>('summarize', {
       member,
       profile: compactedProfile,
+      model: summaryModel,
+      analysisModel: effectiveAnalysisModel,
     });
     if (typeof data.summary !== 'string' || !data.summary.trim()) {
       throw new Error('AI chưa trả về bản tóm tắt hợp lệ. Vui lòng thử lại sau.');

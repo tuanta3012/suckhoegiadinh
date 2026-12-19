@@ -16,6 +16,7 @@ import { BackPriority, useBackHandler } from '../utils/backNavigation';
 import { digitizationLogger } from '../utils/digitizationLogger';
 import {
   ANALYSIS_MODEL_OPTIONS,
+  getPairedSummaryModel,
   isSupportedAnalysisModel,
   type AnalysisModelId,
 } from '../utils/geminiModels';
@@ -214,7 +215,7 @@ export function AiResourcesModal({ isOpen, folderId, isAdmin, onClose }: AiResou
                   )}
                 />
                 <p className="text-[11px] text-slate-400">
-                  Phân tích chuyên sâu luôn chạy cố định theo model này và chỉ xoay vòng API key, không tự chuyển sang model khác.
+                  Tóm tắt đầu vào: <span className="font-mono text-slate-600">{getPairedSummaryModel(analysisModel)}</span> · Phân tích 4 lớp: <span className="font-mono text-slate-600">{analysisModel}</span> (khóa cố định, chỉ xoay vòng API key).
                 </p>
               </div>
               <button

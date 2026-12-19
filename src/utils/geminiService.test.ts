@@ -1161,25 +1161,25 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
       }),
     });
 
-    const res38 = await analyzeComprehensiveHealth(member, profile, 'gemini-3.8-flash');
-    expect(res38.modelUsed).toBe('gemini-3.8-flash');
-    expect(res38.result.modelUsed).toBe('gemini-3.8-flash');
-    expect(res38.aiAnalysis.modelUsed).toBe('gemini-3.8-flash');
-    expect(generateContentMock.mock.calls[0][1].model).toBe('gemini-3.8-flash');
+    const resHelium = await analyzeComprehensiveHealth(member, profile, 'gemini-helium');
+    expect(resHelium.modelUsed).toBe('gemini-helium');
+    expect(resHelium.result.modelUsed).toBe('gemini-helium');
+    expect(resHelium.aiAnalysis.modelUsed).toBe('gemini-helium');
+    expect(generateContentMock.mock.calls[0][1].model).toBe('gemini-helium');
 
     const res36 = await analyzeComprehensiveHealth(member, profile, 'gemini-3.6-flash');
-    expect(res36.modelUsed).toBe('gemini-3.6-flash');
-    expect(res36.result.modelUsed).toBe('gemini-3.6-flash');
-    expect(generateContentMock.mock.calls[1][1].model).toBe('gemini-3.6-flash');
+    expect(res36.modelUsed).toBe('gemini-4-hydrogen');
+    expect(res36.result.modelUsed).toBe('gemini-4-hydrogen');
+    expect(generateContentMock.mock.calls[1][1].model).toBe('gemini-4-hydrogen');
 
     const resLegacy8 = await analyzeComprehensiveHealth(member, profile, 'gemini-8-flash');
-    expect(resLegacy8.modelUsed).toBe('gemini-3.8-flash');
-    expect(generateContentMock.mock.calls[2][1].model).toBe('gemini-3.8-flash');
+    expect(resLegacy8.modelUsed).toBe('gemini-4-hydrogen');
+    expect(generateContentMock.mock.calls[2][1].model).toBe('gemini-4-hydrogen');
 
     const resLite = await analyzeComprehensiveHealth(member, profile, 'gemini-3.5-flash-lite');
-    expect(resLite.modelUsed).toBe('gemini-3.5-flash-lite');
-    expect(resLite.result.modelUsed).toBe('gemini-3.5-flash-lite');
-    expect(generateContentMock.mock.calls[3][1].model).toBe('gemini-3.5-flash-lite');
+    expect(resLite.modelUsed).toBe('gemini-helium');
+    expect(resLite.result.modelUsed).toBe('gemini-helium');
+    expect(generateContentMock.mock.calls[3][1].model).toBe('gemini-helium');
   });
 
   it('forwards progress events, retries transient pre-chunk 503 gateway errors, and strips split technical IDs mid-stream', async () => {
@@ -1294,29 +1294,39 @@ describe('Gemini service dual-mode routing (backend + direct device fallback)', 
         'gemini-4-hydrogen',
       ]);
 
-      // Even if all passes on the configured model fail, it must NOT switch to gemini-3.8-flash or any other model.
+      // Even if all passes on the configured model fail, it must NOT switch to any other model.
       generateContentMock.mockReset();
       generateContentMock.mockRejectedValue(err503);
       vi.mocked(getSharedGeminiKeysForRequest).mockResolvedValue([
         'AIzaSy-fixed-only-key-01234567890123456789012345',
       ]);
-      const failPromise = analyzeComprehensiveHealth(member, profile, 'gemini-3.6-flash');
+      const failPromise = analyzeComprehensiveHealth(member, profile, 'gemini-helium');
       const handledRejection = failPromise.catch((err) => err);
       await vi.runAllTimersAsync();
       const caughtError = await handledRejection;
       expect(caughtError).toBeInstanceOf(Error);
       const attemptedModels = generateContentMock.mock.calls.map(([, args]) => (args as { model: string }).model);
       expect(attemptedModels.length).toBeGreaterThan(0);
-      expect(attemptedModels.every((m) => m === 'gemini-3.6-flash')).toBe(true);
+      expect(attemptedModels.every((m) => m === 'gemini-helium')).toBe(true);
 
-      // Summaries also run directly on APK using the single assistant model.
+      // Summaries lock to gemini-helium when Hydrogen is selected, and gemini-3.5-flash-lite when Helium is selected.
+      generateContentMock.mockReset();
+      generateContentMock.mockResolvedValueOnce({ text: JSON.stringify({ summary: 'Tóm tắt Helium.' }) });
+      const hydrogenSummaryPromise = summarizeHealthProfile(member, profile, 'gemini-4-hydrogen');
+      await vi.runAllTimersAsync();
+      const hydrogenSummaryText = await hydrogenSummaryPromise;
+
+      expect(hydrogenSummaryText).toBe('Tóm tắt Helium.');
+      expect(globalThis.fetch).not.toHaveBeenCalled();
+      expect((generateContentMock.mock.calls[0][1] as { model: string }).model).toBe('gemini-helium');
+
       generateContentMock.mockReset();
       generateContentMock.mockResolvedValueOnce({ text: JSON.stringify({ summary: 'Tóm tắt nhanh.' }) });
-      const summaryPromise = summarizeHealthProfile(member, profile);
+      const heliumSummaryPromise = summarizeHealthProfile(member, profile, 'gemini-helium');
       await vi.runAllTimersAsync();
-      const summaryText = await summaryPromise;
+      const heliumSummaryText = await heliumSummaryPromise;
 
-      expect(summaryText).toBe('Tóm tắt nhanh.');
+      expect(heliumSummaryText).toBe('Tóm tắt nhanh.');
       expect(globalThis.fetch).not.toHaveBeenCalled();
       expect((generateContentMock.mock.calls[0][1] as { model: string }).model).toBe('gemini-3.5-flash-lite');
     } finally {

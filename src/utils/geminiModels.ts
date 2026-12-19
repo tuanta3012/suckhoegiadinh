@@ -1,26 +1,50 @@
 export const GEMINI_CHAT_MODEL = 'gemini-3.5-flash-lite' as const;
+export const GEMINI_HELIUM_MODEL = 'gemini-helium' as const;
 
 export const TASK_MODELS = {
   digitization: ['gemini-3.5-flash-lite'],
-  analysis: ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite'],
+  summary: [GEMINI_HELIUM_MODEL],
+  analysis: ['gemini-4-hydrogen', GEMINI_HELIUM_MODEL],
   assistant: [GEMINI_CHAT_MODEL],
   refinement: ['gemini-3.5-flash-lite'],
 } as const;
 
 export const ANALYSIS_MODEL_OPTIONS = [
   { value: 'gemini-4-hydrogen', label: 'gemini-4-hydrogen (Mặc định)' },
-  { value: 'gemini-3.8-flash', label: 'gemini-3.8-flash' },
-  { value: 'gemini-3.6-flash', label: 'gemini-3.6-flash' },
-  { value: 'gemini-3.5-flash-lite', label: 'gemini-3.5-flash-lite' },
+  { value: 'gemini-helium', label: 'gemini-helium' },
 ] as const;
 
 export type AnalysisModelId = (typeof ANALYSIS_MODEL_OPTIONS)[number]['value'];
 
 export const DEFAULT_ANALYSIS_MODEL: AnalysisModelId = 'gemini-4-hydrogen';
 
+export const ANALYSIS_SUMMARY_MODEL_MAP: Record<AnalysisModelId, string> = {
+  'gemini-4-hydrogen': GEMINI_HELIUM_MODEL,
+  'gemini-helium': 'gemini-3.5-flash-lite',
+};
+
 const LEGACY_ANALYSIS_MODEL_ALIASES: Record<string, AnalysisModelId> = {
-  'gemini-8-flash': 'gemini-3.8-flash',
-  'gemini-6-flash': 'gemini-3.6-flash',
+  'gemini-3.8-flash': 'gemini-4-hydrogen',
+  'gemini-3.6-flash': 'gemini-4-hydrogen',
+  'gemini-8-flash': 'gemini-4-hydrogen',
+  'gemini-6-flash': 'gemini-4-hydrogen',
+  'gemini-flash-latest': 'gemini-4-hydrogen',
+  'gemini-flash': 'gemini-4-hydrogen',
+  'gemini-4-flash': 'gemini-4-hydrogen',
+  'gemini-hydrogen': 'gemini-4-hydrogen',
+  'flash': 'gemini-4-hydrogen',
+  'gemini-3.5-flash-lite': 'gemini-helium',
+  'gemini-3.5-flash': 'gemini-helium',
+  'gemini-3.1-flash-lite': 'gemini-helium',
+  'gemini-flash-lite': 'gemini-helium',
+  'flash-lite': 'gemini-helium',
+};
+
+const LEGACY_SDK_MODEL_ALIASES: Record<string, string> = {
+  'gemini-3.8-flash': 'gemini-4-hydrogen',
+  'gemini-3.6-flash': 'gemini-4-hydrogen',
+  'gemini-8-flash': 'gemini-4-hydrogen',
+  'gemini-6-flash': 'gemini-4-hydrogen',
   'gemini-flash-latest': 'gemini-4-hydrogen',
   'gemini-flash': 'gemini-4-hydrogen',
   'gemini-4-flash': 'gemini-4-hydrogen',
@@ -47,28 +71,34 @@ export function normalizeAnalysisModelId(value: unknown): AnalysisModelId | unde
   return LEGACY_ANALYSIS_MODEL_ALIASES[normalized];
 }
 
+export function getPairedSummaryModel(analysisModel?: string | null): string {
+  const resolved = normalizeAnalysisModelId(analysisModel) || DEFAULT_ANALYSIS_MODEL;
+  return ANALYSIS_SUMMARY_MODEL_MAP[resolved];
+}
+
 export function normalizeModelName(model: unknown, defaultModel: string = DEFAULT_ANALYSIS_MODEL): string {
   if (typeof model !== 'string') return defaultModel;
   const trimmed = model.trim();
   if (!trimmed) return defaultModel;
-  return normalizeAnalysisModelId(trimmed) || trimmed.replace(/^models\//i, '');
+  const stripped = trimmed.replace(/^models\//i, '');
+  const lower = stripped.toLowerCase();
+  if (isSupportedAnalysisModel(lower)) return lower;
+  return LEGACY_SDK_MODEL_ALIASES[lower] || stripped;
 }
 
-const ANALYSIS_MODEL_SHORT_LABELS: Record<AnalysisModelId, string> = {
+const MODEL_SHORT_LABELS: Record<string, string> = {
   'gemini-4-hydrogen': '4 Hydrogen',
-  'gemini-3.8-flash': '3.8 Flash',
-  'gemini-3.6-flash': '3.6 Flash',
+  'gemini-helium': 'Helium',
   'gemini-3.5-flash-lite': '3.5 Flash Lite',
 };
 
 export function formatAnalysisModelShortLabel(model?: string | null): string {
   if (typeof model !== 'string') return '';
-  const resolvedId = normalizeAnalysisModelId(model);
-  if (resolvedId && isSupportedAnalysisModel(resolvedId)) {
-    return ANALYSIS_MODEL_SHORT_LABELS[resolvedId];
-  }
-  const normalized = model.trim().replace(/^models\//i, '').toLowerCase();
+  const normalized = normalizeModelName(model, '').trim().replace(/^models\//i, '').toLowerCase();
   if (!normalized) return '';
+  if (MODEL_SHORT_LABELS[normalized]) {
+    return MODEL_SHORT_LABELS[normalized];
+  }
   const withoutGemini = normalized.replace(/^gemini-/, '');
   return withoutGemini
     .split('-')

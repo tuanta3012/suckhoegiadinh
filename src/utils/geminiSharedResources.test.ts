@@ -231,20 +231,23 @@ describe('shared Gemini resources', () => {
     });
     expect(getPreferredAnalysisModel()).toBe('gemini-4-hydrogen');
 
+    setPreferredAnalysisModel('gemini-helium');
+    expect(getPreferredAnalysisModel()).toBe('gemini-helium');
+
     setPreferredAnalysisModel('gemini-3.8-flash');
-    expect(getPreferredAnalysisModel()).toBe('gemini-3.8-flash');
+    expect(getPreferredAnalysisModel()).toBe('gemini-4-hydrogen');
 
     setPreferredAnalysisModel('gemini-3.6-flash');
-    expect(getPreferredAnalysisModel()).toBe('gemini-3.6-flash');
+    expect(getPreferredAnalysisModel()).toBe('gemini-4-hydrogen');
 
     setPreferredAnalysisModel('gemini-8-flash');
-    expect(getPreferredAnalysisModel()).toBe('gemini-3.8-flash');
+    expect(getPreferredAnalysisModel()).toBe('gemini-4-hydrogen');
 
     setPreferredAnalysisModel('gemini-6-flash');
-    expect(getPreferredAnalysisModel()).toBe('gemini-3.6-flash');
+    expect(getPreferredAnalysisModel()).toBe('gemini-4-hydrogen');
 
     setPreferredAnalysisModel('gemini-3.5-flash-lite');
-    expect(getPreferredAnalysisModel()).toBe('gemini-3.5-flash-lite');
+    expect(getPreferredAnalysisModel()).toBe('gemini-helium');
 
     setPreferredAnalysisModel('unknown-model');
     expect(getPreferredAnalysisModel()).toBe('gemini-4-hydrogen');
@@ -253,8 +256,7 @@ describe('shared Gemini resources', () => {
 
   it('formats short display labels for supported deep analysis models', () => {
     expect(formatAnalysisModelShortLabel('gemini-4-hydrogen')).toBe('4 Hydrogen');
-    expect(formatAnalysisModelShortLabel('gemini-3.6-flash')).toBe('3.6 Flash');
-    expect(formatAnalysisModelShortLabel('gemini-3.8-flash')).toBe('3.8 Flash');
+    expect(formatAnalysisModelShortLabel('gemini-helium')).toBe('Helium');
     expect(formatAnalysisModelShortLabel('gemini-3.5-flash-lite')).toBe('3.5 Flash Lite');
     expect(formatAnalysisModelShortLabel('models/gemini-4-hydrogen')).toBe('4 Hydrogen');
     expect(formatAnalysisModelShortLabel(undefined)).toBe('');

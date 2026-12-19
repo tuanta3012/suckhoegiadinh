@@ -65,22 +65,25 @@ describe('Gemini unified executor', () => {
 
     await expect(executeGeminiWithPool({
       task: 'analysis',
-      preferredModel: 'gemini-3.6-flash',
+      preferredModel: 'gemini-helium',
       contents: [{ text: 'Phân tích hồ sơ.' }],
       requestContext,
       maxPoolPasses: 1,
     })).rejects.toThrow('quota');
 
     expect(generateContentMock).toHaveBeenCalledOnce();
-    expect(generateContentMock.mock.calls[0][0].model).toBe('gemini-3.6-flash');
+    expect(generateContentMock.mock.calls[0][0].model).toBe('gemini-helium');
   });
 
   it('uses the same model quota source for task and model reporting', () => {
     expect(getTaskQuota('digitization')).toEqual(getModelQuota(TASK_MODELS.digitization[0]));
+    expect(getTaskQuota('summary')).toEqual(getModelQuota(TASK_MODELS.summary[0]));
     expect(getTaskQuota('analysis')).toEqual(getModelQuota(TASK_MODELS.analysis[0]));
     expect(getTaskQuota('assistant')).toEqual(getModelQuota(TASK_MODELS.assistant[0]));
     expect(getModelQuota('gemini-3.5-flash-lite')).toEqual({ rpm: 15 });
     expect(getModelQuota('models/gemini-3.5-flash-lite')).toEqual({ rpm: 15 });
+    expect(getModelQuota('gemini-helium')).toEqual({ rpm: 15 });
+    expect(getModelQuota('models/gemini-helium')).toEqual({ rpm: 15 });
     expect(getModelQuota('gemini-4-hydrogen')).toEqual({ rpm: 5 });
     expect(getModelQuota('gemini-3.8-flash')).toEqual({ rpm: 5 });
     expect(getModelQuota('gemini-3.6-flash')).toEqual({ rpm: 5 });
@@ -387,12 +390,12 @@ describe('Gemini unified executor', () => {
 
     // 1. Model returns 404 -> first call throws 404, second call within cooldown throws clear 404 model message (not "No available projects remain")
     generateContentMock.mockRejectedValue(
-      Object.assign(new Error('models/gemini-3.8-flash is not found for API version v1beta'), { status: 404 }),
+      Object.assign(new Error('models/gemini-helium is not found for API version v1beta'), { status: 404 }),
     );
     await expect(
       executeGeminiWithPool({
         task: 'analysis',
-        preferredModel: 'gemini-3.8-flash',
+        preferredModel: 'gemini-helium',
         contents: [{ text: 'Analyze' }],
         requestContext,
         maxPoolPasses: 1,
@@ -402,12 +405,12 @@ describe('Gemini unified executor', () => {
     await expect(
       executeGeminiWithPool({
         task: 'analysis',
-        preferredModel: 'gemini-3.8-flash',
+        preferredModel: 'gemini-helium',
         contents: [{ text: 'Analyze again' }],
         requestContext,
         maxPoolPasses: 1,
       }),
-    ).rejects.toThrow(/Mô hình gemini-3.8-flash hiện không khả dụng/i);
+    ).rejects.toThrow(/Mô hình gemini-helium hiện không khả dụng/i);
 
     // 2. Different model hits RPD -> subsequent call still reports daily RPD exhaustion
     generateContentMock.mockRejectedValue(
@@ -479,10 +482,10 @@ describe('Gemini unified executor', () => {
       { name: 'ApiError', status: 503 },
     );
 
-    // Primary model (gemini-4-hydrogen) fails, fallback model (gemini-3.8-flash) succeeds
+    // Primary model (gemini-4-hydrogen) fails, explicit fallback model (gemini-helium) succeeds
     generateContentMock
       .mockRejectedValueOnce(transientError)
-      .mockResolvedValueOnce({ text: 'Recovered via 3.8 flash fallback.' });
+      .mockResolvedValueOnce({ text: 'Recovered via helium fallback.' });
 
     const requestContext = createGeminiRequestContext([
       'AIzaSy-test-key-012345678901234567890123456789012345',
@@ -491,21 +494,21 @@ describe('Gemini unified executor', () => {
     const result = await executeGeminiWithPool({
       task: 'analysis',
       preferredModel: 'gemini-4-hydrogen',
-      fallbackModels: ['gemini-3.8-flash'],
+      fallbackModels: ['gemini-helium'],
       contents: [{ text: 'Deep analysis' }],
       requestContext,
       maxPoolPasses: 1,
     });
 
-    expect(result.text).toBe('Recovered via 3.8 flash fallback.');
-    expect(result.modelUsed).toBe('gemini-3.8-flash');
+    expect(result.text).toBe('Recovered via helium fallback.');
+    expect(result.modelUsed).toBe('gemini-helium');
     expect(generateContentMock).toHaveBeenCalledTimes(2);
 
-    // Verify the clinical analysis task uses HIGH thinking on first attempt and HIGH on retry fallback as well.
+    // Verify gemini-4-hydrogen uses HIGH thinking on first attempt and gemini-helium omits unsupported thinkingConfig.
     const firstCallConfig = generateContentMock.mock.calls[0][0].config;
     expect(firstCallConfig.thinkingConfig).toEqual({ thinkingLevel: 'HIGH' });
     const fallbackCallConfig = generateContentMock.mock.calls[1][0].config;
-    expect(fallbackCallConfig.thinkingConfig).toEqual({ thinkingLevel: 'HIGH' });
+    expect(fallbackCallConfig.thinkingConfig).toBeUndefined();
   });
 
   it('keeps digitization strictly on gemini-3.5-flash-lite across all 6 keys without failing over to other models on 429 plan/billing quota', async () => {
@@ -605,7 +608,7 @@ describe('Gemini unified executor', () => {
         throw billingError;
       })
       .mockImplementationOnce(async ({ model }: { model: string }) => {
-        expect(model).toBe('gemini-3.8-flash');
+        expect(model).toBe('gemini-helium');
         return {
           async *[Symbol.asyncIterator]() {
             yield { text: 'Fallback stream OK.' };
@@ -619,13 +622,13 @@ describe('Gemini unified executor', () => {
       {
         task: 'analysis',
         preferredModel: 'gemini-4-hydrogen',
-        fallbackModels: ['gemini-3.8-flash'],
+        fallbackModels: ['gemini-helium'],
         contents: [{ text: 'Phân tích' }],
         requestContext: analysisContext,
       },
       () => {},
     );
-    expect(analysisResult.modelUsed).toBe('gemini-3.8-flash');
+    expect(analysisResult.modelUsed).toBe('gemini-helium');
   });
 
   it('preserves Vietnamese server-translated 429 plan/billing and RPD messages in cleanErrorMessage', () => {
@@ -668,7 +671,7 @@ describe('Gemini unified executor', () => {
         abortErr.name = 'AbortError';
         throw abortErr;
       })
-      .mockResolvedValueOnce({ text: 'Recovered via gemini-3.8-flash after timeout.' });
+      .mockResolvedValueOnce({ text: 'Recovered via gemini-helium after timeout.' });
 
     const requestContext = createGeminiRequestContext([
       'AIzaSy-timeout-key-0123456789012345678901234567890',
@@ -677,7 +680,7 @@ describe('Gemini unified executor', () => {
     const res = await executeGeminiWithPool({
       task: 'analysis',
       preferredModel: 'gemini-4-hydrogen',
-      fallbackModels: ['gemini-3.8-flash'],
+      fallbackModels: ['gemini-helium'],
       contents: [{ text: 'Analyze 4 layers' }],
       requestContext,
       maxPoolPasses: 1,
@@ -686,10 +689,10 @@ describe('Gemini unified executor', () => {
       onProgress: (msg) => progressMessages.push(msg),
     });
 
-    expect(res.text).toBe('Recovered via gemini-3.8-flash after timeout.');
-    expect(res.modelUsed).toBe('gemini-3.8-flash');
+    expect(res.text).toBe('Recovered via gemini-helium after timeout.');
+    expect(res.modelUsed).toBe('gemini-helium');
     expect(generateContentMock).toHaveBeenCalledTimes(2);
-    expect(progressMessages.some((m) => m.includes('gemini-3.8-flash'))).toBe(true);
+    expect(progressMessages.some((m) => m.includes('gemini-helium'))).toBe(true);
   });
 
   it('backs off briefly before trying the next key on 503 UNAVAILABLE and succeeds on key 2', async () => {
@@ -711,7 +714,7 @@ describe('Gemini unified executor', () => {
       const promise = executeGeminiWithPool({
         task: 'analysis',
         preferredModel: 'gemini-4-hydrogen',
-        fallbackModels: ['gemini-3.8-flash'],
+        fallbackModels: ['gemini-helium'],
         contents: [{ text: 'Analyze' }],
         requestContext,
         maxPoolPasses: 1,
@@ -914,7 +917,7 @@ describe('Gemini unified executor', () => {
       const promise = executeGeminiWithPool({
         task: 'analysis',
         preferredModel: 'gemini-4-hydrogen',
-        fallbackModels: ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite'],
+        fallbackModels: ['gemini-helium', 'gemini-3.5-flash-lite'],
         contents: [{ text: 'Deep 4-layer analysis' }],
         requestContext,
         maxPoolPasses: 2,
@@ -927,16 +930,16 @@ describe('Gemini unified executor', () => {
       await vi.runAllTimersAsync();
       const result = await promise;
 
-      expect(result.modelUsed).toBe('gemini-3.8-flash');
+      expect(result.modelUsed).toBe('gemini-helium');
       expect(result.text).toBe('Phân tích 4 lớp thành công qua mô hình dự phòng.');
-      expect(calledModels).toEqual(['gemini-4-hydrogen', 'gemini-4-hydrogen', 'gemini-3.8-flash']);
+      expect(calledModels).toEqual(['gemini-4-hydrogen', 'gemini-4-hydrogen', 'gemini-helium']);
       expect(attempts).toHaveLength(3);
       expect(attempts.map((a) => ({ model: a.model, wasFallback: a.wasFallback }))).toEqual([
         { model: 'gemini-4-hydrogen', wasFallback: false },
         { model: 'gemini-4-hydrogen', wasFallback: false },
-        { model: 'gemini-3.8-flash', wasFallback: true },
+        { model: 'gemini-helium', wasFallback: true },
       ]);
-      expect(progressMessages.some((m) => m.includes('gemini-3.8-flash'))).toBe(true);
+      expect(progressMessages.some((m) => m.includes('gemini-helium'))).toBe(true);
     } finally {
       vi.useRealTimers();
     }
