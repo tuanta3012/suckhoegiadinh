@@ -1,3 +1,6 @@
+import type { FamilyMember, HealthProfile } from '../types';
+import { isOcrBufferMember } from './ocrSubjectRouting';
+
 export type DashboardSyncStatus =
   | 'workspace_unavailable'
   | 'offline'
@@ -30,6 +33,35 @@ export interface BackgroundSyncLockState {
   isQueueActive?: boolean;
   isStagingQueue?: boolean;
   hasPendingIdentityResolution?: boolean;
+}
+
+/**
+ * Returns active workspace members whose profile still has unsynced local changes.
+ * Ignores orphan/deleted keys left in local profile cache and empty hidden OCR buffer stubs.
+ */
+export function getPendingWorkspaceProfileMembers(
+  members: FamilyMember[],
+  profiles: Record<string, HealthProfile>,
+): FamilyMember[] {
+  return members.filter((member) => {
+    const profile = profiles[member.id];
+    if (!profile?.syncPending) return false;
+    if (
+      isOcrBufferMember(member) &&
+      profile.timeline.length === 0 &&
+      profile.sources.length === 0
+    ) {
+      return false;
+    }
+    return true;
+  });
+}
+
+export function hasPendingWorkspaceProfileSync(
+  members: FamilyMember[],
+  profiles: Record<string, HealthProfile>,
+): boolean {
+  return getPendingWorkspaceProfileMembers(members, profiles).length > 0;
 }
 
 /**

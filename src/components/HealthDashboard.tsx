@@ -276,6 +276,8 @@ import {
 import {
   canRunBackgroundSyncTask,
   computeTopBarSyncStatus,
+  getPendingWorkspaceProfileMembers,
+  hasPendingWorkspaceProfileSync,
   isHeavyAiTaskRunning,
 } from '../utils/backgroundSyncGate';
 import {
@@ -1678,6 +1680,7 @@ export function HealthDashboard({
   const pendingLocalUploadCountRef = useRef(0);
   const handleManualSyncRef = useRef<(options?: { autoCreate?: boolean; interactive?: boolean; background?: boolean }) => Promise<boolean>>(async () => false);
   const lastSyncedVersionDigestRef = useRef('');
+  const lastProfileSyncErrorRef = useRef('');
   const autoHealAttemptedKeysRef = useRef<Set<string>>(new Set());
   const isSummarizingRef = useRef(false);
   const isRefiningRef = useRef(false);
@@ -1784,6 +1787,7 @@ export function HealthDashboard({
     previousUserEmailRef.current = normalizedUserEmail;
     discoveryAttemptedRef.current = false;
     lastSyncedVersionDigestRef.current = '';
+    lastProfileSyncErrorRef.current = '';
     lastAutoSyncAtRef.current = 0;
     autoHealAttemptedKeysRef.current.clear();
     voiceControllerRef.current?.close();
@@ -3622,6 +3626,10 @@ export function HealthDashboard({
 
     const reportUnifiedSyncToast = (calendarOutcome: AutoCalendarSyncOutcome) => {
       if (!options.interactive) return;
+      if (lastProfileSyncErrorRef.current) {
+        showToast(lastProfileSyncErrorRef.current, 'error');
+        return;
+      }
       if (calendarOutcome.status === 'synced') {
         const parts: string[] = [];
         if (calendarOutcome.created > 0) parts.push(`thêm ${calendarOutcome.created}`);
@@ -3757,7 +3765,7 @@ export function HealthDashboard({
     const isBackgroundSync = Boolean(options.background && !options.interactive);
     const hasPendingLocalChanges =
       pendingLocalUploadCountRef.current > 0 ||
-      Object.values(profilesRef.current).some((profile) => profile.syncPending);
+      hasPendingWorkspaceProfileSync(workspace.family.members, profilesRef.current);
     if (isBackgroundSync && !hasPendingLocalChanges && lastSyncedVersionDigestRef.current) {
       try {
         const snapshot = await fetchWorkspaceSyncVersionSnapshot(workspace);
@@ -3883,7 +3891,7 @@ export function HealthDashboard({
       if (cancelled || syncOnResumeInFlightRef.current || periodicSyncPollInFlightRef.current) return;
       const hasPendingLocalChanges =
         pendingLocalUploadCountRef.current > 0 ||
-        Object.values(profilesRef.current).some((profile) => profile.syncPending);
+        hasPendingWorkspaceProfileSync(workspaceRef.current?.family.members || [], profilesRef.current);
       if (
         !forceCheck &&
         !hasPendingLocalChanges &&
@@ -4677,9 +4685,18 @@ export function HealthDashboard({
       return localProfiles;
     }
     if (!authIdentity.driveAuthorized || !authIdentity.userEmail) return {};
+    lastProfileSyncErrorRef.current = '';
     let activeWorkspace = nextWorkspace;
+    let pendingMemberSyncError = '';
     if (supportsDurableOfflineQueue()) {
-      const pendingMemberSaves = await localSyncOutbox.listMemberSaves(authIdentity.userEmail);
+      let pendingMemberSaves: Awaited<ReturnType<typeof localSyncOutbox.listMemberSaves>> = [];
+      try {
+        pendingMemberSaves = await localSyncOutbox.listMemberSaves(authIdentity.userEmail);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Không thể đọc hàng đợi thành viên cục bộ.';
+        pendingMemberSyncError = message;
+        digitizationLogger.log('warn', 'pending_sync_status', `Không đọc được hàng đợi member_save: ${message}`);
+      }
       for (const operation of pendingMemberSaves) {
         const assignedRootId = localStorage.getItem(
           `${PROFILE_ROOT_KEY}_${authIdentity.userEmail.trim().toLowerCase()}`,
@@ -4688,62 +4705,89 @@ export function HealthDashboard({
           operation.workspaceRootId !== activeWorkspace.rootFolderId &&
           (operation.workspaceRootId !== 'local_offline_workspace' || assignedRootId !== activeWorkspace.rootFolderId)
         ) continue;
-        const existing = activeWorkspace.family.members.find((member) => member.id === operation.member.id) ||
-          findMemberForEmail(activeWorkspace.family.members, operation.member.email);
-        let updated: HealthDriveWorkspace;
-        if (!existing) {
-          const {
-            driveFolderId: _localFolderId,
-            profileFileId: _localProfileFileId,
-            ...memberInput
-          } = operation.member;
-          updated = await addDriveFamilyMember(activeWorkspace, memberInput);
-        } else {
-          const memberUpdates = Object.fromEntries(
-            Object.entries(operation.member).filter(([key, value]) =>
-              value !== undefined &&
-              key !== 'id' &&
-              !(
-                (key === 'driveFolderId' && typeof value === 'string' && value.startsWith('local_')) ||
-                (key === 'profileFileId' && typeof value === 'string' && value.startsWith('local_'))
-              ) &&
-              value !== existing[key as keyof FamilyMember],
-            ),
-          ) as Partial<FamilyMember>;
-          updated = Object.keys(memberUpdates).length > 0
-            ? await updateDriveFamilyMember(activeWorkspace, existing.id, memberUpdates)
-            : activeWorkspace;
+        try {
+          const existing = activeWorkspace.family.members.find((member) => member.id === operation.member.id) ||
+            findMemberForEmail(activeWorkspace.family.members, operation.member.email);
+          let updated: HealthDriveWorkspace;
+          if (!existing) {
+            const {
+              driveFolderId: _localFolderId,
+              profileFileId: _localProfileFileId,
+              ...memberInput
+            } = operation.member;
+            updated = await addDriveFamilyMember(activeWorkspace, memberInput);
+          } else {
+            const memberUpdates = Object.fromEntries(
+              Object.entries(operation.member).filter(([key, value]) =>
+                value !== undefined &&
+                key !== 'id' &&
+                !(
+                  (key === 'driveFolderId' && typeof value === 'string' && value.startsWith('local_')) ||
+                  (key === 'profileFileId' && typeof value === 'string' && value.startsWith('local_'))
+                ) &&
+                value !== existing[key as keyof FamilyMember],
+              ),
+            ) as Partial<FamilyMember>;
+            updated = Object.keys(memberUpdates).length > 0
+              ? await updateDriveFamilyMember(activeWorkspace, existing.id, memberUpdates)
+              : activeWorkspace;
+          }
+          const savedMember = updated.family.members.find((member) => member.id === operation.member.id) ||
+            findMemberForEmail(updated.family.members, operation.member.email);
+          if (!savedMember) {
+            throw new Error(`Không thể xác định hồ sơ Drive cho thành viên ${operation.member.name}.`);
+          }
+          if (operation.profile) {
+            const savedProfile = await saveHealthProfile(savedMember.profileFileId, {
+              ...operation.profile,
+              member: savedMember,
+            });
+            if (savedProfile.syncPending) {
+              throw new Error(`Chưa thể đồng bộ hồ sơ thành viên ${savedMember.name}.`);
+            }
+          }
+          await localSyncOutbox.complete(authIdentity.userEmail, operation.id);
+          activeWorkspace = updated;
+        } catch (error) {
+          const message = error instanceof Error ? error.message : 'Không thể đồng bộ thành viên đang chờ.';
+          pendingMemberSyncError = [pendingMemberSyncError, message].filter(Boolean).join(' ');
+          digitizationLogger.log(
+            'warn',
+            'pending_sync_status',
+            `Đồng bộ member_save thất bại (${operation.member.name}): ${message}`,
+            { memberId: operation.member.id, operationId: operation.id },
+          );
         }
-        const savedMember = updated.family.members.find((member) => member.id === operation.member.id) ||
-          findMemberForEmail(updated.family.members, operation.member.email);
-        if (!savedMember) {
-          throw new Error(`Không thể xác định hồ sơ Drive cho thành viên ${operation.member.name}.`);
-        }
-        if (operation.profile) {
-          await saveHealthProfile(savedMember.profileFileId, {
-            ...operation.profile,
-            member: savedMember,
-          });
-        }
-        await localSyncOutbox.complete(authIdentity.userEmail, operation.id);
-        activeWorkspace = updated;
       }
       if (activeWorkspace !== nextWorkspace) {
         workspaceRef.current = activeWorkspace;
         setWorkspace(activeWorkspace);
       }
     }
-    let pendingSaves = supportsDurableOfflineQueue()
-      ? await localSyncOutbox.listProfileSaves(authIdentity.userEmail)
-      : [];
-    let pendingSyncError = '';
+    let pendingSaves: PendingProfileSave[] = [];
+    let profileOutboxReadable = true;
+    let pendingSyncError = pendingMemberSyncError;
+    if (supportsDurableOfflineQueue()) {
+      try {
+        pendingSaves = await localSyncOutbox.listProfileSaves(authIdentity.userEmail);
+      } catch (error) {
+        profileOutboxReadable = false;
+        const message = error instanceof Error ? error.message : 'Không thể đọc hàng đợi hồ sơ cục bộ.';
+        pendingSyncError = [pendingSyncError, message].filter(Boolean).join(' ');
+        digitizationLogger.log('warn', 'pending_sync_status', `Không đọc được hàng đợi profile_save: ${message}`);
+      }
+    }
     if (pendingSaves.length > 0) {
       try {
         await flushPendingHealthProfileSaves(activeWorkspace.family.members, authIdentity.userEmail);
         pendingSaves = await localSyncOutbox.listProfileSaves(authIdentity.userEmail);
       } catch (error) {
-        pendingSyncError = error instanceof Error ? error.message : 'Không thể đồng bộ thay đổi đang chờ.';
+        const message = error instanceof Error ? error.message : 'Không thể đồng bộ thay đổi đang chờ.';
+        pendingSyncError = [pendingSyncError, message].filter(Boolean).join(' ');
         console.warn('[Drive sync] Pending profile changes remain on this device.', error);
+        if (profileOutboxReadable) {
+          pendingSaves = await localSyncOutbox.listProfileSaves(authIdentity.userEmail).catch(() => pendingSaves);
+        }
       }
     }
     const entries = await Promise.all(
@@ -4774,7 +4818,7 @@ export function HealthDashboard({
               needsAutoHealSave = true;
             }
           }
-          if (pendingSyncError && memberPendingSaves.length > 0) {
+          if (memberPendingSaves.length > 0) {
             profile.syncPending = true;
           }
           return [
@@ -4790,10 +4834,12 @@ export function HealthDashboard({
             ? cachedProfile
             : queuedProfile;
           if (localProfile) {
-            const hasUnsyncedLocalWrite = Boolean(
-              (cachedProfile?.member.profileFileId === member.profileFileId && cachedProfile.syncPending) ||
-              memberPendingSaves.length > 0,
-            );
+            const hasUnsyncedLocalWrite = supportsDurableOfflineQueue() && profileOutboxReadable
+              ? memberPendingSaves.length > 0
+              : Boolean(
+                (cachedProfile?.member.profileFileId === member.profileFileId && cachedProfile.syncPending) ||
+                memberPendingSaves.length > 0,
+              );
             localProfile = { ...localProfile, member, syncPending: hasUnsyncedLocalWrite };
           }
           return [
@@ -4849,6 +4895,23 @@ export function HealthDashboard({
         nextErrors[memberId],
         `Có thay đổi đang chờ cho thành viên ${unmatchedPendingSave.profile.member.name}; chưa thể ánh xạ vào Workspace này.`,
       ].filter(Boolean).join(' ');
+    }
+    const stillPendingMembers = getPendingWorkspaceProfileMembers(activeWorkspace.family.members, nextProfiles);
+    if (pendingSyncError) {
+      lastProfileSyncErrorRef.current = pendingSyncError;
+    } else if (stillPendingMembers.length > 0) {
+      lastProfileSyncErrorRef.current = `Còn ${stillPendingMembers.length} hồ sơ chờ đồng bộ: ${stillPendingMembers.map((m) => m.name).join(', ')}.`;
+    }
+    if (stillPendingMembers.length > 0 || pendingSyncError) {
+      digitizationLogger.log(
+        'warn',
+        'pending_sync_status',
+        lastProfileSyncErrorRef.current || 'Còn hồ sơ ở trạng thái chờ đồng bộ.',
+        {
+          pendingMemberIds: stillPendingMembers.map((m) => m.id),
+          pendingProfileSaveCount: pendingSaves.length,
+        },
+      );
     }
     profilesRef.current = nextProfiles;
     setProfiles(nextProfiles);
@@ -5308,6 +5371,10 @@ export function HealthDashboard({
     return () => window.clearTimeout(timer);
   }, [driveAuthorized, userEmail, hasRemoteWorkspace, members, profiles, triggerAutoCalendarSync]);
 
+  const hasPendingProfileSync = useMemo(
+    () => hasPendingWorkspaceProfileSync(workspace?.family.members || [], profiles),
+    [profiles, workspace?.family.members],
+  );
   const syncStatus = useMemo(
     () =>
       computeTopBarSyncStatus({
@@ -5317,12 +5384,12 @@ export function HealthDashboard({
         isLoading,
         isUploading,
         pendingLocalUploadCount,
-        hasPendingProfileSync: Object.values(profiles).some((profile) => profile.syncPending),
+        hasPendingProfileSync,
         driveAuthorized,
         hasUserEmail: Boolean(userEmail),
         hasRemoteWorkspace: Boolean(workspace && workspace.rootFolderId !== 'local_offline_workspace'),
       }),
-    [driveAuthorized, isCurrentWorkspaceUnavailable, isOnline, isSyncing, isLoading, isUploading, pendingLocalUploadCount, profiles, workspace, userEmail],
+    [driveAuthorized, hasPendingProfileSync, isCurrentWorkspaceUnavailable, isOnline, isSyncing, isLoading, isUploading, pendingLocalUploadCount, workspace, userEmail],
   );
   // Auto-connect to Drive Workspace on login
   useEffect(() => {
@@ -5367,7 +5434,11 @@ export function HealthDashboard({
               setRootIdInput(opened.rootFolderId);
               setIsSyncing(false);
               await reloadProfiles(opened);
-              showToast('Đã kết nối và đồng bộ 2 chiều dữ liệu từ Google Drive.', 'success');
+              if (lastProfileSyncErrorRef.current) {
+                showToast(lastProfileSyncErrorRef.current, 'error');
+              } else {
+                showToast('Đã kết nối và đồng bộ 2 chiều dữ liệu từ Google Drive.', 'success');
+              }
               return;
             }
           } catch (savedError) {
@@ -11315,12 +11386,31 @@ export function HealthDashboard({
                     <span className="truncate font-semibold text-sky-700">Đang xử lý</span>
                   </>
                 ) : syncStatus === 'pending' ? (
-                  <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const pendingMembers = getPendingWorkspaceProfileMembers(
+                        workspace?.family.members || [],
+                        profiles,
+                      );
+                      if (lastProfileSyncErrorRef.current) {
+                        showToast(lastProfileSyncErrorRef.current, 'error');
+                      } else if (pendingMembers.length > 0) {
+                        showToast(
+                          `Đang chờ đồng bộ hồ sơ: ${pendingMembers.map((m) => m.name).join(', ')}. Đang thử đồng bộ lại...`,
+                          'info',
+                        );
+                      }
+                      void handleManualSync({ interactive: true });
+                    }}
+                    className="flex items-center gap-1.5 min-w-0 text-left hover:opacity-80 active:scale-[0.98] transition-all"
+                    title="Chạm để đồng bộ lại và xem chi tiết"
+                  >
                     <span className="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0" />
                     <span className="truncate font-semibold text-amber-700">
                       Chờ đồng bộ{pendingLocalUploadCount ? ` (${pendingLocalUploadCount})` : ''}
                     </span>
-                  </>
+                  </button>
                 ) : syncStatus === 'online' ? (
                   <>
                     <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
@@ -11346,7 +11436,7 @@ export function HealthDashboard({
                     <span className="w-1.5 h-1.5 rounded-full bg-slate-400 shrink-0" />
                     <span className="truncate font-medium text-slate-500">
                       Offline
-                      {(pendingLocalUploadCount > 0 || Object.values(profiles).some((profile) => profile.syncPending))
+                      {(pendingLocalUploadCount > 0 || hasPendingProfileSync)
                         ? ' · chờ đồng bộ'
                         : ''}
                     </span>

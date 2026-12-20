@@ -1970,6 +1970,11 @@ export async function saveHealthProfile(fileId: string, profile: HealthProfile):
       throw error;
     }
     await localSyncOutbox.enqueueProfileSave(accountEmail, fileId, localProfile);
+    for (const queued of queuedSaves) {
+      if (queued.profileFileId === fileId) {
+        await localSyncOutbox.complete(accountEmail, queued.id).catch(() => undefined);
+      }
+    }
     return { ...localProfile, syncPending: true };
   }
 }
@@ -1981,7 +1986,16 @@ export async function flushPendingHealthProfileSaves(
   if (!supportsDurableOfflineQueue() || !accountEmail.trim()) return 0;
   const memberByProfileId = new Map(members.map((member) => [member.profileFileId, member]));
   const pending = await localSyncOutbox.listProfileSaves(accountEmail);
-  let flushed = 0;
+  const groupedByTarget = new Map<
+    string,
+    {
+      member: FamilyMember;
+      mergedProfile: HealthProfile;
+      operations: typeof pending;
+    }
+  >();
+  const errors: string[] = [];
+
   for (const operation of pending) {
     const savedMemberId = operation.profile.member.id;
     const savedMemberEmail = operation.profile.member.email?.trim().toLowerCase();
@@ -1993,23 +2007,51 @@ export async function flushPendingHealthProfileSaves(
         ? members.find((candidate) => candidate.email?.trim().toLowerCase() === savedMemberEmail)
         : undefined);
     if (!member) {
-      throw new Error(
+      errors.push(
         `Không tìm thấy thành viên đích cho thay đổi hồ sơ đang chờ (${operation.profile.member.name}); dữ liệu cục bộ được giữ nguyên.`,
       );
+      continue;
     }
-    const saved = await saveHealthProfile(member.profileFileId, {
-      ...operation.profile,
-      member,
-    });
-    if (saved.syncPending) {
-      throw new Error(
-        `Chưa thể đồng bộ thay đổi hồ sơ đang chờ cho ${member.name}; dữ liệu cục bộ được giữ nguyên để thử lại.`,
-      );
+    const existingGroup = groupedByTarget.get(member.profileFileId);
+    if (!existingGroup) {
+      groupedByTarget.set(member.profileFileId, {
+        member,
+        mergedProfile: { ...operation.profile, member },
+        operations: [operation],
+      });
+    } else {
+      existingGroup.mergedProfile = mergeHealthProfiles(existingGroup.mergedProfile, {
+        ...operation.profile,
+        member,
+      });
+      existingGroup.operations.push(operation);
     }
-    if (member.profileFileId !== operation.profileFileId) {
-      await localSyncOutbox.complete(accountEmail, operation.id);
+  }
+
+  let flushed = 0;
+  for (const { member, mergedProfile, operations } of groupedByTarget.values()) {
+    try {
+      const saved = await saveHealthProfile(member.profileFileId, mergedProfile);
+      if (saved.syncPending) {
+        errors.push(
+          `Chưa thể đồng bộ thay đổi hồ sơ đang chờ cho ${member.name}; dữ liệu cục bộ được giữ nguyên để thử lại.`,
+        );
+        continue;
+      }
+      for (const operation of operations) {
+        if (member.profileFileId !== operation.profileFileId) {
+          await localSyncOutbox.complete(accountEmail, operation.id);
+        }
+      }
+      flushed += operations.length;
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : 'Lỗi không xác định.';
+      errors.push(`Không thể đồng bộ hồ sơ đang chờ cho ${member.name}: ${detail}`);
     }
-    flushed += 1;
+  }
+
+  if (errors.length > 0) {
+    throw new Error(errors.join(' '));
   }
   return flushed;
 }
