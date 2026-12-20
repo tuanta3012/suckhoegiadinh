@@ -36,7 +36,8 @@ provider.setCustomParameters({ prompt: 'select_account' });
 const ACCESS_TOKEN_KEY = 'health_google_drive_access_token';
 const ACCESS_TOKEN_EXPIRY_KEY = 'health_google_drive_access_token_expiry';
 const ACCESS_TOKEN_LIFETIME_MS = 55 * 60 * 1000;
-const REFRESH_TIMEOUT_MS = 8000;
+const REFRESH_TIMEOUT_MS = 15_000;
+const PROACTIVE_REFRESH_RETRY_MS = 15_000;
 
 let cachedAccessToken: string | null = null;
 let cachedTokenExpiresAt: number | null = null;
@@ -70,7 +71,23 @@ function scheduleTokenExpiryCheck(expiresAt: number): void {
     if (isNative) {
       if (typeof navigator === 'undefined' || navigator.onLine) {
         void trySilentRefresh(true).then((refreshed) => {
-          if (!refreshed) notifyDriveTokenStateChanged();
+          if (refreshed) return;
+          if (cachedAccessToken && cachedTokenExpiresAt && Date.now() < cachedTokenExpiresAt) {
+            const retryInMs = Math.min(
+              PROACTIVE_REFRESH_RETRY_MS,
+              Math.max(1000, cachedTokenExpiresAt - Date.now()),
+            );
+            tokenExpiryTimer = setTimeout(() => {
+              tokenExpiryTimer = null;
+              if (cachedTokenExpiresAt && Date.now() >= cachedTokenExpiresAt) {
+                void clearAccessToken().catch(() => undefined);
+              } else {
+                notifyDriveTokenStateChanged();
+              }
+            }, retryInMs);
+            return;
+          }
+          notifyDriveTokenStateChanged();
         });
       } else {
         notifyDriveTokenStateChanged();
@@ -243,7 +260,6 @@ export async function trySilentRefresh(
   if (!force && isGoogleTokenValid()) return cachedAccessToken;
   if (!isNative) {
     if (
-      force ||
       (rejectedToken && rejectedToken === cachedAccessToken) ||
       (cachedTokenExpiresAt !== null && Date.now() >= cachedTokenExpiresAt)
     ) {
@@ -269,7 +285,8 @@ export async function trySilentRefresh(
         expires?: number;
       };
       if (!refreshedRecord.accessToken || refreshedRecord.accessToken === rejectedToken) {
-        if (force || rejectedToken) {
+        const isHardExpired = cachedTokenExpiresAt === null || Date.now() >= cachedTokenExpiresAt;
+        if (rejectedToken || isHardExpired) {
           await clearAccessToken().catch(() => undefined);
         }
         return null;
@@ -283,11 +300,8 @@ export async function trySilentRefresh(
       return refreshedRecord.accessToken;
     } catch (error) {
       console.warn('[Google Auth] Silent token refresh failed; interactive sign-in is required.', error);
-      if (
-        force ||
-        rejectedToken ||
-        (cachedTokenExpiresAt !== null && Date.now() >= cachedTokenExpiresAt)
-      ) {
+      const isHardExpired = cachedTokenExpiresAt === null || Date.now() >= cachedTokenExpiresAt;
+      if (rejectedToken || isHardExpired) {
         await clearAccessToken().catch(() => undefined);
       }
       return null;

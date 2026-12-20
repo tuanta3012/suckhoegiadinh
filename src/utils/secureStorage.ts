@@ -40,7 +40,13 @@ export async function removeAuthSecureItem(key: string): Promise<void> {
     localStorage.removeItem(key);
     return;
   }
-  await SecureStoragePlugin.remove({ key });
+  try {
+    await SecureStoragePlugin.remove({ key });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error || '');
+    if (/not found|does not exist|no value|missing key/i.test(message)) return;
+    console.warn(`[SecureStorage] Không thể xóa credential "${key}" từ vùng lưu trữ mã hóa.`, error);
+  }
 }
 
 export async function setSecureStorageItem(key: string, value: string): Promise<void> {

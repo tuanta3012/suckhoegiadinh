@@ -1586,6 +1586,60 @@ describe('resolveSingleFamilyManifestFile', () => {
       );
       expect(eventTypes).toContain('google-drive-auth-expired');
     });
+
+    it('marks non-auth Drive HTTP errors as isAuthError=false and skips request-error events on 412 conflicts', async () => {
+      const dispatched: Array<{ type: string; detail?: unknown }> = [];
+      vi.stubGlobal('window', {
+        dispatchEvent: (event: Event) => {
+          dispatched.push({
+            type: event.type,
+            detail: (event as CustomEvent).detail,
+          });
+          return true;
+        },
+      });
+      globalThis.fetch = vi.fn().mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: { message: 'The user does not have sufficient permissions for this file.' } }), { status: 403 }),
+      );
+
+      await expect(deleteDriveFile('acl-denied-doc')).rejects.toThrow('sufficient permissions');
+      const requestError = dispatched.find((item) => item.type === 'google-drive-request-error');
+      expect(requestError?.detail).toEqual({ status: 403, isAuthError: false });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(dispatched.some((item) => item.type === 'google-drive-auth-expired')).toBe(false);
+
+      dispatched.length = 0;
+      globalThis.fetch = vi.fn().mockResolvedValueOnce(new Response(null, { status: 412 }));
+      await expect(deleteDriveFile('conflict-doc')).rejects.toThrow();
+      expect(dispatched.some((item) => item.type === 'google-drive-request-error')).toBe(false);
+    });
+
+    it('emits google-drive-auth-expired when a 403 body indicates insufficient OAuth scopes', async () => {
+      const eventTypes: string[] = [];
+      vi.stubGlobal('window', {
+        dispatchEvent: (event: Event) => {
+          eventTypes.push(event.type);
+          return true;
+        },
+      });
+      globalThis.fetch = vi.fn().mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: {
+              status: 'PERMISSION_DENIED',
+              message: 'Request had insufficient authentication scopes.',
+              details: [{ reason: 'ACCESS_TOKEN_SCOPE_INSUFFICIENT' }],
+            },
+          }),
+          { status: 403 },
+        ),
+      );
+
+      await expect(deleteDriveFile('scope-missing-doc')).rejects.toThrow(/insufficient authentication scopes/i);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(eventTypes).toContain('google-drive-auth-expired');
+    });
   });
 
   describe('loadSharedAiResources & saveSharedAiResources', () => {

@@ -1674,7 +1674,11 @@ export function HealthDashboard({
   const syncOnResumeInFlightRef = useRef(false);
   const periodicSyncPollInFlightRef = useRef(false);
   const deferredRemoteSyncRef = useRef(false);
+  const lastAutoSyncAtRef = useRef(0);
+  const pendingLocalUploadCountRef = useRef(0);
+  const handleManualSyncRef = useRef<(options?: { autoCreate?: boolean; interactive?: boolean; background?: boolean }) => Promise<boolean>>(async () => false);
   const lastSyncedVersionDigestRef = useRef('');
+  const autoHealAttemptedKeysRef = useRef<Set<string>>(new Set());
   const isSummarizingRef = useRef(false);
   const isRefiningRef = useRef(false);
   const isLoadingRef = useRef(false);
@@ -1779,6 +1783,9 @@ export function HealthDashboard({
     }
     previousUserEmailRef.current = normalizedUserEmail;
     discoveryAttemptedRef.current = false;
+    lastSyncedVersionDigestRef.current = '';
+    lastAutoSyncAtRef.current = 0;
+    autoHealAttemptedKeysRef.current.clear();
     voiceControllerRef.current?.close();
     voiceControllerRef.current = null;
     setVoiceState('idle');
@@ -3480,11 +3487,38 @@ export function HealthDashboard({
       const snapshot = await fetchWorkspaceSyncVersionSnapshot(targetWorkspace);
       if (snapshot.digest) {
         lastSyncedVersionDigestRef.current = snapshot.digest;
+        lastAutoSyncAtRef.current = Date.now();
       }
     } catch (error) {
       console.warn('[Periodic Sync] Không thể cập nhật phiên bản Drive snapshot:', error);
     }
   }, []);
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const handleLocalProfileSaved = () => {
+      lastAutoSyncAtRef.current = Date.now();
+      if (timer !== null) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        const activeWorkspace = workspaceRef.current;
+        if (
+          !activeWorkspace ||
+          activeWorkspace.rootFolderId === 'local_offline_workspace' ||
+          !authIdentityRef.current.driveAuthorized ||
+          (typeof navigator !== 'undefined' && !navigator.onLine)
+        ) {
+          return;
+        }
+        void refreshSyncVersionDigest(activeWorkspace);
+      }, 1500);
+    };
+    window.addEventListener('health-drive-profile-saved', handleLocalProfileSaved);
+    return () => {
+      window.removeEventListener('health-drive-profile-saved', handleLocalProfileSaved);
+      if (timer !== null) clearTimeout(timer);
+    };
+  }, [refreshSyncVersionDigest]);
 
   const runManualOrphanRawReconcile = useCallback(async (
     targetWorkspace: HealthDriveWorkspace,
@@ -3571,7 +3605,7 @@ export function HealthDashboard({
   }, []);
 
   async function handleManualSync(
-    options: { autoCreate?: boolean; interactive?: boolean } = {},
+    options: { autoCreate?: boolean; interactive?: boolean; background?: boolean } = {},
   ): Promise<boolean> {
     if (isHeavyAiTaskRunning({ isSummarizing: isSummarizingRef.current, isRefining: isRefiningRef.current })) {
       if (options.interactive) {
@@ -3580,6 +3614,7 @@ export function HealthDashboard({
       return false;
     }
     if (!driveAuthorized) {
+      if (options.background) return false;
       showToast('Đang mở trang đăng nhập Google Drive để kích hoạt đồng bộ 2 chiều...', 'info');
       onConnectDrive();
       return false;
@@ -3719,7 +3754,32 @@ export function HealthDashboard({
         setIsSyncing(false);
       }
     }
-    setIsLoading(true);
+    const isBackgroundSync = Boolean(options.background && !options.interactive);
+    const hasPendingLocalChanges =
+      pendingLocalUploadCountRef.current > 0 ||
+      Object.values(profilesRef.current).some((profile) => profile.syncPending);
+    if (isBackgroundSync && !hasPendingLocalChanges && lastSyncedVersionDigestRef.current) {
+      try {
+        const snapshot = await fetchWorkspaceSyncVersionSnapshot(workspace);
+        if (snapshot.digest && snapshot.digest === lastSyncedVersionDigestRef.current) {
+          lastAutoSyncAtRef.current = Date.now();
+          return true;
+        }
+      } catch (error) {
+        if (isMissingWorkspaceError(error)) {
+          console.warn('[Sync] Lightweight background check detected missing workspace:', workspace.rootFolderId);
+        } else {
+          console.warn('[Sync] Background version check skipped:', error);
+          return false;
+        }
+      }
+    }
+    lastAutoSyncAtRef.current = Date.now();
+    if (isBackgroundSync) {
+      setIsSyncing(true);
+    } else {
+      setIsLoading(true);
+    }
     if (options.interactive) {
       showToast('Đang đồng bộ dữ liệu Google Drive & Google Calendar...', 'info');
     }
@@ -3729,15 +3789,17 @@ export function HealthDashboard({
       workspaceRef.current = synchronized;
       setWorkspace(synchronized);
       const loadedProfiles = await reloadProfiles(synchronized, { skipCalendarSync: true });
-      await runManualOrphanRawReconcile(synchronized, loadedProfiles);
+      if (!isBackgroundSync) {
+        await runManualOrphanRawReconcile(synchronized, loadedProfiles);
+      }
       const calendarOutcome = await triggerAutoCalendarSync(
         synchronized.family.members,
         profilesRef.current,
-        { force: true },
+        { force: !isBackgroundSync },
       );
 
       // Tự động đồng bộ quyền truy cập cho thành viên nếu là Admin
-      if (isWorkspaceAdmin) {
+      if (isWorkspaceAdmin && !isBackgroundSync) {
         void syncHealthWorkspaceMemberAssignments(synchronized).catch(err => {
           console.warn('[Sync] Tự động đồng bộ quyền Drive thất bại:', err);
         });
@@ -3790,7 +3852,7 @@ export function HealthDashboard({
           console.warn('[Sync] Không thể tự động tìm kho thay thế:', recoveryErr);
         }
       }
-      if (options.interactive || !(error instanceof Error && isDriveAuthExpiredNotice(error.message))) {
+      if (options.interactive || (!isBackgroundSync && !(error instanceof Error && isDriveAuthExpiredNotice(error.message)))) {
         showToast(
           error instanceof Error ? error.message : 'Lỗi khi đồng bộ dữ liệu với Drive.',
           'error',
@@ -3798,9 +3860,16 @@ export function HealthDashboard({
       }
       return false;
     } finally {
-      setIsLoading(false);
+      lastAutoSyncAtRef.current = Date.now();
+      if (isBackgroundSync) {
+        setIsSyncing(false);
+      } else {
+        setIsLoading(false);
+      }
     }
   }
+  handleManualSyncRef.current = handleManualSync;
+  pendingLocalUploadCountRef.current = pendingLocalUploadCount;
   useEffect(() => {
     if (
       !driveAuthorized ||
@@ -3808,24 +3877,35 @@ export function HealthDashboard({
       !workspace ||
       workspace.rootFolderId === 'local_offline_workspace'
     ) return;
+    const AUTO_RESUME_SYNC_COOLDOWN_MS = 2 * 60_000;
     let cancelled = false;
-    const syncWhenAvailable = async () => {
-      if (cancelled || syncOnResumeInFlightRef.current) return;
+    const syncWhenAvailable = async (forceCheck = false) => {
+      if (cancelled || syncOnResumeInFlightRef.current || periodicSyncPollInFlightRef.current) return;
+      const hasPendingLocalChanges =
+        pendingLocalUploadCountRef.current > 0 ||
+        Object.values(profilesRef.current).some((profile) => profile.syncPending);
+      if (
+        !forceCheck &&
+        !hasPendingLocalChanges &&
+        Date.now() - lastAutoSyncAtRef.current < AUTO_RESUME_SYNC_COOLDOWN_MS
+      ) {
+        return;
+      }
       if (
         !canRunBackgroundSyncTask({
-          isLoading: isLoading || isLoadingRef.current,
-          isSyncing: isSyncing || isSyncingRef.current,
-          isUploading: isUploading || isUploadingRef.current,
-          isSummarizing: isSummarizing || isSummarizingRef.current,
-          isRefining: isRefining || isRefiningRef.current,
+          isLoading: isLoadingRef.current,
+          isSyncing: isSyncingRef.current,
+          isUploading: isUploadingRef.current,
+          isSummarizing: isSummarizingRef.current,
+          isRefining: isRefiningRef.current,
           isQueueActive: queueStatusRef.current !== null || activeQueueRunIdRef.current !== null,
           isStagingQueue: queueStagingRef.current,
         })
       ) {
         if (
           isHeavyAiTaskRunning({
-            isSummarizing: isSummarizing || isSummarizingRef.current,
-            isRefining: isRefining || isRefiningRef.current,
+            isSummarizing: isSummarizingRef.current,
+            isRefining: isRefiningRef.current,
           })
         ) {
           deferredRemoteSyncRef.current = true;
@@ -3861,22 +3941,25 @@ export function HealthDashboard({
       }
       syncOnResumeInFlightRef.current = true;
       try {
-        await handleManualSync();
+        await handleManualSyncRef.current({ background: true });
       } finally {
         syncOnResumeInFlightRef.current = false;
       }
     };
     const onVisible = () => {
-      if (document.visibilityState === 'visible') void syncWhenAvailable();
+      if (document.visibilityState === 'visible') void syncWhenAvailable(false);
     };
-    window.addEventListener('online', onVisible);
+    const onOnline = () => {
+      void syncWhenAvailable(true);
+    };
+    window.addEventListener('online', onOnline);
     document.addEventListener('visibilitychange', onVisible);
     return () => {
       cancelled = true;
-      window.removeEventListener('online', onVisible);
+      window.removeEventListener('online', onOnline);
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [driveAuthorized, userEmail, workspace?.rootFolderId, isLoading, isSyncing, isUploading, isSummarizing, isRefining]);
+  }, [driveAuthorized, userEmail, workspace?.rootFolderId]);
 
   useEffect(() => {
     if (
@@ -3888,6 +3971,8 @@ export function HealthDashboard({
       return;
     }
 
+    const PERIODIC_POLL_INTERVAL_MS = 5 * 60_000;
+    const PERIODIC_POLL_MIN_IDLE_MS = 2 * 60_000;
     let cancelled = false;
     const pollForRemoteChanges = async () => {
       const currentWorkspace = workspaceRef.current;
@@ -3897,6 +3982,7 @@ export function HealthDashboard({
         currentWorkspace.rootFolderId === 'local_offline_workspace' ||
         periodicSyncPollInFlightRef.current ||
         syncOnResumeInFlightRef.current ||
+        Date.now() - lastAutoSyncAtRef.current < PERIODIC_POLL_MIN_IDLE_MS ||
         (typeof document !== 'undefined' && document.visibilityState !== 'visible') ||
         (typeof navigator !== 'undefined' && !navigator.onLine)
       ) {
@@ -3904,19 +3990,19 @@ export function HealthDashboard({
       }
       if (
         !canRunBackgroundSyncTask({
-          isLoading: isLoading || isLoadingRef.current,
-          isSyncing: isSyncing || isSyncingRef.current,
-          isUploading: isUploading || isUploadingRef.current,
-          isSummarizing: isSummarizing || isSummarizingRef.current,
-          isRefining: isRefining || isRefiningRef.current,
+          isLoading: isLoadingRef.current,
+          isSyncing: isSyncingRef.current,
+          isUploading: isUploadingRef.current,
+          isSummarizing: isSummarizingRef.current,
+          isRefining: isRefiningRef.current,
           isQueueActive: queueStatusRef.current !== null || activeQueueRunIdRef.current !== null,
           isStagingQueue: queueStagingRef.current,
         })
       ) {
         if (
           isHeavyAiTaskRunning({
-            isSummarizing: isSummarizing || isSummarizingRef.current,
-            isRefining: isRefining || isRefiningRef.current,
+            isSummarizing: isSummarizingRef.current,
+            isRefining: isRefiningRef.current,
           })
         ) {
           deferredRemoteSyncRef.current = true;
@@ -3996,7 +4082,7 @@ export function HealthDashboard({
         workspaceRef.current = synchronized;
         setWorkspace(synchronized);
         await reloadProfiles(synchronized);
-        lastSyncedVersionDigestRef.current = snapshot.digest;
+        lastAutoSyncAtRef.current = Date.now();
       } catch (error) {
         if (
           isMissingWorkspaceError(error) &&
@@ -4016,13 +4102,13 @@ export function HealthDashboard({
 
     const intervalId = window.setInterval(() => {
       void pollForRemoteChanges();
-    }, 30_000);
+    }, PERIODIC_POLL_INTERVAL_MS);
 
     return () => {
       cancelled = true;
       window.clearInterval(intervalId);
     };
-  }, [driveAuthorized, userEmail, workspace?.rootFolderId, isLoading, isSyncing, isUploading, isSummarizing, isRefining, markWorkspaceUnavailable]);
+  }, [driveAuthorized, userEmail, workspace?.rootFolderId, markWorkspaceUnavailable]);
 
   useEffect(() => {
     if (
@@ -4031,6 +4117,8 @@ export function HealthDashboard({
       !userEmail ||
       !workspace ||
       workspace.rootFolderId === 'local_offline_workspace' ||
+      syncOnResumeInFlightRef.current ||
+      periodicSyncPollInFlightRef.current ||
       (typeof navigator !== 'undefined' && !navigator.onLine)
     ) {
       return;
@@ -4054,7 +4142,7 @@ export function HealthDashboard({
         return;
       }
       if (!authIdentityRef.current.driveAuthorized) return;
-      await handleManualSync();
+      await handleManualSyncRef.current({ background: true });
     })();
   }, [driveAuthorized, userEmail, workspace?.rootFolderId, isLoading, isSyncing, isUploading, isSummarizing, isRefining, queueStatus]);
   async function handleFactoryReset(): Promise<boolean> {
@@ -4678,9 +4766,13 @@ export function HealthDashboard({
           }
           const healed = consolidateProfileWithTombstones(profile);
           let needsAutoHealSave = false;
+          let autoHealKey = '';
           if (healed.mergedCount > 0 || healed.absorbedEventIds.length > 0) {
             profile = healed.profile;
-            needsAutoHealSave = true;
+            autoHealKey = `${member.profileFileId}:${profile.timeline.length}:${[...healed.absorbedEventIds].sort().join(',')}`;
+            if (!autoHealAttemptedKeysRef.current.has(autoHealKey)) {
+              needsAutoHealSave = true;
+            }
           }
           if (pendingSyncError && memberPendingSaves.length > 0) {
             profile.syncPending = true;
@@ -4689,7 +4781,7 @@ export function HealthDashboard({
             member.id,
             profile,
             pendingSyncError && profile.syncPending ? pendingSyncError : null,
-            needsAutoHealSave,
+            needsAutoHealSave ? autoHealKey : null,
           ] as const;
         } catch (error) {
           const cachedProfile = profilesRef.current[member.id];
@@ -4698,16 +4790,22 @@ export function HealthDashboard({
             ? cachedProfile
             : queuedProfile;
           if (localProfile) {
-            localProfile = { ...localProfile, member, syncPending: true };
+            const hasUnsyncedLocalWrite = Boolean(
+              (cachedProfile?.member.profileFileId === member.profileFileId && cachedProfile.syncPending) ||
+              memberPendingSaves.length > 0,
+            );
+            localProfile = { ...localProfile, member, syncPending: hasUnsyncedLocalWrite };
           }
           return [
             member.id,
             localProfile || null,
             [
               error instanceof Error ? error.message : 'Không tải được hồ sơ.',
-              ...(localProfile ? [pendingSyncError || 'Đang hiển thị bản cục bộ; thay đổi chưa được xác nhận trên Drive.'] : []),
+              ...(localProfile?.syncPending
+                ? [pendingSyncError || 'Đang hiển thị bản cục bộ; thay đổi chưa được xác nhận trên Drive.']
+                : []),
             ].filter(Boolean).join(' '),
-            false,
+            null,
           ] as const;
         }
       })
@@ -4720,14 +4818,14 @@ export function HealthDashboard({
     }
     const nextProfiles: Record<string, HealthProfile> = {};
     const nextErrors: Record<string, string> = {};
-    const profilesToAutoHealPersist: Array<{ member: FamilyMember; profile: HealthProfile }> = [];
-    for (const [memberId, profile, error, needsAutoHealSave] of entries) {
+    const profilesToAutoHealPersist: Array<{ member: FamilyMember; profile: HealthProfile; autoHealKey: string }> = [];
+    for (const [memberId, profile, error, autoHealKey] of entries) {
       if (profile) {
         nextProfiles[memberId] = profile;
-        if (needsAutoHealSave) {
+        if (autoHealKey) {
           const targetMember = activeWorkspace.family.members.find((m) => m.id === memberId);
           if (targetMember) {
-            profilesToAutoHealPersist.push({ member: targetMember, profile });
+            profilesToAutoHealPersist.push({ member: targetMember, profile, autoHealKey });
           }
         }
       }
@@ -4765,10 +4863,11 @@ export function HealthDashboard({
         { memberId },
       );
     }
-    for (const { member, profile } of profilesToAutoHealPersist) {
+    const autoHealPromises = profilesToAutoHealPersist.map(({ member, profile, autoHealKey }) => {
+      autoHealAttemptedKeysRef.current.add(autoHealKey);
       const expectedEmail = authIdentity.userEmail;
       const expectedWorkspaceId = activeWorkspace.rootFolderId;
-      void saveHealthProfile(member.profileFileId, profile)
+      return saveHealthProfile(member.profileFileId, profile)
         .then((saved) => {
           if (
             authIdentityRef.current.userEmail !== expectedEmail ||
@@ -4780,9 +4879,10 @@ export function HealthDashboard({
           setProfiles((previous) => ({ ...previous, [member.id]: saved }));
         })
         .catch((err) => {
+          autoHealAttemptedKeysRef.current.delete(autoHealKey);
           console.warn('[Auto-heal consolidation] Không thể lưu hồ sơ đã hợp nhất:', member.id, err);
         });
-    }
+    });
     const activeRealMembers = excludeOcrBufferMembers(activeWorkspace.family.members);
     const preferredMemberId =
       findMemberForEmail(activeRealMembers, authIdentityRef.current.userEmail)?.id ||
@@ -4793,7 +4893,16 @@ export function HealthDashboard({
         ? current
         : preferredMemberId
     );
-    void refreshSyncVersionDigest(activeWorkspace);
+    lastAutoSyncAtRef.current = Date.now();
+    if (autoHealPromises.length > 0) {
+      void Promise.allSettled(autoHealPromises).then(() => {
+        if (workspaceRef.current?.rootFolderId === activeWorkspace.rootFolderId) {
+          void refreshSyncVersionDigest(activeWorkspace);
+        }
+      });
+    } else {
+      void refreshSyncVersionDigest(activeWorkspace);
+    }
     if (!options.skipCalendarSync) {
       void triggerAutoCalendarSync(activeWorkspace.family.members, nextProfiles);
     }
@@ -5168,12 +5277,12 @@ export function HealthDashboard({
       !userEmail ||
       !hasRemoteWorkspace ||
       !canRunBackgroundSyncTask({
-        isLoading,
-        isSyncing,
-        isUploading,
-        isSummarizing,
-        isRefining,
-        isQueueActive: queueStatus !== null || activeQueueRunIdRef.current !== null,
+        isLoading: isLoadingRef.current,
+        isSyncing: isSyncingRef.current,
+        isUploading: isUploadingRef.current,
+        isSummarizing: isSummarizingRef.current,
+        isRefining: isRefiningRef.current,
+        isQueueActive: queueStatusRef.current !== null || activeQueueRunIdRef.current !== null,
         isStagingQueue: queueStagingRef.current,
       }) ||
       (typeof navigator !== 'undefined' && !navigator.onLine)
@@ -5181,10 +5290,23 @@ export function HealthDashboard({
       return;
     }
     const timer = window.setTimeout(() => {
+      if (
+        !canRunBackgroundSyncTask({
+          isLoading: isLoadingRef.current,
+          isSyncing: isSyncingRef.current,
+          isUploading: isUploadingRef.current,
+          isSummarizing: isSummarizingRef.current,
+          isRefining: isRefiningRef.current,
+          isQueueActive: queueStatusRef.current !== null || activeQueueRunIdRef.current !== null,
+          isStagingQueue: queueStagingRef.current,
+        })
+      ) {
+        return;
+      }
       void triggerAutoCalendarSync(members, profiles);
     }, 800);
     return () => window.clearTimeout(timer);
-  }, [driveAuthorized, userEmail, hasRemoteWorkspace, isLoading, isSyncing, isUploading, isSummarizing, isRefining, queueStatus, members, profiles, triggerAutoCalendarSync]);
+  }, [driveAuthorized, userEmail, hasRemoteWorkspace, members, profiles, triggerAutoCalendarSync]);
 
   const syncStatus = useMemo(
     () =>
@@ -7460,7 +7582,8 @@ export function HealthDashboard({
       workspace.rootFolderId === 'local_offline_workspace'
     ) return;
     let cancelled = false;
-    const drainPendingUploads = async () => {
+    const drainPendingUploads = async (onlyIfKnownPending = false) => {
+      if (onlyIfKnownPending && pendingLocalUploadCountRef.current === 0) return;
       if (
         cancelled ||
         pendingUploadDrainInFlightRef.current ||
@@ -7469,11 +7592,11 @@ export function HealthDashboard({
         sourceQueueRef.current.length > 0 ||
         processingPendingUploadIdsRef.current.size > 0 ||
         !canRunBackgroundSyncTask({
-          isLoading: isLoading || isLoadingRef.current,
-          isSyncing: isSyncing || isSyncingRef.current,
-          isUploading: isUploading || isUploadingRef.current,
-          isSummarizing: isSummarizing || isSummarizingRef.current,
-          isRefining: isRefining || isRefiningRef.current,
+          isLoading: isLoadingRef.current,
+          isSyncing: isSyncingRef.current,
+          isUploading: isUploadingRef.current,
+          isSummarizing: isSummarizingRef.current,
+          isRefining: isRefiningRef.current,
           isQueueActive: queueStatusRef.current !== null || activeQueueRunIdRef.current !== null,
           isStagingQueue: queueStagingRef.current,
           hasPendingIdentityResolution: Boolean(identityResolutionDraftRef.current),
@@ -7574,11 +7697,11 @@ export function HealthDashboard({
         pendingUploadDrainInFlightRef.current = false;
       }
     };
-    const onOnline = () => void drainPendingUploads();
+    const onOnline = () => void drainPendingUploads(false);
     const onVisible = () => {
-      if (document.visibilityState === 'visible') void drainPendingUploads();
+      if (document.visibilityState === 'visible') void drainPendingUploads(true);
     };
-    void drainPendingUploads();
+    void drainPendingUploads(false);
     window.addEventListener('online', onOnline);
     document.addEventListener('visibilitychange', onVisible);
     return () => {
@@ -7589,13 +7712,7 @@ export function HealthDashboard({
   }, [
     driveAuthorized,
     identityResolutionDraft,
-    isLoading,
-    isSyncing,
-    isUploading,
-    isSummarizing,
-    isRefining,
-    uploadQueue.length,
-    sourceQueue.length,
+    pendingLocalUploadCount,
     userEmail,
     workspace?.rootFolderId,
     showToast,
@@ -11559,10 +11676,10 @@ export function HealthDashboard({
             role="status"
             className="mb-4 rounded-2xl border border-amber-300 bg-amber-50 p-3 text-amber-950"
           >
-            <div className="flex flex-wrap items-center justify-between gap-2.5">
-              <div className="flex min-w-0 flex-1 items-start gap-2.5">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex min-w-0 items-start gap-2.5 sm:flex-1">
                 <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
-                <div className="min-w-0">
+                <div className="min-w-0 flex-1">
                   <p className="text-xs sm:text-sm font-extrabold text-amber-950">
                     Phiên Google Drive đã hết hạn
                   </p>
@@ -11574,9 +11691,9 @@ export function HealthDashboard({
               <button
                 type="button"
                 onClick={onConnectDrive}
-                className="inline-flex min-h-9 items-center gap-1.5 rounded-xl bg-amber-600 px-3 py-1.5 text-xs font-bold text-white transition-colors hover:bg-amber-700 active:scale-[0.98]"
+                className="inline-flex min-h-10 w-full shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-amber-600 px-3.5 py-2 text-xs font-bold text-white transition-colors hover:bg-amber-700 active:scale-[0.98] sm:min-h-9 sm:w-auto sm:py-1.5"
               >
-                <LogIn className="h-3.5 w-3.5" />
+                <LogIn className="h-3.5 w-3.5 shrink-0" />
                 <span>Cấp lại quyền Drive</span>
               </button>
             </div>

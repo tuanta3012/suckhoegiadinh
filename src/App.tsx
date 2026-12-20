@@ -78,6 +78,7 @@ export default function App() {
         console.warn('Phiên Google Drive:', error);
       });
     const handleDriveExpired = () => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
       void clearAccessToken();
       setDriveAuthorized(false);
       setDriveRequestFailed(true);
@@ -89,7 +90,12 @@ export default function App() {
       setDriveAuthorized(authorized);
       if (authorized) setDriveRequestFailed(false);
     };
-    const handleDriveRequestError = () => setDriveRequestFailed(true);
+    const handleDriveRequestError = (event: Event) => {
+      const detail = (event as CustomEvent<{ status?: number; isAuthError?: boolean }>).detail;
+      if (detail?.isAuthError) {
+        setDriveRequestFailed(true);
+      }
+    };
     const handleDriveRequestSucceeded = () => setDriveRequestFailed(false);
     window.addEventListener('google-drive-auth-expired', handleDriveExpired);
     window.addEventListener('google-drive-token-changed', handleDriveTokenChanged);
@@ -104,8 +110,6 @@ export default function App() {
         void trySilentRefresh().then((token) => {
           setDriveAuthorized(Boolean(token) || isGoogleTokenValid());
         });
-      } else {
-        setDriveAuthorized(false);
       }
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);

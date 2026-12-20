@@ -285,19 +285,57 @@ function isRetryableDriveHttpStatus(status: number, method?: string): boolean {
   return upperMethod === 'GET' || upperMethod === 'HEAD' || upperMethod === 'PATCH';
 }
 
-function reportDriveHttpError(response: Response, ignoredErrorStatuses: number[] = []): void {
+function isOAuthScopeOrTokenErrorBody(body: unknown): boolean {
+  if (!body || typeof body !== 'object') return false;
+  const errorObj = (body as { error?: { status?: string; message?: string; errors?: Array<{ reason?: string }>; details?: Array<{ reason?: string }> } }).error;
+  if (!errorObj) return false;
+  if (errorObj.status === 'UNAUTHENTICATED') return true;
+  const reasons = [
+    ...(Array.isArray(errorObj.errors) ? errorObj.errors.map((entry) => entry?.reason || '') : []),
+    ...(Array.isArray(errorObj.details) ? errorObj.details.map((entry) => entry?.reason || '') : []),
+  ];
+  if (reasons.some((reason) => /^(?:authError|invalidCredentials|ACCESS_TOKEN_SCOPE_INSUFFICIENT)$/i.test(reason))) {
+    return true;
+  }
+  const message = typeof errorObj.message === 'string' ? errorObj.message : '';
+  return /insufficient authentication scopes|invalid credentials|invalid oauth|request had invalid authentication/i.test(message);
+}
+
+function reportDriveHttpError(
+  response: Response,
+  ignoredErrorStatuses: number[] = [],
+  method?: string,
+): void {
   if (typeof window === 'undefined') return;
   if (response.ok) {
     lastAuthExpiredEventAt = 0;
     window.dispatchEvent(new CustomEvent('google-drive-request-succeeded'));
     return;
   }
-  if (response.status === 401 || ignoredErrorStatuses.includes(response.status)) return;
+  if (
+    response.status === 401 ||
+    response.status === 412 ||
+    isRetryableDriveHttpStatus(response.status, method) ||
+    ignoredErrorStatuses.includes(response.status)
+  ) {
+    return;
+  }
   window.dispatchEvent(
     new CustomEvent('google-drive-request-error', {
-      detail: { status: response.status },
+      detail: { status: response.status, isAuthError: false },
     }),
   );
+  if (response.status === 403 && typeof response.clone === 'function') {
+    void response
+      .clone()
+      .json()
+      .then((body: unknown) => {
+        if (isOAuthScopeOrTokenErrorBody(body)) {
+          dispatchDriveAuthExpiredEvent();
+        }
+      })
+      .catch(() => undefined);
+  }
 }
 
 async function performDriveFetch(
@@ -312,7 +350,7 @@ async function performDriveFetch(
     (init.body === undefined || typeof init.body === 'string');
   if (!canUseNativeHttp) {
     const response = await fetch(url, { ...init, headers });
-    reportDriveHttpError(response, ignoredErrorStatuses);
+    reportDriveHttpError(response, ignoredErrorStatuses, init.method);
     return response;
   }
 
@@ -333,7 +371,7 @@ async function performDriveFetch(
     status: nativeResponse.status,
     headers: nativeResponse.headers,
   });
-  reportDriveHttpError(response, ignoredErrorStatuses);
+  reportDriveHttpError(response, ignoredErrorStatuses, init.method);
   return response;
 }
 
@@ -347,7 +385,9 @@ async function authenticatedDriveFetch(
   try {
     token = await getValidGoogleAccessToken();
   } catch (error) {
-    dispatchDriveAuthExpiredEvent();
+    if (typeof navigator === 'undefined' || navigator.onLine) {
+      dispatchDriveAuthExpiredEvent();
+    }
     throw error;
   }
   const headers = new Headers(init.headers);
@@ -421,13 +461,6 @@ async function driveRequest<T>(
   nativeJsonResponse = false,
 ): Promise<T> {
   const response = await authenticatedDriveFetch(url, init, nativeJsonResponse);
-  if (!response.ok && typeof window !== 'undefined') {
-    window.dispatchEvent(
-      new CustomEvent('google-drive-request-error', {
-        detail: { status: response.status },
-      }),
-    );
-  }
   if (response.status === 412) {
     throw new DriveConflictError('Hồ sơ vừa được thay đổi trên một thiết bị khác.');
   }
@@ -1922,6 +1955,11 @@ export async function saveHealthProfile(fileId: string, profile: HealthProfile):
         }
       }
     }
+    if (typeof window !== 'undefined' && typeof CustomEvent !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('health-drive-profile-saved', { detail: { fileId } }),
+      );
+    }
     return { ...saved, syncPending: false };
   } catch (error) {
     if (
@@ -1959,10 +1997,15 @@ export async function flushPendingHealthProfileSaves(
         `Không tìm thấy thành viên đích cho thay đổi hồ sơ đang chờ (${operation.profile.member.name}); dữ liệu cục bộ được giữ nguyên.`,
       );
     }
-    await saveHealthProfile(member.profileFileId, {
+    const saved = await saveHealthProfile(member.profileFileId, {
       ...operation.profile,
       member,
     });
+    if (saved.syncPending) {
+      throw new Error(
+        `Chưa thể đồng bộ thay đổi hồ sơ đang chờ cho ${member.name}; dữ liệu cục bộ được giữ nguyên để thử lại.`,
+      );
+    }
     if (member.profileFileId !== operation.profileFileId) {
       await localSyncOutbox.complete(accountEmail, operation.id);
     }

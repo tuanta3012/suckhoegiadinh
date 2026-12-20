@@ -126,4 +126,20 @@ describe('googleDriveService token lifecycle', () => {
     expect(getGoogleAccessToken()).toBeNull();
     expect(sessionStorage.getItem('health_google_drive_access_token')).toBeNull();
   });
+
+  it('preserves a still-unexpired token when proactive trySilentRefresh(true) fails without a rejectedToken', async () => {
+    sessionStorage.setItem('health_google_drive_access_token', 'still-valid-token');
+    sessionStorage.setItem(
+      'health_google_drive_access_token_expiry',
+      String(Date.now() + 30 * 60_000),
+    );
+
+    const restored = await restoreGoogleAuthSession();
+    expect(restored).toBe(true);
+
+    const refreshed = await trySilentRefresh(true);
+    expect(refreshed).toBeNull();
+    expect(isGoogleTokenValid()).toBe(true);
+    expect(getGoogleAccessToken()).toBe('still-valid-token');
+  });
 });
