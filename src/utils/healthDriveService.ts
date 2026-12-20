@@ -31,10 +31,17 @@ import { localSyncOutbox, supportsDurableOfflineQueue } from './localSyncOutbox'
 import {
   getLocalSavedGeminiKeys,
   getPreferredAnalysisModel,
+  getPreferredSummaryModel,
   saveLocalGeminiKeys,
   setPreferredAnalysisModel,
+  setPreferredSummaryModel,
 } from './geminiSharedResources';
-import { normalizeAnalysisModelId, type AnalysisModelId } from './geminiModels';
+import {
+  normalizeAnalysisModelId,
+  normalizeSummaryModelId,
+  type AnalysisModelId,
+  type SummaryModelId,
+} from './geminiModels';
 import { makeUniqueFileName } from './documentFileName';
 
 const DRIVE_API = 'https://www.googleapis.com/drive/v3';
@@ -56,6 +63,7 @@ const memberMaterializationFlights = new Map<
 export interface SharedAiResources {
   keys: string[];
   analysisModel?: AnalysisModelId;
+  summaryModel?: SummaryModelId;
 }
 
 async function deleteDriveFilesBatch(fileIds: string[], concurrency = 5): Promise<void> {
@@ -2113,6 +2121,7 @@ export async function loadSharedAiResources(folderId?: string | null): Promise<S
     return {
       keys: await getLocalSavedGeminiKeys(),
       analysisModel: getPreferredAnalysisModel(),
+      summaryModel: getPreferredSummaryModel(),
     };
   }
   try {
@@ -2120,16 +2129,17 @@ export async function loadSharedAiResources(folderId?: string | null): Promise<S
     if (files.length === 0) {
       // Nếu chưa có file trên Drive nhưng local đã có key lưu tạm, tự động tải lên Drive
       const localKeys = await getLocalSavedGeminiKeys();
-      const localModel = getPreferredAnalysisModel();
+      const localAnalysisModel = getPreferredAnalysisModel();
+      const localSummaryModel = getPreferredSummaryModel();
       if (localKeys.length > 0) {
         try {
-          await saveSharedAiResources(folderId, localKeys, localModel);
+          await saveSharedAiResources(folderId, localKeys, localAnalysisModel, localSummaryModel);
         } catch (syncErr) {
           console.warn('[AI Resources] Không thể tự động đồng bộ key tạm lên Drive:', syncErr);
         }
-        return { keys: localKeys, analysisModel: localModel };
+        return { keys: localKeys, analysisModel: localAnalysisModel, summaryModel: localSummaryModel };
       }
-      return { keys: [], analysisModel: localModel };
+      return { keys: [], analysisModel: localAnalysisModel, summaryModel: localSummaryModel };
     }
     if (files.length > 1) {
       throw new Error('Có nhiều file ai-resources.json trong folder. Hãy nhờ quản trị viên giữ lại một file.');
@@ -2155,20 +2165,32 @@ export async function loadSharedAiResources(folderId?: string | null): Promise<S
       'analysisModel' in parsed
         ? normalizeAnalysisModelId(parsed.analysisModel)
         : undefined;
+    const driveSummaryModel =
+      'summaryModel' in parsed
+        ? normalizeSummaryModelId(parsed.summaryModel)
+        : undefined;
     // Lưu vào local cache để dùng khi offline
     await saveLocalGeminiKeys(driveKeys);
     if (driveAnalysisModel) {
       setPreferredAnalysisModel(driveAnalysisModel);
     }
+    if (driveSummaryModel) {
+      setPreferredSummaryModel(driveSummaryModel);
+    }
     return {
       keys: driveKeys,
       analysisModel: driveAnalysisModel || getPreferredAnalysisModel(),
+      summaryModel: driveSummaryModel || getPreferredSummaryModel(),
     };
   } catch (error) {
     // Nếu có lỗi mạng hoặc chưa truy cập được Drive, fallback sang key lưu tạm ở local
     const localKeys = await getLocalSavedGeminiKeys();
     if (localKeys.length > 0) {
-      return { keys: localKeys, analysisModel: getPreferredAnalysisModel() };
+      return {
+        keys: localKeys,
+        analysisModel: getPreferredAnalysisModel(),
+        summaryModel: getPreferredSummaryModel(),
+      };
     }
     throw error;
   }
@@ -2178,12 +2200,15 @@ export async function saveSharedAiResources(
   folderId: string | null | undefined,
   keys: string[],
   analysisModel?: AnalysisModelId,
+  summaryModel?: SummaryModelId,
 ): Promise<void> {
   const cleanKeys = Array.from(new Set(keys.map((k) => k.trim()).filter(Boolean)));
-  const resolvedModel = normalizeAnalysisModelId(analysisModel) || getPreferredAnalysisModel();
+  const resolvedAnalysisModel = normalizeAnalysisModelId(analysisModel) || getPreferredAnalysisModel();
+  const resolvedSummaryModel = normalizeSummaryModelId(summaryModel) || getPreferredSummaryModel();
   // Luôn luôn lưu vào local cache trước
   await saveLocalGeminiKeys(cleanKeys);
-  setPreferredAnalysisModel(resolvedModel);
+  setPreferredAnalysisModel(resolvedAnalysisModel);
+  setPreferredSummaryModel(resolvedSummaryModel);
 
   if (!folderId || folderId === 'local_offline_workspace') {
     return;
@@ -2194,9 +2219,10 @@ export async function saveSharedAiResources(
     [
       JSON.stringify(
         {
-          schemaVersion: 1,
+          schemaVersion: 2,
           keys: cleanKeys,
-          analysisModel: resolvedModel,
+          analysisModel: resolvedAnalysisModel,
+          summaryModel: resolvedSummaryModel,
           updatedAt: new Date().toISOString(),
         },
         null,

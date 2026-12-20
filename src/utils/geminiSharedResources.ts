@@ -12,11 +12,30 @@ import {
 } from './secureStorage';
 import {
   DEFAULT_ANALYSIS_MODEL,
+  DEFAULT_SUMMARY_MODEL,
   normalizeAnalysisModelId,
+  normalizeSummaryModelId,
   type AnalysisModelId,
+  type SummaryModelId,
 } from './geminiModels';
 
 const LOCAL_AI_KEYS_STORAGE_KEY = 'health_local_ai_resources_keys_v1';
+const DEFAULT_KEY_TEST_CONCURRENCY = 4;
+
+export interface GeminiKeyTestBatchResult {
+  failures: string[];
+  quotaExhaustedCount: number;
+  validCount: number;
+  durationMs: number;
+  results: Array<{
+    keyLabel: string;
+    valid: boolean;
+    workingModel?: string;
+    quotaExhausted?: boolean;
+    durationMs: number;
+    errorMessage?: string;
+  }>;
+}
 
 export function parseGeminiKeyInput(input: string): string[] {
   return Array.from(new Set(input.split(/[,\r\n]+/).map((key) => key.trim()).filter(Boolean)));
@@ -209,7 +228,85 @@ export async function testGeminiApiKey(key: string): Promise<{ valid: boolean; w
   }
 }
 
+export async function testGeminiApiKeysBatch(
+  keys: string[],
+  concurrency = DEFAULT_KEY_TEST_CONCURRENCY,
+): Promise<GeminiKeyTestBatchResult> {
+  const startedAt = Date.now();
+  const cleanKeys = parseGeminiKeyInput(keys.join(','));
+  const workerCount = Math.max(1, Math.min(concurrency, cleanKeys.length || 1));
+  const results = new Array<GeminiKeyTestBatchResult['results'][number]>(cleanKeys.length);
+
+  digitizationLogger.log('info', 'ai_resources_key_test_start', `Bắt đầu kiểm tra song song ${cleanKeys.length} Gemini API key.`, {
+    totalKeys: cleanKeys.length,
+    concurrency: workerCount,
+  });
+
+  let nextIndex = 0;
+  const runWorker = async () => {
+    while (true) {
+      const currentIndex = nextIndex;
+      nextIndex += 1;
+      if (currentIndex >= cleanKeys.length) return;
+      const key = cleanKeys[currentIndex];
+      const keyLabel = `Key ${currentIndex + 1}`;
+      const keyStart = Date.now();
+      try {
+        const testResult = await testGeminiApiKey(key);
+        results[currentIndex] = {
+          keyLabel,
+          valid: testResult.valid,
+          workingModel: testResult.workingModel,
+          quotaExhausted: Boolean(testResult.quotaExhausted),
+          durationMs: Date.now() - keyStart,
+        };
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : 'Lỗi không xác định.';
+        results[currentIndex] = {
+          keyLabel,
+          valid: false,
+          durationMs: Date.now() - keyStart,
+          errorMessage: reason,
+        };
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+
+  const failures = results
+    .filter((item) => !item.valid)
+    .map((item) => `${item.keyLabel}: ${item.errorMessage || 'Lỗi không xác định.'}`);
+  const quotaExhaustedCount = results.filter((item) => item.valid && item.quotaExhausted).length;
+  const validCount = results.filter((item) => item.valid).length;
+  const durationMs = Date.now() - startedAt;
+
+  digitizationLogger.log(
+    failures.length > 0 ? 'warn' : 'info',
+    'ai_resources_key_test_complete',
+    `Kiểm tra ${cleanKeys.length} API key hoàn tất trong ${durationMs}ms (hợp lệ: ${validCount}, hết quota test: ${quotaExhaustedCount}, lỗi: ${failures.length}).`,
+    {
+      totalKeys: cleanKeys.length,
+      validCount,
+      quotaExhaustedCount,
+      failedCount: failures.length,
+      concurrency: workerCount,
+      results,
+    },
+    durationMs,
+  );
+
+  return {
+    failures,
+    quotaExhaustedCount,
+    validCount,
+    durationMs,
+    results,
+  };
+}
+
 const LOCAL_ANALYSIS_MODEL_STORAGE_KEY = 'health_preferred_analysis_model_v1';
+const LOCAL_SUMMARY_MODEL_STORAGE_KEY = 'health_preferred_summary_model_v1';
 
 export function getPreferredAnalysisModel(): AnalysisModelId {
   if (typeof localStorage === 'undefined') return DEFAULT_ANALYSIS_MODEL;
@@ -222,5 +319,19 @@ export function setPreferredAnalysisModel(model: string): void {
   localStorage.setItem(
     LOCAL_ANALYSIS_MODEL_STORAGE_KEY,
     normalizeAnalysisModelId(model) ?? DEFAULT_ANALYSIS_MODEL,
+  );
+}
+
+export function getPreferredSummaryModel(): SummaryModelId {
+  if (typeof localStorage === 'undefined') return DEFAULT_SUMMARY_MODEL;
+  const saved = localStorage.getItem(LOCAL_SUMMARY_MODEL_STORAGE_KEY);
+  return normalizeSummaryModelId(saved) ?? DEFAULT_SUMMARY_MODEL;
+}
+
+export function setPreferredSummaryModel(model: string): void {
+  if (typeof localStorage === 'undefined') return;
+  localStorage.setItem(
+    LOCAL_SUMMARY_MODEL_STORAGE_KEY,
+    normalizeSummaryModelId(model) ?? DEFAULT_SUMMARY_MODEL,
   );
 }

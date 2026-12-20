@@ -6,19 +6,23 @@ import {
 } from '../utils/healthDriveService';
 import {
   getPreferredAnalysisModel,
+  getPreferredSummaryModel,
   parseGeminiKeyInput,
   resetServerGeminiScheduler,
   setPreferredAnalysisModel,
+  setPreferredSummaryModel,
   setSharedGeminiKeys,
-  testGeminiApiKey,
+  testGeminiApiKeysBatch,
 } from '../utils/geminiSharedResources';
 import { BackPriority, useBackHandler } from '../utils/backNavigation';
 import { digitizationLogger } from '../utils/digitizationLogger';
 import {
   ANALYSIS_MODEL_OPTIONS,
-  getPairedSummaryModel,
   isSupportedAnalysisModel,
+  isSupportedSummaryModel,
+  SUMMARY_MODEL_OPTIONS,
   type AnalysisModelId,
+  type SummaryModelId,
 } from '../utils/geminiModels';
 import { CustomSelect, type SelectOption } from './CustomSelect';
 
@@ -32,6 +36,7 @@ interface AiResourcesModalProps {
 export function AiResourcesModal({ isOpen, folderId, isAdmin, onClose }: AiResourcesModalProps) {
   const [keys, setKeys] = useState<string[]>([]);
   const [input, setInput] = useState('');
+  const [summaryModel, setSummaryModel] = useState<SummaryModelId>(getPreferredSummaryModel);
   const [analysisModel, setAnalysisModel] = useState<AnalysisModelId>(getPreferredAnalysisModel);
   const [isLoading, setIsLoading] = useState(false);
   const [isTesting, setIsTesting] = useState(false);
@@ -48,13 +53,19 @@ export function AiResourcesModal({ isOpen, folderId, isAdmin, onClose }: AiResou
     setMessage('');
     setError('');
     void loadSharedAiResources(folderId)
-      .then(async ({ keys: loadedKeys, analysisModel: loadedModel }) => {
+      .then(async ({ keys: loadedKeys, analysisModel: loadedAnalysisModel, summaryModel: loadedSummaryModel }) => {
         if (!active) return;
         setKeys(loadedKeys);
         await setSharedGeminiKeys(loadedKeys);
-        if (loadedModel && isSupportedAnalysisModel(loadedModel)) {
-          setAnalysisModel(loadedModel);
-          setPreferredAnalysisModel(loadedModel);
+        if (loadedSummaryModel && isSupportedSummaryModel(loadedSummaryModel)) {
+          setSummaryModel(loadedSummaryModel);
+          setPreferredSummaryModel(loadedSummaryModel);
+        } else {
+          setSummaryModel(getPreferredSummaryModel());
+        }
+        if (loadedAnalysisModel && isSupportedAnalysisModel(loadedAnalysisModel)) {
+          setAnalysisModel(loadedAnalysisModel);
+          setPreferredAnalysisModel(loadedAnalysisModel);
         } else {
           setAnalysisModel(getPreferredAnalysisModel());
         }
@@ -96,34 +107,32 @@ export function AiResourcesModal({ isOpen, folderId, isAdmin, onClose }: AiResou
       return;
     }
 
+    const saveStartedAt = Date.now();
     setIsTesting(true);
     setError('');
     setMessage('');
     try {
-      const failures: string[] = [];
-      let quotaExhaustedCount = 0;
-      for (let index = 0; index < parsedKeys.length; index += 1) {
-        try {
-          const testResult = await testGeminiApiKey(parsedKeys[index]);
-          if (testResult.quotaExhausted) {
-            quotaExhaustedCount += 1;
-          }
-        } catch (testError) {
-          const reason = testError instanceof Error ? testError.message : 'Lỗi không xác định.';
-          failures.push(`Key ${index + 1}: ${reason}`);
-        }
-      }
-      if (failures.length > 0) {
-        setError(`Kiểm tra thất bại (${failures.length}/${parsedKeys.length}). ${failures.join(' ')}`);
+      const batchResult = await testGeminiApiKeysBatch(parsedKeys);
+      if (batchResult.failures.length > 0) {
+        setError(`Kiểm tra thất bại (${batchResult.failures.length}/${parsedKeys.length}). ${batchResult.failures.join(' ')}`);
         return;
       }
-      await saveSharedAiResources(folderId, parsedKeys, analysisModel);
+      await saveSharedAiResources(folderId, parsedKeys, analysisModel, summaryModel);
       void resetServerGeminiScheduler();
       await setSharedGeminiKeys(parsedKeys);
       setKeys(parsedKeys);
       setInput(parsedKeys.join('\n'));
-      const quotaWarning = quotaExhaustedCount > 0
-        ? ` (Cảnh báo: ${quotaExhaustedCount}/${parsedKeys.length} key đang hết hạn mức 429 trên model gemini-3.5-flash-lite; hãy kiểm tra plan/billing trên Google AI Studio nếu tác vụ AI báo lỗi quota.)`
+      digitizationLogger.log('info', 'ai_resources_saved', 'Đã lưu cấu hình Tài nguyên AI.', {
+        keyCount: parsedKeys.length,
+        quotaExhaustedCount: batchResult.quotaExhaustedCount,
+        summaryModel,
+        analysisModel,
+        storageMode: isLocalWorkspace ? 'local' : 'drive',
+        testDurationMs: batchResult.durationMs,
+        totalDurationMs: Date.now() - saveStartedAt,
+      }, Date.now() - saveStartedAt);
+      const quotaWarning = batchResult.quotaExhaustedCount > 0
+        ? ` (Cảnh báo: ${batchResult.quotaExhaustedCount}/${parsedKeys.length} key đang hết hạn mức 429 trên model gemini-3.5-flash-lite; hãy kiểm tra plan/billing trên Google AI Studio nếu tác vụ AI báo lỗi quota.)`
         : '';
       if (isLocalWorkspace) {
         setMessage(`Đã lưu ${parsedKeys.length} key trên máy.${quotaWarning}`);
@@ -190,32 +199,59 @@ export function AiResourcesModal({ isOpen, folderId, isAdmin, onClose }: AiResou
                 placeholder="Dán API key..."
                 className="w-full resize-y rounded-xl border border-slate-200 px-3 py-2.5 font-mono text-xs text-slate-800 outline-none focus:border-teal-500 focus:ring-2 focus:ring-teal-100"
               />
-              <div className="space-y-1.5 pt-1">
-                <label id="analysis-model-label" htmlFor="analysis-model-select" className="block text-xs font-semibold text-slate-600">
-                  Model phân tích chuyên sâu
-                </label>
-                <CustomSelect<AnalysisModelId>
-                  id="analysis-model-select"
-                  ariaLabelledBy="analysis-model-label"
-                  value={analysisModel}
-                  disabled={isTesting}
-                  size="md"
-                  buttonClassName="border-slate-200 rounded-xl font-medium text-slate-800"
-                  onChange={(value) => {
-                    if (isSupportedAnalysisModel(value)) {
-                      setAnalysisModel(value);
-                      setPreferredAnalysisModel(value);
-                    }
-                  }}
-                  options={ANALYSIS_MODEL_OPTIONS.map(
-                    (option): SelectOption<AnalysisModelId> => ({
-                      value: option.value,
-                      label: option.label,
-                    }),
-                  )}
-                />
+              <div className="space-y-3 pt-1">
+                <div className="space-y-1.5">
+                  <label id="summary-model-label" htmlFor="summary-model-select" className="block text-xs font-semibold text-slate-600">
+                    Model tóm tắt hồ sơ
+                  </label>
+                  <CustomSelect<SummaryModelId>
+                    id="summary-model-select"
+                    ariaLabelledBy="summary-model-label"
+                    value={summaryModel}
+                    disabled={isTesting}
+                    size="md"
+                    buttonClassName="border-slate-200 rounded-xl font-medium text-slate-800"
+                    onChange={(value) => {
+                      if (isSupportedSummaryModel(value)) {
+                        setSummaryModel(value);
+                        setPreferredSummaryModel(value);
+                      }
+                    }}
+                    options={SUMMARY_MODEL_OPTIONS.map(
+                      (option): SelectOption<SummaryModelId> => ({
+                        value: option.value,
+                        label: option.label,
+                      }),
+                    )}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label id="analysis-model-label" htmlFor="analysis-model-select" className="block text-xs font-semibold text-slate-600">
+                    Model phân tích chuyên sâu 4 lớp
+                  </label>
+                  <CustomSelect<AnalysisModelId>
+                    id="analysis-model-select"
+                    ariaLabelledBy="analysis-model-label"
+                    value={analysisModel}
+                    disabled={isTesting}
+                    size="md"
+                    buttonClassName="border-slate-200 rounded-xl font-medium text-slate-800"
+                    onChange={(value) => {
+                      if (isSupportedAnalysisModel(value)) {
+                        setAnalysisModel(value);
+                        setPreferredAnalysisModel(value);
+                      }
+                    }}
+                    options={ANALYSIS_MODEL_OPTIONS.map(
+                      (option): SelectOption<AnalysisModelId> => ({
+                        value: option.value,
+                        label: option.label,
+                      }),
+                    )}
+                  />
+                </div>
                 <p className="text-[11px] text-slate-400">
-                  Tóm tắt đầu vào: <span className="font-mono text-slate-600">{getPairedSummaryModel(analysisModel)}</span> · Phân tích 4 lớp: <span className="font-mono text-slate-600">{analysisModel}</span> (khóa cố định, chỉ xoay vòng API key).
+                  Mỗi tác vụ chạy cố định theo model đã chọn (chỉ xoay vòng API key, không tự đổi model).
                 </p>
               </div>
               <button

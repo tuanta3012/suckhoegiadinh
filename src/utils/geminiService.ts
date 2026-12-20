@@ -35,11 +35,22 @@ import { auditProfileAnomalies, isNarrativeSummaryCurrent, summarizeTimeline } f
 import { sanitizeOcrPatientName } from './ocrSubjectRouting';
 import { getFirebaseIdToken } from './googleDriveService';
 import { createApiRequestId } from './apiRequestId';
-import { getPreferredAnalysisModel, getSharedGeminiKeysForRequest } from './geminiSharedResources';
+import {
+  getPreferredAnalysisModel,
+  getPreferredSummaryModel,
+  getSharedGeminiKeysForRequest,
+} from './geminiSharedResources';
 import { buildApiUrl } from './apiConfig';
 import { readApiJson } from './apiResponse';
 import { cleanErrorMessage, isRequestCancelledError } from './geminiErrorMessages';
-import { GEMINI_CHAT_MODEL, getPairedSummaryModel, normalizeAnalysisModelId, normalizeModelName, TASK_MODELS } from './geminiModels';
+import {
+  DEFAULT_SUMMARY_MODEL,
+  GEMINI_CHAT_MODEL,
+  normalizeAnalysisModelId,
+  normalizeModelName,
+  normalizeSummaryModelId,
+  TASK_MODELS,
+} from './geminiModels';
 import {
   buildComprehensiveAnalysisPrompt,
   buildRefinePrompt,
@@ -800,17 +811,20 @@ async function runDirectGeminiFallback<T>(
   } else if (endpoint === 'summarize') {
     const member = body.member as FamilyMember;
     const profile = body.profile as HealthProfile;
-    const pairedDefault = getPairedSummaryModel(
-      (typeof body.analysisModel === 'string' ? body.analysisModel : undefined) ||
-        getPreferredAnalysisModel?.(),
-    );
+    const summaryDefault = normalizeSummaryModelId(getPreferredSummaryModel?.()) || DEFAULT_SUMMARY_MODEL;
     const summaryModel =
       typeof body.model === 'string' && body.model.trim()
-        ? normalizeModelName(body.model, pairedDefault)
-        : pairedDefault;
+        ? normalizeSummaryModelId(body.model) || normalizeModelName(body.model, summaryDefault)
+        : summaryDefault;
+    const promptText = buildSummarizePrompt(member.name, member, profile);
+    const directOptions = options as {
+      onAttempt?: (attempt: GeminiAttemptTelemetry) => void;
+      onInputDetails?: (details: { promptCharacterCount?: number }) => void;
+    };
+    directOptions.onInputDetails?.({ promptCharacterCount: promptText.length });
     const { text, modelUsed } = await executeGeminiWithPool({
       task: 'summary',
-      contents: [{ text: buildSummarizePrompt(member.name, member, profile) }],
+      contents: [{ text: promptText }],
       responseMimeType: 'application/json',
       responseSchema: SUMMARIZE_RESPONSE_SCHEMA,
       preferredModel: summaryModel,
@@ -820,9 +834,15 @@ async function runDirectGeminiFallback<T>(
       requestId,
       signal: options.signal,
       onProgress: options.onProgress,
+      onAttempt: directOptions.onAttempt,
     });
     const parsed = parseRobustJson(text);
-    result = { success: true, summary: parsed.summary || text, modelUsed };
+    result = {
+      success: true,
+      summary: parsed.summary || text,
+      modelUsed,
+      promptCharacterCount: promptText.length,
+    };
   } else if (endpoint === 'analyze-comprehensive') {
     const member = body.member as FamilyMember;
     const profile = body.profile as HealthProfile;
@@ -834,10 +854,11 @@ async function runDirectGeminiFallback<T>(
     const directOptions = options as {
       onAttempt?: (attempt: GeminiAttemptTelemetry) => void;
       onInputDetails?: (details: { promptCharacterCount?: number }) => void;
+      onFirstChunk?: (info: { model: string; projectId: string; ttftMs: number; firstChunkLength: number }) => void;
     };
     directOptions.onInputDetails?.({ promptCharacterCount: promptText.length });
-    const { text, modelUsed } = await executeGeminiWithPool({
-      task: 'analysis',
+    const executorOptions = {
+      task: 'analysis' as const,
       contents: [{ text: promptText }],
       responseMimeType: 'application/json',
       responseSchema: COMPREHENSIVE_ANALYSIS_RESPONSE_SCHEMA,
@@ -851,12 +872,18 @@ async function runDirectGeminiFallback<T>(
       signal: options.signal,
       onProgress: options.onProgress,
       onAttempt: directOptions.onAttempt,
-    });
+      onFirstChunk: directOptions.onFirstChunk,
+    };
+    const { text, modelUsed } =
+      body.stream === true
+        ? await executeGeminiStreamWithPool(executorOptions, () => {})
+        : await executeGeminiWithPool(executorOptions);
     result = {
       success: true,
       ...normalizeComprehensiveAnalysisPayload(parseRobustJson(text), member.name),
       modelUsed,
       promptCharacterCount: promptText.length,
+      responseCharacterCount: text.length,
     };
   } else if (endpoint === 'ask-assistant') {
     const question = typeof body.question === 'string' ? body.question.trim() : '';
@@ -999,6 +1026,7 @@ async function callGemini<T>(
     onProgress?: (message: string) => void;
     onAttempt?: (attempt: GeminiAttemptTelemetry) => void;
     onInputDetails?: (details: { promptCharacterCount?: number }) => void;
+    onFirstChunk?: (info: { model: string; projectId: string; ttftMs: number; firstChunkLength: number }) => void;
     onToolCall?: (calls: GeminiToolCall[]) => Promise<GeminiToolResponse[]>;
   } = {},
 ): Promise<T> {
@@ -1008,6 +1036,8 @@ async function callGemini<T>(
   digitizationLogger.log('info', 'api_request_start', 'Bắt đầu request tới Gemini.', {
     requestId,
     endpoint,
+    model: typeof body.model === 'string' ? body.model : undefined,
+    streaming: body.stream === true,
   });
   try {
     clientGeminiKeys = await getSharedGeminiKeysForRequest();
@@ -1024,6 +1054,8 @@ async function callGemini<T>(
     digitizationLogger.log('info', 'api_direct_selected', 'APK gọi Gemini SDK trực tiếp trên thiết bị.', {
       requestId,
       endpoint,
+      model: typeof body.model === 'string' ? body.model : undefined,
+      streaming: body.stream === true,
       keyCount: clientGeminiKeys.length,
     });
     return runDirectGeminiFallback<T>(endpoint, body, clientGeminiKeys, requestId, options);
@@ -1224,6 +1256,9 @@ async function callGemini<T>(
               }
               if (event.type === 'attempt' && isRecord(event.attempt)) {
                 options.onAttempt?.(event.attempt as unknown as GeminiAttemptTelemetry);
+              }
+              if (event.type === 'first_chunk' && isRecord(event.info)) {
+                options.onFirstChunk?.(event.info as { model: string; projectId: string; ttftMs: number; firstChunkLength: number });
               }
               if (event.type === 'progress' && typeof event.message === 'string') {
                 options.onProgress?.(event.message);
@@ -1799,40 +1834,84 @@ export async function refineAndOrganizeMemberData(
 export async function summarizeHealthProfile(
   member: FamilyMember,
   profile: HealthProfile,
-  analysisModel?: string,
+  summaryModel?: string,
 ): Promise<string> {
-  const effectiveAnalysisModel =
-    normalizeAnalysisModelId(analysisModel) ||
-    normalizeAnalysisModelId(getPreferredAnalysisModel?.()) ||
-    TASK_MODELS.analysis[0];
-  const summaryModel = getPairedSummaryModel(effectiveAnalysisModel);
+  const effectiveSummaryModel =
+    normalizeSummaryModelId(summaryModel) ||
+    normalizeSummaryModelId(getPreferredSummaryModel?.()) ||
+    DEFAULT_SUMMARY_MODEL;
+  const trace = aiTraceStore.startTrace({
+    category: 'analysis',
+    operation: 'summarize',
+    memberName: member.name,
+    memberId: member.id,
+    requestedModel: effectiveSummaryModel,
+    summaryModel: effectiveSummaryModel,
+    inputDetails: {
+      timelineEventCount: profile.timeline?.length ?? 0,
+      metricsCount: Object.keys(profile.summary?.latestMetrics || {}).length,
+      hasCurrentHealthSnapshot: Boolean((profile as any).currentHealthSnapshot),
+      previousNarrativeUpdatedAt: profile.summary?.narrativeUpdatedAt,
+      dataUpdatedAt: profile.dataUpdatedAt,
+    },
+  });
   const getDuration = digitizationLogger.startTimer();
   digitizationLogger.log(
     'info',
     'summary_start',
-    `Bắt đầu tổng kết hồ sơ sức khỏe cho ${member.name} (${profile.timeline.length} sự kiện, model ${summaryModel})`,
-    { memberId: member.id, eventCount: profile.timeline.length, model: summaryModel, analysisModel: effectiveAnalysisModel },
+    `Bắt đầu tổng kết hồ sơ sức khỏe cho ${member.name} (${profile.timeline.length} sự kiện, model ${effectiveSummaryModel})`,
+    { memberId: member.id, eventCount: profile.timeline.length, model: effectiveSummaryModel },
   );
   try {
     const compactedProfile = compactProfileForDeepDive(profile);
-    const data = await callGemini<{ success: boolean; summary: string }>('summarize', {
+    const compactedJsonLength = JSON.stringify(compactedProfile).length;
+    trace.addMilestone('compact_profile', {
+      events: compactedProfile.timeline?.length ?? 0,
+      metrics: Object.keys(compactedProfile.summary?.latestMetrics || {}).length,
+      compactedJsonBytes: compactedJsonLength,
+    });
+    const data = await callGemini<{
+      success: boolean;
+      summary: string;
+      modelUsed?: string;
+      promptCharacterCount?: number;
+    }>('summarize', {
       member,
       profile: compactedProfile,
-      model: summaryModel,
-      analysisModel: effectiveAnalysisModel,
+      model: effectiveSummaryModel,
+    }, {
+      onAttempt: (attempt) => trace.recordAttempt(attempt),
+      onInputDetails: (details) => trace.setInputDetails(details),
     });
     if (typeof data.summary !== 'string' || !data.summary.trim()) {
       throw new Error('AI chưa trả về bản tóm tắt hợp lệ. Vui lòng thử lại sau.');
     }
+    const cleanSummary = data.summary.trim();
     const durationMs = getDuration();
+    const finalModel = data.modelUsed || effectiveSummaryModel;
     digitizationLogger.log(
       'info',
       'summary_complete',
-      `Tổng kết hồ sơ sức khỏe hoàn tất trong ${durationMs}ms (${data.summary.length} ký tự)`,
-      { durationMs, length: data.summary.length },
+      `Tổng kết hồ sơ sức khỏe hoàn tất trong ${durationMs}ms bằng ${finalModel} (${cleanSummary.length} ký tự)`,
+      {
+        durationMs,
+        modelUsed: finalModel,
+        promptCharacterCount: data.promptCharacterCount,
+        length: cleanSummary.length,
+      },
       durationMs,
     );
-    return data.summary.trim();
+    trace.complete(
+      {
+        fullText: cleanSummary,
+        responseCharacterCount: cleanSummary.length,
+      },
+      {
+        resolvedModel: finalModel,
+        transportMode: isNativeApkRuntime() ? 'direct_sdk' : 'gateway_http',
+      },
+    );
+    return cleanSummary;
   } catch (error) {
     const durationMs = getDuration();
     const errInfo = getRawErrorDetails(error);
@@ -1840,9 +1919,10 @@ export async function summarizeHealthProfile(
       'error',
       'summary_error',
       `Lỗi tổng kết hồ sơ cho ${member.name}: ${errInfo.errorMessage}`,
-      { memberId: member.id, errorName: errInfo.errorName, errorMessage: errInfo.errorMessage },
+      { memberId: member.id, model: effectiveSummaryModel, errorName: errInfo.errorName, errorMessage: errInfo.errorMessage },
       durationMs,
     );
+    trace.fail(error);
     throw error;
   }
 }
@@ -2810,16 +2890,22 @@ export async function analyzeComprehensiveHealth(
     throw new Error('Bản tóm tắt hồ sơ đã cũ hoặc chưa được lưu. Hãy cập nhật tóm tắt trước khi phân tích 4 lớp.');
   }
 
+  const configuredSummaryModel = normalizeSummaryModelId(getPreferredSummaryModel?.()) || DEFAULT_SUMMARY_MODEL;
   const trace = aiTraceStore.startTrace({
     category: 'analysis',
     operation: 'analyze-comprehensive',
     memberName: member.name,
     memberId: member.id,
     requestedModel: model,
+    summaryModel: configuredSummaryModel,
     inputDetails: {
       timelineEventCount: profile.timeline?.length ?? 0,
       metricsCount: Object.keys(profile.summary?.latestMetrics || {}).length,
+      diagnosesCount: profile.summary?.latestDiagnoses?.length ?? 0,
       hasCurrentHealthSnapshot: Boolean((profile as any).currentHealthSnapshot),
+      narrativeUpdatedAt: profile.summary?.narrativeUpdatedAt,
+      dataUpdatedAt: profile.dataUpdatedAt,
+      streaming: true,
     },
   });
 
@@ -2828,14 +2914,23 @@ export async function analyzeComprehensiveHealth(
     'info',
     'deep_analysis_start',
     `Bắt đầu phân tích y khoa chuyên sâu 4 lớp (${model}) cho ${member.name} (${profile.timeline?.length ?? 0} sự kiện)`,
-    { memberId: member.id, model, eventCount: profile.timeline?.length ?? 0 },
+    {
+      memberId: member.id,
+      model,
+      summaryModel: configuredSummaryModel,
+      eventCount: profile.timeline?.length ?? 0,
+      metricsCount: Object.keys(profile.summary?.latestMetrics || {}).length,
+      streaming: true,
+    },
   );
 
   try {
     const compactedProfile = compactProfileForDeepDive(profile);
+    const compactedJsonLength = JSON.stringify(compactedProfile).length;
     trace.addMilestone('compact_profile', {
       events: compactedProfile.timeline?.length ?? 0,
       metrics: Object.keys(compactedProfile.summary?.latestMetrics || {}).length,
+      compactedJsonBytes: compactedJsonLength,
     });
 
     const wrappedOptions = {
@@ -2848,7 +2943,13 @@ export async function analyzeComprehensiveHealth(
         trace.recordAttempt(attempt);
       },
       onInputDetails: (details: { promptCharacterCount?: number }) => {
-        trace.setInputDetails(details);
+        trace.setInputDetails({
+          ...details,
+          compactedJsonBytes: compactedJsonLength,
+        });
+      },
+      onFirstChunk: (info: { model: string; projectId: string; ttftMs: number; firstChunkLength: number }) => {
+        trace.addMilestone('first_token', info);
       },
     };
 
@@ -2858,6 +2959,7 @@ export async function analyzeComprehensiveHealth(
       aiAnalysis?: AiAnalysisBlock;
       modelUsed?: string;
       promptCharacterCount?: number;
+      responseCharacterCount?: number;
     }>(
       'analyze-comprehensive',
       {
@@ -2889,21 +2991,45 @@ export async function analyzeComprehensiveHealth(
     digitizationLogger.log(
       'info',
       'deep_analysis_complete',
-      `Phân tích y khoa 4 lớp hoàn tất trong ${durationMs}ms bằng ${finalModel}. Cảnh báo: ${result.roadmap.criticalAlerts.length}, Chuyên khoa: ${result.roadmap.specialistReferrals.length}, Xu hướng: ${result.velocityTrends.length}`,
+      `Phân tích y khoa 4 lớp hoàn tất trong ${durationMs}ms bằng ${finalModel}. Điểm: ${result.healthScore}/100 (${result.riskLevel}), Cảnh báo: ${result.roadmap.criticalAlerts.length}, Chuyên khoa: ${result.roadmap.specialistReferrals.length}, Xu hướng: ${result.velocityTrends.length}`,
       {
         durationMs,
         modelUsed: finalModel,
+        summaryModel: configuredSummaryModel,
+        healthScore: result.healthScore,
+        riskLevel: result.riskLevel,
+        pillarScores: result.scoreBreakdown
+          ? {
+              clinicalData: result.scoreBreakdown.clinicalData.score,
+              diseaseBurden: result.scoreBreakdown.diseaseBurden.score,
+              trajectoryAndPrevention: result.scoreBreakdown.trajectoryAndPrevention.score,
+            }
+          : undefined,
+        promptCharacterCount: data.promptCharacterCount,
+        responseCharacterCount: data.responseCharacterCount,
         criticalAlertsCount: result.roadmap.criticalAlerts.length,
         specialistCount: result.roadmap.specialistReferrals.length,
         velocityTrendsCount: result.velocityTrends.length,
+        chronicSurveillanceCount: result.chronicSurveillance.length,
       },
       durationMs,
     );
 
     trace.complete({
       healthScore: result.healthScore,
+      riskLevel: result.riskLevel,
+      pillarScores: result.scoreBreakdown
+        ? {
+            clinicalData: result.scoreBreakdown.clinicalData.score,
+            diseaseBurden: result.scoreBreakdown.diseaseBurden.score,
+            trajectoryAndPrevention: result.scoreBreakdown.trajectoryAndPrevention.score,
+          }
+        : undefined,
       criticalAlertsCount: result.roadmap.criticalAlerts.length,
       specialistReferralsCount: result.roadmap.specialistReferrals.length,
+      velocityTrendsCount: result.velocityTrends.length,
+      chronicSurveillanceCount: result.chronicSurveillance.length,
+      responseCharacterCount: data.responseCharacterCount ?? result.overallAssessment.length,
       fullText: result.overallAssessment,
     }, {
       resolvedModel: finalModel,

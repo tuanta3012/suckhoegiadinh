@@ -21,6 +21,16 @@ export interface AiTraceAttempt {
   projectId?: string;
   status: number | 'ok' | 'timeout' | 'error';
   durationMs: number;
+  pass?: number;
+  attemptInPass?: number;
+  thinkingLevel?: string;
+  streaming?: boolean;
+  ttftMs?: number;
+  chunkCount?: number;
+  responseChars?: number;
+  timeoutBudgetMs?: number;
+  remainingTotalMs?: number;
+  errorCategory?: string;
   errorName?: string;
   errorMessage?: string;
   backoffMs?: number;
@@ -52,6 +62,7 @@ export interface AiTraceRecord {
 
   requestedModel?: string;
   resolvedModel?: string;
+  summaryModel?: string;
   fallbackCount: number;
   keysAttemptedCount: number;
   transportMode?: 'gateway_sse' | 'gateway_ws' | 'direct_sdk' | 'gateway_http';
@@ -330,6 +341,7 @@ export class AiTraceStore {
     memberName?: string;
     memberId?: string;
     requestedModel?: string;
+    summaryModel?: string;
     inputDetails?: Partial<AiTraceRecord['inputDetails']>;
   }): AiTraceHandle {
     const now = Date.now();
@@ -347,6 +359,7 @@ export class AiTraceStore {
       memberName: params.memberName,
       memberId: params.memberId,
       requestedModel: params.requestedModel,
+      ...(params.summaryModel ? { summaryModel: params.summaryModel } : {}),
       fallbackCount: 0,
       keysAttemptedCount: 0,
       inputDetails: sanitizeDeep(params.inputDetails || {}),

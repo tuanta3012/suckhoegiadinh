@@ -23,9 +23,9 @@ import { sleep } from './healthRecordService';
 export { TASK_MODELS } from './geminiModels';
 
 export const GEMINI_TIMEOUTS = {
-  analysisAttemptMs: 45_000,
+  analysisAttemptMs: 75_000,
   digitizationAttemptMs: 300_000,
-  analysisTotalMs: 180_000,
+  analysisTotalMs: 270_000,
   ocrTotalMs: 600_000,
   projectCooldownMs: 3_000,
 } as const;
@@ -604,6 +604,16 @@ export interface GeminiAttemptTelemetry {
   projectId: string;
   status: number | 'ok' | 'timeout' | 'error';
   durationMs: number;
+  pass?: number;
+  attemptInPass?: number;
+  thinkingLevel?: string;
+  streaming?: boolean;
+  ttftMs?: number;
+  chunkCount?: number;
+  responseChars?: number;
+  timeoutBudgetMs?: number;
+  remainingTotalMs?: number;
+  errorCategory?: string;
   errorName?: string;
   errorMessage?: string;
   backoffMs?: number;
@@ -620,6 +630,7 @@ export interface UnifiedExecuteOptions {
   attemptTimeoutMs?: number;
   onProgress?: (message: string) => void;
   onAttempt?: (attempt: GeminiAttemptTelemetry) => void;
+  onFirstChunk?: (info: { model: string; projectId: string; ttftMs: number; firstChunkLength: number }) => void;
   signal?: AbortSignal;
   preferredProjectId?: string;
   preferredModel?: string;
@@ -639,6 +650,30 @@ export interface UnifiedExecuteOptions {
   nonFatal?: boolean;
 }
 
+function resolveThinkingConfigForAttempt(
+  targetSdkModel: string,
+  task: GeminiTask,
+  existingConfig: unknown,
+  passIndex: number,
+  attemptNumber: number,
+): { thinkingConfig?: { thinkingLevel: unknown }; thinkingLevelLabel: string } {
+  if (existingConfig && typeof existingConfig === 'object' && 'thinkingLevel' in existingConfig) {
+    return {
+      thinkingConfig: existingConfig as { thinkingLevel: unknown },
+      thinkingLevelLabel: String((existingConfig as { thinkingLevel: unknown }).thinkingLevel || 'override'),
+    };
+  }
+  if (!targetSdkModel.includes('gemini-4')) {
+    return { thinkingLevelLabel: 'default' };
+  }
+  const isFirstAttempt = passIndex === 0 && attemptNumber <= 1;
+  const level = task === 'analysis' ? (isFirstAttempt ? ThinkingLevel.HIGH : ThinkingLevel.MEDIUM) : ThinkingLevel.LOW;
+  return {
+    thinkingConfig: { thinkingLevel: level },
+    thinkingLevelLabel: String(level),
+  };
+}
+
 async function callGeminiSingleAttempt(
   apiKey: string,
   model: string,
@@ -649,7 +684,7 @@ async function callGeminiSingleAttempt(
   signal?: AbortSignal,
   passIndex = 0,
   attemptNumber = 1,
-): Promise<string> {
+): Promise<{ text: string; thinkingLevel: string; calculatedTimeoutMs: number }> {
   if (signal?.aborted) throw buildCallerCancellationError(signal);
 
   const remainingTime = deadline - Date.now();
@@ -685,12 +720,15 @@ async function callGeminiSingleAttempt(
     if (targetSdkModel.includes('flash-lite') && typeof options.temperature === 'number') {
       config.temperature = options.temperature;
     }
-    if (!config.thinkingConfig && targetSdkModel.includes('gemini-4')) {
-      const isFirstAttempt = passIndex === 0 && attemptNumber <= 1;
-      const defaultThinking = options.task === 'analysis' ? (isFirstAttempt ? ThinkingLevel.HIGH : ThinkingLevel.MEDIUM) : ThinkingLevel.LOW;
-      config.thinkingConfig = {
-        thinkingLevel: defaultThinking,
-      };
+    const { thinkingConfig, thinkingLevelLabel } = resolveThinkingConfigForAttempt(
+      targetSdkModel,
+      options.task,
+      config.thinkingConfig,
+      passIndex,
+      attemptNumber,
+    );
+    if (!config.thinkingConfig && thinkingConfig) {
+      config.thinkingConfig = thinkingConfig;
     }
 
     const maxToolRounds = options.tools?.length ? (options.maxToolRounds ?? 2) : 0;
@@ -751,7 +789,7 @@ async function callGeminiSingleAttempt(
 
       const text = response.text || '';
       if (!text.trim()) throw new Error('Gemini returned an empty response.');
-      return text;
+      return { text, thinkingLevel: thinkingLevelLabel, calculatedTimeoutMs };
     }
 
     throw new Error('Gemini exceeded maximum tool call rounds without final answer.');
@@ -832,7 +870,10 @@ export async function executeGeminiWithPool(
     candidateModels,
     keyCount: projects.length,
     maxPoolPasses,
+    timeoutMs: totalBudgetMs,
+    attemptTimeoutMs: options.attemptTimeoutMs || getAttemptTimeout(options.task),
     rpmLimit: getModelQuota(primaryModel).rpm,
+    schedulerSnapshot: scheduler.getDiagnosticsSnapshot(primaryModel, getModelQuota(primaryModel)),
   });
 
   modelLoop:
@@ -922,7 +963,20 @@ export async function executeGeminiWithPool(
 
         const { project } = lease;
         attemptedProjectIds.add(project.id);
+        const attemptInPass = attemptedProjectIds.size;
         const attemptStartedAt = Date.now();
+        const remainingTimeAtStart = Math.max(0, modelDeadline - attemptStartedAt);
+        const calculatedTimeoutMs = Math.min(
+          options.attemptTimeoutMs || getAttemptTimeout(options.task),
+          remainingTimeAtStart,
+        );
+        const { thinkingLevelLabel } = resolveThinkingConfigForAttempt(
+          normalizeModelName(targetModel),
+          options.task,
+          options.generationConfig?.thinkingConfig,
+          pass,
+          attemptInPass,
+        );
         let refundRpm = false;
         digitizationLogger.log('info', 'gemini_attempt_start', 'Bắt đầu gọi Gemini provider.', {
           requestId: options.requestId,
@@ -930,13 +984,18 @@ export async function executeGeminiWithPool(
           model: targetModel,
           projectId: project.id,
           pass: pass + 1,
-          attempt: attemptedProjectIds.size,
+          attempt: attemptInPass,
+          poolSize: projects.length,
+          thinkingLevel: thinkingLevelLabel,
+          calculatedTimeoutMs,
+          remainingBudgetMs: remainingTimeAtStart,
+          streaming: false,
         });
 
         let shouldDelay503Ms = 0;
         try {
           options.onProgress?.(`Đang xử lý bằng ${targetModel} (${project.id})`);
-          const text = await callGeminiSingleAttempt(
+          const { text } = await callGeminiSingleAttempt(
             project.apiKey,
             targetModel,
             project.id,
@@ -945,14 +1004,22 @@ export async function executeGeminiWithPool(
             minimumAttemptMs,
             options.signal,
             pass,
-            attemptedProjectIds.size,
+            attemptInPass,
           );
           const attemptDurationMs = Date.now() - attemptStartedAt;
+          const remainingAfter = Math.max(0, modelDeadline - Date.now());
           options.onAttempt?.({
             model: targetModel,
             projectId: project.id,
             status: 'ok',
             durationMs: attemptDurationMs,
+            pass: pass + 1,
+            attemptInPass,
+            thinkingLevel: thinkingLevelLabel,
+            streaming: false,
+            responseChars: text.length,
+            timeoutBudgetMs: calculatedTimeoutMs,
+            remainingTotalMs: remainingAfter,
             wasFallback: modelIdx > 0,
           });
           digitizationLogger.log(
@@ -965,6 +1032,10 @@ export async function executeGeminiWithPool(
               model: targetModel,
               projectId: project.id,
               pass: pass + 1,
+              attempt: attemptInPass,
+              thinkingLevel: thinkingLevelLabel,
+              responseChars: text.length,
+              remainingBudgetMs: remainingAfter,
               durationMs: attemptDurationMs,
             },
             attemptDurationMs,
@@ -978,6 +1049,9 @@ export async function executeGeminiWithPool(
               task: options.task,
               model: targetModel,
               projectId: project.id,
+              pass: pass + 1,
+              thinkingLevel: thinkingLevelLabel,
+              responseChars: text.length,
               durationMs: Date.now() - requestStartedAt,
             },
             Date.now() - requestStartedAt,
@@ -994,6 +1068,9 @@ export async function executeGeminiWithPool(
               task: options.task,
               model: targetModel,
               projectId: project.id,
+              pass: pass + 1,
+              attempt: attemptInPass,
+              thinkingLevel: thinkingLevelLabel,
               durationMs: Date.now() - attemptStartedAt,
             });
             throw options.signal?.aborted ? buildCallerCancellationError(options.signal) : error;
@@ -1001,7 +1078,9 @@ export async function executeGeminiWithPool(
           refundRpm = isNetworkOrTimeoutBeforeProvider(error);
           const details = describeGeminiError(error);
           const errInfo = getRawErrorText(error);
+          const errCategory = getErrorCategory(details);
           const attemptDurationMs = Date.now() - attemptStartedAt;
+          const remainingAfter = Math.max(0, modelDeadline - Date.now());
           lastError =
             error instanceof Error
               ? error
@@ -1044,6 +1123,13 @@ export async function executeGeminiWithPool(
                 projectId: project.id,
                 status: details.status || 'error',
                 durationMs: attemptDurationMs,
+                pass: pass + 1,
+                attemptInPass,
+                thinkingLevel: thinkingLevelLabel,
+                streaming: false,
+                timeoutBudgetMs: calculatedTimeoutMs,
+                remainingTotalMs: remainingAfter,
+                errorCategory: errCategory,
                 errorName: errInfo.errorName,
                 errorMessage: errInfo.errorMessage,
                 wasFallback: modelIdx > 0,
@@ -1083,6 +1169,13 @@ export async function executeGeminiWithPool(
             projectId: project.id,
             status: details.status === 504 ? 'timeout' : (details.status || 'error'),
             durationMs: attemptDurationMs,
+            pass: pass + 1,
+            attemptInPass,
+            thinkingLevel: thinkingLevelLabel,
+            streaming: false,
+            timeoutBudgetMs: calculatedTimeoutMs,
+            remainingTotalMs: remainingAfter,
+            errorCategory: errCategory,
             errorName: errInfo.errorName,
             errorMessage: errInfo.errorMessage,
             ...(shouldDelay503Ms >= 150 ? { backoffMs: shouldDelay503Ms } : {}),
@@ -1099,11 +1192,14 @@ export async function executeGeminiWithPool(
               model: targetModel,
               projectId: project.id,
               pass: pass + 1,
-              attempt: attemptedProjectIds.size,
+              attempt: attemptInPass,
+              thinkingLevel: thinkingLevelLabel,
+              calculatedTimeoutMs,
+              remainingBudgetMs: remainingAfter,
               status: details.status,
               errorName: errInfo.errorName,
               errorMessage: errInfo.errorMessage,
-              errorCategory: getErrorCategory(details),
+              errorCategory: errCategory,
               durationMs: attemptDurationMs,
             },
             attemptDurationMs,
@@ -1134,6 +1230,22 @@ export async function executeGeminiWithPool(
         if (shouldDelay503Ms >= 150) {
           await sleep(shouldDelay503Ms, options.signal);
         }
+      }
+
+      const skippedKeysInPass = Math.max(
+        0,
+        projects.length - new Set([...attemptedProjectIds, ...dailyQuotaExhaustedProjectIds]).size,
+      );
+      if (skippedKeysInPass > 0 && Date.now() >= modelDeadline - minimumAttemptMs) {
+        digitizationLogger.log('warn', 'gemini_deadline_reached', `Hết ngân sách thời gian ở lượt ${pass + 1}/${maxPoolPasses}; còn ${skippedKeysInPass}/${projects.length} key chưa thử.`, {
+          requestId: options.requestId,
+          task: options.task,
+          model: targetModel,
+          pass: pass + 1,
+          attemptedKeysCount: attemptedProjectIds.size,
+          skippedKeysCount: skippedKeysInPass,
+          remainingBudgetMs: Math.max(0, modelDeadline - Date.now()),
+        });
       }
 
       if (
@@ -1202,6 +1314,7 @@ export async function executeGeminiWithPool(
       errorName: finalErrInfo.errorName,
       errorMessage: finalErrInfo.errorMessage,
       errorCategory: getErrorCategory(finalDetails),
+      schedulerSnapshot: scheduler.getDiagnosticsSnapshot(lastAttemptedModel, getModelQuota(lastAttemptedModel)),
     },
   );
   throw finalError;
@@ -1232,7 +1345,10 @@ export async function executeGeminiStreamWithPool(
     candidateModels,
     keyCount: projects.length,
     maxPoolPasses,
+    timeoutMs: totalBudgetMs,
+    attemptTimeoutMs: options.attemptTimeoutMs || getAttemptTimeout(options.task),
     rpmLimit: getModelQuota(primaryModel).rpm,
+    schedulerSnapshot: scheduler.getDiagnosticsSnapshot(primaryModel, getModelQuota(primaryModel)),
   });
 
   for (let modelIdx = 0; modelIdx < candidateModels.length; modelIdx++) {
@@ -1312,37 +1428,60 @@ export async function executeGeminiStreamWithPool(
         }
 
         attemptedProjectIds.add(lease.project.id);
+        const attemptInPass = attemptedProjectIds.size;
         const attemptStartedAt = Date.now();
+        const remainingTime = Math.max(1_000, modelDeadline - attemptStartedAt);
+        const requestedAttemptTimeout = options.attemptTimeoutMs || getAttemptTimeout(options.task);
+        const calculatedTimeoutMs = Math.min(requestedAttemptTimeout, remainingTime);
+        const targetSdkModel = normalizeModelName(targetModel);
+        const { thinkingConfig, thinkingLevelLabel } = resolveThinkingConfigForAttempt(
+          targetSdkModel,
+          options.task,
+          options.generationConfig?.thinkingConfig,
+          pass,
+          attemptInPass,
+        );
+
         digitizationLogger.log('info', 'gemini_stream_attempt_start', 'Bắt đầu lần gọi Gemini dạng stream.', {
           requestId: options.requestId,
           task: options.task,
           model: targetModel,
           projectId: lease.project.id,
           pass: pass + 1,
-          attempt: attemptedProjectIds.size,
+          attempt: attemptInPass,
+          poolSize: projects.length,
+          thinkingLevel: thinkingLevelLabel,
+          calculatedTimeoutMs,
+          remainingBudgetMs: remainingTime,
+          streaming: true,
         });
-
-        const remainingTime = Math.max(1_000, modelDeadline - Date.now());
-        const requestedAttemptTimeout = options.attemptTimeoutMs || getAttemptTimeout(options.task);
-        const calculatedTimeoutMs = Math.min(requestedAttemptTimeout, remainingTime);
 
         const attemptController = new AbortController();
         let attemptTimedOut = false;
         const cancelAttempt = () => attemptController.abort(buildCallerCancellationError(options.signal));
         options.signal?.addEventListener('abort', cancelAttempt, { once: true });
-        const attemptTimeout = setTimeout(() => {
-          attemptTimedOut = true;
-          attemptController.abort(buildAttemptTimeoutError(targetModel, calculatedTimeoutMs));
-        }, calculatedTimeoutMs);
+
+        let attemptTimeout: ReturnType<typeof setTimeout> | undefined;
+        const armAttemptIdleTimer = (waitMs: number) => {
+          if (attemptTimeout) clearTimeout(attemptTimeout);
+          const boundedWaitMs = Math.max(1_000, Math.min(waitMs, Math.max(1_000, modelDeadline - Date.now())));
+          attemptTimeout = setTimeout(() => {
+            attemptTimedOut = true;
+            attemptController.abort(buildAttemptTimeoutError(targetModel, boundedWaitMs));
+          }, boundedWaitMs);
+        };
+        armAttemptIdleTimer(calculatedTimeoutMs);
 
         let hasOutput = false;
         let fullText = '';
+        let chunkCount = 0;
+        let ttftMs: number | undefined;
         let refundRpm = false;
         let shouldDelay503Ms = 0;
 
         try {
-          const targetSdkModel = normalizeModelName(targetModel);
-          const ai = createGeminiSdkClient(lease.project.apiKey, calculatedTimeoutMs);
+          options.onProgress?.(`Đang xử lý luồng ${targetModel} (${lease.project.id})`);
+          const ai = createGeminiSdkClient(lease.project.apiKey, Math.max(calculatedTimeoutMs, remainingTime));
           const config: Record<string, unknown> = {
             ...options.generationConfig,
             abortSignal: attemptController.signal,
@@ -1356,12 +1495,8 @@ export async function executeGeminiStreamWithPool(
           if (targetSdkModel.includes('flash-lite') && typeof options.temperature === 'number') {
             config.temperature = options.temperature;
           }
-          if (!config.thinkingConfig && targetSdkModel.includes('gemini-4')) {
-            const isFirstAttempt = pass === 0 && attemptedProjectIds.size <= 1;
-            const defaultThinking = options.task === 'analysis' ? (isFirstAttempt ? ThinkingLevel.HIGH : ThinkingLevel.MEDIUM) : ThinkingLevel.LOW;
-            config.thinkingConfig = {
-              thinkingLevel: defaultThinking,
-            };
+          if (!config.thinkingConfig && thinkingConfig) {
+            config.thinkingConfig = thinkingConfig;
           }
 
           const maxToolRounds = options.tools?.length ? (options.maxToolRounds ?? 2) : 0;
@@ -1393,7 +1528,30 @@ export async function executeGeminiStreamWithPool(
 
               const piece = chunk.text || '';
               if (piece) {
-                hasOutput = true;
+                chunkCount += 1;
+                if (!hasOutput) {
+                  hasOutput = true;
+                  ttftMs = Date.now() - attemptStartedAt;
+                  options.onFirstChunk?.({
+                    model: targetModel,
+                    projectId: lease.project.id,
+                    ttftMs,
+                    firstChunkLength: piece.length,
+                  });
+                  digitizationLogger.log('info', 'gemini_stream_first_chunk', `Nhận chunk đầu tiên từ ${targetModel} (${lease.project.id}) sau ${ttftMs}ms.`, {
+                    requestId: options.requestId,
+                    task: options.task,
+                    model: targetModel,
+                    projectId: lease.project.id,
+                    pass: pass + 1,
+                    attempt: attemptInPass,
+                    thinkingLevel: thinkingLevelLabel,
+                    ttftMs,
+                    firstChunkLength: piece.length,
+                  }, ttftMs);
+                }
+                // Once stream chunks arrive, keep an idle guard between chunks rather than aborting active generation mid-JSON
+                armAttemptIdleTimer(Math.min(45_000, Math.max(15_000, calculatedTimeoutMs)));
                 fullText += piece;
                 onChunk(piece, targetModel);
               }
@@ -1440,11 +1598,21 @@ export async function executeGeminiStreamWithPool(
 
             if (!hasOutput) throw new Error('Gemini returned an empty stream.');
             const attemptDurationMs = Date.now() - attemptStartedAt;
+            const remainingAfter = Math.max(0, modelDeadline - Date.now());
             options.onAttempt?.({
               model: targetModel,
               projectId: lease.project.id,
               status: 'ok',
               durationMs: attemptDurationMs,
+              pass: pass + 1,
+              attemptInPass,
+              thinkingLevel: thinkingLevelLabel,
+              streaming: true,
+              ttftMs,
+              chunkCount,
+              responseChars: fullText.length,
+              timeoutBudgetMs: calculatedTimeoutMs,
+              remainingTotalMs: remainingAfter,
               wasFallback: modelIdx > 0,
             });
             digitizationLogger.log(
@@ -1457,6 +1625,12 @@ export async function executeGeminiStreamWithPool(
                 model: targetModel,
                 projectId: lease.project.id,
                 pass: pass + 1,
+                attempt: attemptInPass,
+                thinkingLevel: thinkingLevelLabel,
+                ttftMs,
+                chunkCount,
+                responseChars: fullText.length,
+                remainingBudgetMs: remainingAfter,
                 durationMs: attemptDurationMs,
               },
               attemptDurationMs,
@@ -1470,6 +1644,11 @@ export async function executeGeminiStreamWithPool(
                 task: options.task,
                 model: targetModel,
                 projectId: lease.project.id,
+                pass: pass + 1,
+                thinkingLevel: thinkingLevelLabel,
+                ttftMs,
+                chunkCount,
+                responseChars: fullText.length,
                 durationMs: Date.now() - requestStartedAt,
               },
               Date.now() - requestStartedAt,
@@ -1496,6 +1675,10 @@ export async function executeGeminiStreamWithPool(
               task: options.task,
               model: targetModel,
               projectId: lease.project.id,
+              pass: pass + 1,
+              attempt: attemptInPass,
+              thinkingLevel: thinkingLevelLabel,
+              chunkCount,
               durationMs: Date.now() - attemptStartedAt,
             });
             throw options.signal?.aborted ? buildCallerCancellationError(options.signal) : error;
@@ -1503,7 +1686,9 @@ export async function executeGeminiStreamWithPool(
           refundRpm = !hasOutput && isNetworkOrTimeoutBeforeProvider(error);
           const details = describeGeminiError(error);
           const errInfo = getRawErrorText(error);
+          const errCategory = getErrorCategory(details);
           const attemptDurationMs = Date.now() - attemptStartedAt;
+          const remainingAfter = Math.max(0, modelDeadline - Date.now());
           lastError =
             error instanceof Error
               ? error
@@ -1559,6 +1744,16 @@ export async function executeGeminiStreamWithPool(
             projectId: lease.project.id,
             status: details.status === 504 ? 'timeout' : (details.status || 'error'),
             durationMs: attemptDurationMs,
+            pass: pass + 1,
+            attemptInPass,
+            thinkingLevel: thinkingLevelLabel,
+            streaming: true,
+            ...(ttftMs !== undefined ? { ttftMs } : {}),
+            chunkCount,
+            responseChars: fullText.length,
+            timeoutBudgetMs: calculatedTimeoutMs,
+            remainingTotalMs: remainingAfter,
+            errorCategory: errCategory,
             errorName: errInfo.errorName,
             errorMessage: errInfo.errorMessage,
             ...(shouldDelay503Ms >= 150 ? { backoffMs: shouldDelay503Ms } : {}),
@@ -1575,12 +1770,17 @@ export async function executeGeminiStreamWithPool(
               model: targetModel,
               projectId: lease.project.id,
               pass: pass + 1,
-              attempt: attemptedProjectIds.size,
+              attempt: attemptInPass,
+              thinkingLevel: thinkingLevelLabel,
+              calculatedTimeoutMs,
+              remainingBudgetMs: remainingAfter,
               status: details.status,
               errorName: errInfo.errorName,
               errorMessage: errInfo.errorMessage,
-              errorCategory: getErrorCategory(details),
+              errorCategory: errCategory,
               hasOutput,
+              chunkCount,
+              responseChars: fullText.length,
               durationMs: attemptDurationMs,
             },
             attemptDurationMs,
@@ -1588,8 +1788,9 @@ export async function executeGeminiStreamWithPool(
           if (hasOutput) throw lastError;
           if (!shouldRetry) throw lastError;
           if (escalateToNextModel) break;
+          options.onProgress?.(`${lease.project.id} gặp sự cố; tự động chuyển sang key khả dụng kế tiếp...`);
         } finally {
-          clearTimeout(attemptTimeout);
+          if (attemptTimeout) clearTimeout(attemptTimeout);
           options.signal?.removeEventListener('abort', cancelAttempt);
           lease.release({ refundRpm });
         }
@@ -1597,6 +1798,22 @@ export async function executeGeminiStreamWithPool(
         if (shouldDelay503Ms >= 150) {
           await sleep(shouldDelay503Ms, options.signal);
         }
+      }
+
+      const skippedKeysInPass = Math.max(
+        0,
+        projects.length - new Set([...attemptedProjectIds, ...dailyQuotaExhaustedProjectIds]).size,
+      );
+      if (skippedKeysInPass > 0 && Date.now() >= modelDeadline - minimumAttemptMs) {
+        digitizationLogger.log('warn', 'gemini_stream_deadline_reached', `Hết ngân sách thời gian stream ở lượt ${pass + 1}/${maxPoolPasses}; còn ${skippedKeysInPass}/${projects.length} key chưa thử.`, {
+          requestId: options.requestId,
+          task: options.task,
+          model: targetModel,
+          pass: pass + 1,
+          attemptedKeysCount: attemptedProjectIds.size,
+          skippedKeysCount: skippedKeysInPass,
+          remainingBudgetMs: Math.max(0, modelDeadline - Date.now()),
+        });
       }
 
       if (
@@ -1613,6 +1830,7 @@ export async function executeGeminiStreamWithPool(
         10_000,
         Math.max(1_000, modelDeadline - Date.now() - minimumAttemptMs),
       );
+      options.onProgress?.(`Tất cả API key đều đang bận; thử lại lượt ${pass + 2}/${maxPoolPasses} sau ${Math.ceil(backoffMs / 1000)}s...`);
       await sleep(backoffMs, options.signal);
     }
 
@@ -1654,6 +1872,7 @@ export async function executeGeminiStreamWithPool(
       errorName: finalErrInfo.errorName,
       errorMessage: finalErrInfo.errorMessage,
       errorCategory: getErrorCategory(finalDetails),
+      schedulerSnapshot: scheduler.getDiagnosticsSnapshot(lastAttemptedModel, getModelQuota(lastAttemptedModel)),
     },
   );
   throw finalError;

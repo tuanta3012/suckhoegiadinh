@@ -8,6 +8,7 @@ import {
   findExistingHealthWorkspace,
   isLocalFolderId,
   isMissingWorkspaceError,
+  loadSharedAiResources,
   materializeLocalDriveMember,
   moveDriveFileToMember,
   openHealthWorkspace,
@@ -15,6 +16,7 @@ import {
   reconcileOrphanRawFilesForWorkspace,
   resetDriveAuthExpiredDebounceForTest,
   resolveSingleFamilyManifestFile,
+  saveSharedAiResources,
   stampHealthWorkspaceFolder,
   syncHealthWorkspaceMemberAssignments,
   trashOrUnlinkDriveFile,
@@ -1583,6 +1585,89 @@ describe('resolveSingleFamilyManifestFile', () => {
         'Google Drive từ chối phiên hiện tại. Hãy đăng nhập lại để cấp quyền Drive.',
       );
       expect(eventTypes).toContain('google-drive-auth-expired');
+    });
+  });
+
+  describe('loadSharedAiResources & saveSharedAiResources', () => {
+    const originalFetch = globalThis.fetch;
+
+    afterEach(() => {
+      globalThis.fetch = originalFetch;
+      vi.unstubAllGlobals();
+    });
+
+    it('persists independent analysisModel and summaryModel to Drive and loads legacy configs safely', async () => {
+      const store = new Map<string, string>();
+      const sessionMap = new Map<string, string>();
+      vi.stubGlobal('localStorage', {
+        getItem: (key: string) => store.get(key) ?? null,
+        setItem: (key: string, value: string) => {
+          store.set(key, String(value));
+        },
+        removeItem: (key: string) => {
+          store.delete(key);
+        },
+      });
+      vi.stubGlobal('sessionStorage', {
+        getItem: (key: string) => sessionMap.get(key) ?? null,
+        setItem: (key: string, value: string) => {
+          sessionMap.set(key, String(value));
+        },
+        removeItem: (key: string) => {
+          sessionMap.delete(key);
+        },
+      });
+
+      let savedPayload: Record<string, unknown> | null = null;
+      globalThis.fetch = vi.fn(async (input, init) => {
+        const url = String(input);
+        const method = init?.method || 'GET';
+        if (url.includes('/drive/v3/files?') && method === 'GET') {
+          return new Response(
+            JSON.stringify({ files: [{ id: 'ai-res-1', name: 'ai-resources.json', mimeType: 'application/json' }] }),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/files/ai-res-1?alt=media')) {
+          return new Response(
+            JSON.stringify({
+              schemaVersion: 1,
+              keys: ['AIzaSy-drive-key-1'],
+              analysisModel: 'gemini-helium',
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/upload/drive/v3/files/ai-res-1') && method === 'PATCH') {
+          const text = init?.body instanceof Blob ? await init.body.text() : String(init?.body || '');
+          const parts = Array.from(
+            text.matchAll(/Content-Type: application\/json[^\r\n]*\r\n\r\n([\s\S]*?)\r\n--/g),
+          ).map((m) => JSON.parse(m[1]));
+          savedPayload = parts.find((p) => 'schemaVersion' in p) || parts[parts.length - 1] || JSON.parse(text);
+          return new Response(JSON.stringify({ id: 'ai-res-1' }), { status: 200 });
+        }
+        throw new Error(`Unexpected request: ${method} ${url}`);
+      });
+
+      const loadedLegacy = await loadSharedAiResources('ws-folder-1');
+      expect(loadedLegacy).toEqual({
+        keys: ['AIzaSy-drive-key-1'],
+        analysisModel: 'gemini-helium',
+        summaryModel: 'gemini-helium',
+      });
+
+      await saveSharedAiResources(
+        'ws-folder-1',
+        ['AIzaSy-drive-key-1', 'AIzaSy-drive-key-2'],
+        'gemini-4-hydrogen',
+        'gemini-3.5-flash-lite',
+      );
+      expect(savedPayload).toMatchObject({
+        schemaVersion: 2,
+        keys: ['AIzaSy-drive-key-1', 'AIzaSy-drive-key-2'],
+        analysisModel: 'gemini-4-hydrogen',
+        summaryModel: 'gemini-3.5-flash-lite',
+      });
     });
   });
 });

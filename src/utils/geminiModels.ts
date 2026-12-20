@@ -15,17 +15,19 @@ export const ANALYSIS_MODEL_OPTIONS = [
   { value: 'gemini-3.5-flash-lite', label: 'gemini-3.5-flash-lite' },
 ] as const;
 
+export const SUMMARY_MODEL_OPTIONS = [
+  { value: 'gemini-helium', label: 'gemini-helium (Mặc định)' },
+  { value: 'gemini-4-hydrogen', label: 'gemini-4-hydrogen' },
+  { value: 'gemini-3.5-flash-lite', label: 'gemini-3.5-flash-lite' },
+] as const;
+
 export type AnalysisModelId = (typeof ANALYSIS_MODEL_OPTIONS)[number]['value'];
+export type SummaryModelId = (typeof SUMMARY_MODEL_OPTIONS)[number]['value'];
 
 export const DEFAULT_ANALYSIS_MODEL: AnalysisModelId = 'gemini-4-hydrogen';
+export const DEFAULT_SUMMARY_MODEL: SummaryModelId = 'gemini-helium';
 
-export const ANALYSIS_SUMMARY_MODEL_MAP: Record<AnalysisModelId, string> = {
-  'gemini-4-hydrogen': GEMINI_HELIUM_MODEL,
-  'gemini-helium': 'gemini-3.5-flash-lite',
-  'gemini-3.5-flash-lite': 'gemini-3.5-flash-lite',
-};
-
-const LEGACY_ANALYSIS_MODEL_ALIASES: Record<string, AnalysisModelId> = {
+const LEGACY_SELECTABLE_MODEL_ALIASES: Record<string, AnalysisModelId> = {
   'gemini-3.8-flash': 'gemini-4-hydrogen',
   'gemini-3.6-flash': 'gemini-4-hydrogen',
   'gemini-8-flash': 'gemini-4-hydrogen',
@@ -64,17 +66,27 @@ export function isSupportedAnalysisModel(value: unknown): value is AnalysisModel
   );
 }
 
+export function isSupportedSummaryModel(value: unknown): value is SummaryModelId {
+  return (
+    typeof value === 'string' &&
+    SUMMARY_MODEL_OPTIONS.some((option) => option.value === value)
+  );
+}
+
 export function normalizeAnalysisModelId(value: unknown): AnalysisModelId | undefined {
   if (typeof value !== 'string') return undefined;
   const normalized = value.trim().replace(/^models\//i, '').toLowerCase();
   if (!normalized) return undefined;
   if (isSupportedAnalysisModel(normalized)) return normalized;
-  return LEGACY_ANALYSIS_MODEL_ALIASES[normalized];
+  return LEGACY_SELECTABLE_MODEL_ALIASES[normalized];
 }
 
-export function getPairedSummaryModel(analysisModel?: string | null): string {
-  const resolved = normalizeAnalysisModelId(analysisModel) || DEFAULT_ANALYSIS_MODEL;
-  return ANALYSIS_SUMMARY_MODEL_MAP[resolved];
+export function normalizeSummaryModelId(value: unknown): SummaryModelId | undefined {
+  if (typeof value !== 'string') return undefined;
+  const normalized = value.trim().replace(/^models\//i, '').toLowerCase();
+  if (!normalized) return undefined;
+  if (isSupportedSummaryModel(normalized)) return normalized;
+  return LEGACY_SELECTABLE_MODEL_ALIASES[normalized];
 }
 
 export function normalizeModelName(model: unknown, defaultModel: string = DEFAULT_ANALYSIS_MODEL): string {

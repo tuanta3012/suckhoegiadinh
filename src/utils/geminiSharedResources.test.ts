@@ -36,14 +36,17 @@ vi.mock('./googleDriveService', () => ({
 
 import {
   getPreferredAnalysisModel,
+  getPreferredSummaryModel,
   getLocalSavedGeminiKeys,
   getSharedGeminiKeys,
   getSharedGeminiKeysForRequest,
   parseGeminiKeyInput,
   resetServerGeminiScheduler,
   setPreferredAnalysisModel,
+  setPreferredSummaryModel,
   setSharedGeminiKeys,
   testGeminiApiKey,
+  testGeminiApiKeysBatch,
   trackSharedGeminiKeysLoad,
 } from './geminiSharedResources';
 import { formatAnalysisModelShortLabel } from './geminiModels';
@@ -252,6 +255,72 @@ describe('shared Gemini resources', () => {
     setPreferredAnalysisModel('unknown-model');
     expect(getPreferredAnalysisModel()).toBe('gemini-4-hydrogen');
     vi.unstubAllGlobals();
+  });
+
+  it('persists supported summary model choices independently and defaults invalid values to gemini-helium', () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        store.set(key, String(value));
+      },
+      removeItem: (key: string) => {
+        store.delete(key);
+      },
+      clear: () => {
+        store.clear();
+      },
+    });
+    expect(getPreferredSummaryModel()).toBe('gemini-helium');
+
+    setPreferredSummaryModel('gemini-4-hydrogen');
+    expect(getPreferredSummaryModel()).toBe('gemini-4-hydrogen');
+
+    setPreferredSummaryModel('gemini-3.5-flash-lite');
+    expect(getPreferredSummaryModel()).toBe('gemini-3.5-flash-lite');
+
+    setPreferredSummaryModel('gemini-helium');
+    expect(getPreferredSummaryModel()).toBe('gemini-helium');
+
+    setPreferredSummaryModel('unknown-model');
+    expect(getPreferredSummaryModel()).toBe('gemini-helium');
+    vi.unstubAllGlobals();
+  });
+
+  it('tests API keys in bounded parallel batches and preserves order while isolating invalid/quota keys', async () => {
+    let activeCalls = 0;
+    let maxConcurrentCalls = 0;
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    vi.stubEnv('VITE_BACKEND_URL', '');
+    generateContentMock.mockImplementation(async (apiKey: string) => {
+      activeCalls += 1;
+      maxConcurrentCalls = Math.max(maxConcurrentCalls, activeCalls);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      activeCalls -= 1;
+      if (apiKey === 'key-invalid') {
+        throw Object.assign(new Error('API_KEY_INVALID'), { status: 400 });
+      }
+      if (apiKey === 'key-quota') {
+        throw Object.assign(new Error('You exceeded your current quota, check your plan and billing details'), { status: 429 });
+      }
+      return { text: 'OK' };
+    });
+
+    const batch = await testGeminiApiKeysBatch(
+      ['key-1', 'key-invalid', 'key-quota', 'key-4', 'key-5', 'key-6'],
+      3,
+    );
+
+    expect(maxConcurrentCalls).toBeLessThanOrEqual(3);
+    expect(batch.results).toHaveLength(6);
+    expect(batch.validCount).toBe(5);
+    expect(batch.quotaExhaustedCount).toBe(1);
+    expect(batch.failures).toHaveLength(1);
+    expect(batch.failures[0]).toContain('Key 2:');
+    expect(batch.results[0]).toMatchObject({ keyLabel: 'Key 1', valid: true, workingModel: 'gemini-3.5-flash-lite' });
+    expect(batch.results[1]).toMatchObject({ keyLabel: 'Key 2', valid: false, errorMessage: expect.stringContaining('API Key không hợp lệ') });
+    expect(batch.results[2]).toMatchObject({ keyLabel: 'Key 3', valid: true, quotaExhausted: true });
+    expect(batch.results[5]).toMatchObject({ keyLabel: 'Key 6', valid: true });
   });
 
   it('formats short display labels for supported deep analysis models', () => {

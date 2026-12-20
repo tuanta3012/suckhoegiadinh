@@ -223,6 +223,7 @@ const NON_CLINICAL_PROFILE_KEYS = new Set([
   'lastOcrCompletedAt',
   'aiAnalysisInvalidatedAt',
   'aiAnalysis',
+  'aiDeepAnalysis',
 ]);
 
 function logSearchIndexCacheWarning(message: string, error?: unknown): void {
@@ -1089,26 +1090,30 @@ function isSearchDocument(value: unknown): value is SearchDocument {
   );
 }
 
-function parsePersistedSearchIndex(
+type ParsedPersistedSearchIndexResult =
+  | { status: 'valid'; documents: SearchDocument[] }
+  | { status: 'corrupt' | 'stale_version' | 'stale_fingerprint'; documents: null };
+
+function parsePersistedSearchIndexDetailed(
   serialized: string,
   fingerprint: string,
-): SearchDocument[] | null {
+): ParsedPersistedSearchIndexResult {
   let value: unknown;
   try {
     value = JSON.parse(serialized);
   } catch {
-    return null;
+    return { status: 'corrupt', documents: null };
   }
-  if (
-    !isRecord(value) ||
-    value.version !== SEARCH_INDEX_SCHEMA_VERSION ||
-    value.fingerprint !== fingerprint ||
-    !Array.isArray(value.documents) ||
-    !value.documents.every(isSearchDocument)
-  ) {
-    return null;
+  if (!isRecord(value) || !Array.isArray(value.documents) || !value.documents.every(isSearchDocument)) {
+    return { status: 'corrupt', documents: null };
   }
-  return value.documents;
+  if (value.version !== SEARCH_INDEX_SCHEMA_VERSION) {
+    return { status: 'stale_version', documents: null };
+  }
+  if (value.fingerprint !== fingerprint) {
+    return { status: 'stale_fingerprint', documents: null };
+  }
+  return { status: 'valid', documents: value.documents };
 }
 
 function extractClinicalFingerprintPayload(entry: HealthAssistantProfileInput): Record<string, unknown> {
@@ -1160,9 +1165,20 @@ async function warmProfileSearchIndex(
     try {
       const serialized = await cache.get(member.id);
       if (serialized !== null) {
-        restoredDocuments = parsePersistedSearchIndex(serialized, fingerprint);
-        if (!restoredDocuments) {
-          logSearchIndexCacheWarning('Cache chỉ mục đã cũ hoặc không hợp lệ; đang dựng lại từ hồ sơ nguồn.');
+        const parsed = parsePersistedSearchIndexDetailed(serialized, fingerprint);
+        if (parsed.status === 'valid') {
+          restoredDocuments = parsed.documents;
+        } else if (parsed.status === 'corrupt') {
+          logSearchIndexCacheWarning('Cache chỉ mục không đúng định dạng; đang dựng lại từ hồ sơ nguồn.', {
+            memberId: member.id,
+          });
+        } else {
+          digitizationLogger.log(
+            'info',
+            'health_assistant_index_cache',
+            'Cache chỉ mục đã cũ do dữ liệu cập nhật; đang dựng lại từ hồ sơ nguồn.',
+            { memberId: member.id, reason: parsed.status },
+          );
         }
       }
     } catch (error) {

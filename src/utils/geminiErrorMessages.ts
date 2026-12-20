@@ -50,7 +50,7 @@ export function cleanErrorMessage(rawMessage?: string): string {
     return 'Mô hình AI đã chọn hiện chưa được hỗ trợ hoặc không khả dụng trên API key của bạn (404). Vui lòng chọn model khác trong Tài nguyên AI.';
   }
   if (/DEADLINE_EXCEEDED|504|Deadline expired|deadline|attempt timed out|stream timed out|vượt quá thời gian chờ/i.test(msg)) {
-    return 'Yêu cầu AI xử lý bị quá thời gian chờ phản hồi (504 Timeout). Vui lòng thử lại hoặc hệ thống sẽ tự chuyển mô hình dự phòng.';
+    return 'Yêu cầu AI xử lý bị quá thời gian chờ phản hồi (504 Timeout). Vui lòng thử lại hoặc chọn model khác trong Tài nguyên AI.';
   }
   if (/signal is aborted without reason|the operation was aborted|client disconnected|gemini request was cancelled|gemini stream was cancelled/i.test(msg)) {
     return 'Yêu cầu AI đã bị hủy hoặc ngắt kết nối trước khi hoàn tất. Vui lòng thử lại.';

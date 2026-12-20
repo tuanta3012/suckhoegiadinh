@@ -28,7 +28,12 @@ import {
   TASK_MODELS,
   testGeminiApiKeyDirect,
 } from './src/utils/geminiUnifiedExecutor.ts';
-import { getPairedSummaryModel, normalizeAnalysisModelId, normalizeModelName } from './src/utils/geminiModels.ts';
+import {
+  DEFAULT_SUMMARY_MODEL,
+  normalizeAnalysisModelId,
+  normalizeModelName,
+  normalizeSummaryModelId,
+} from './src/utils/geminiModels.ts';
 import {
   buildComprehensiveAnalysisPrompt,
   buildRefinePrompt,
@@ -689,11 +694,10 @@ async function startServer() {
       const { member, profile } = req.body;
       const memberName = member?.name || 'Thành viên';
 
-      const pairedSummaryDefault = getPairedSummaryModel(req.body.analysisModel);
       const lockedSummaryModel =
-        typeof req.body.model === 'string' && req.body.model.trim()
-          ? normalizeModelName(req.body.model, pairedSummaryDefault)
-          : pairedSummaryDefault;
+        (typeof req.body.model === 'string' && req.body.model.trim()
+          ? normalizeSummaryModelId(req.body.model) || normalizeModelName(req.body.model, DEFAULT_SUMMARY_MODEL)
+          : undefined) || DEFAULT_SUMMARY_MODEL;
 
       const { text, modelUsed } = await executeGeminiWithPool({
         task: 'summary',
@@ -786,8 +790,8 @@ async function startServer() {
         });
       }
 
-      const { text, modelUsed } = await executeGeminiWithPool({
-        task: 'analysis',
+      const executorOptions = {
+        task: 'analysis' as const,
         contents: [{ text: promptText }],
         requestId: getGeminiRequestId(res),
         responseMimeType: 'application/json',
@@ -799,17 +803,25 @@ async function startServer() {
         timeoutMs: GEMINI_TIMEOUTS.analysisTotalMs,
         signal,
         clientGeminiKeys: resolveServerGeminiKeys(req.body.clientGeminiKeys),
-        onProgress: (message) => {
+        onProgress: (message: string) => {
           if (req.body.stream || res.headersSent) {
             writeSse(res, { type: 'progress', message });
           }
         },
-        onAttempt: (attempt) => {
+        onAttempt: (attempt: unknown) => {
           if (req.body.stream || res.headersSent) {
             writeSse(res, { type: 'attempt', attempt });
           }
         },
-      });
+        onFirstChunk: (info: { model: string; projectId: string; ttftMs: number; firstChunkLength: number }) => {
+          if (req.body.stream || res.headersSent) {
+            writeSse(res, { type: 'first_chunk', info });
+          }
+        },
+      };
+      const { text, modelUsed } = req.body.stream
+        ? await executeGeminiStreamWithPool(executorOptions, () => {})
+        : await executeGeminiWithPool(executorOptions);
 
       const parsed = parseJsonSafely(text);
       const normalized = normalizeComprehensiveAnalysisPayload(parsed, memberName);

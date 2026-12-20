@@ -286,17 +286,18 @@ import {
 import { useConfirmDialog } from '../context/ConfirmDialogContext';
 import { isDriveAuthExpiredNotice, isUpstreamQuotaOrTransientNotice } from '../context/ToastContext';
 import { digitizationLogger, type DigitizationLogEntry } from '../utils/digitizationLogger';
-import { buildApiUrl } from '../utils/apiConfig';
+import { buildApiUrl, hasConfiguredBackendUrl } from '../utils/apiConfig';
 import {
   getPreferredAnalysisModel,
+  getPreferredSummaryModel,
   getSharedGeminiKeys,
   setPreferredAnalysisModel,
+  setPreferredSummaryModel,
   setSharedGeminiKeys,
   trackSharedGeminiKeysLoad,
 } from '../utils/geminiSharedResources';
 import {
   formatAnalysisModelShortLabel,
-  getPairedSummaryModel,
 } from '../utils/geminiModels';
 import { clearLegacyHealthDemoData } from '../utils/legacyHealthDemo';
 import { compressImageIfNeeded } from '../utils/imageCompressor';
@@ -1928,12 +1929,12 @@ export function HealthDashboard({
   async function summarizeAndSaveLatestProfile(
     member: FamilyMember,
     profile: HealthProfile,
-    analysisModel?: string,
+    summaryModel: string = getPreferredSummaryModel(),
   ): Promise<HealthProfile | null> {
     let sourceProfile = profile;
     for (let attempt = 0; attempt < 3; attempt++) {
       const sourceSnapshot = createNarrativeSummarySourceSnapshot(sourceProfile);
-      const narrative = await summarizeHealthProfile(member, sourceProfile, analysisModel);
+      const narrative = await summarizeHealthProfile(member, sourceProfile, summaryModel);
       const sourceDataUpdatedAt = getProfileDataUpdatedAt(sourceProfile);
       const sourceDataEpoch = sourceDataUpdatedAt ? Date.parse(sourceDataUpdatedAt) : 0;
       const narrativeUpdatedAt = new Date(
@@ -2100,11 +2101,12 @@ export function HealthDashboard({
           let aiAnalysisInvalidatedAt: string | undefined = pipelineNow;
 
           if (autoDeepAnalysisRef.current) {
+            const preferredSummaryModel = getPreferredSummaryModel();
             const preferredModel = getPreferredAnalysisModel();
             const summarySaved = await summarizeAndSaveLatestProfile(
               targetMember,
               invalidatedProfile,
-              preferredModel,
+              preferredSummaryModel,
             );
             if (!summarySaved) {
               failedAnalysisMembers.push(targetMember.name);
@@ -2116,7 +2118,7 @@ export function HealthDashboard({
                 'info',
                 'auto_deep_analysis_start',
                 `Bắt đầu phân tích 4 lớp tự động cho ${targetMember.name}.`,
-                { memberId, model: preferredModel },
+                { memberId, model: preferredModel, summaryModel: preferredSummaryModel },
               );
               const deepRes = await analyzeComprehensiveHealth(targetMember, summarySaved, preferredModel);
               const resolvedModel = deepRes.result.modelUsed || deepRes.modelUsed;
@@ -4318,9 +4320,10 @@ export function HealthDashboard({
       driveAuthorized && workspace && workspace.rootFolderId !== 'local_offline_workspace'
         ? workspace.rootFolderId
         : 'local_offline_workspace';
-    const loading = loadSharedAiResources(folderId).then(async ({ keys, analysisModel }) => {
+    const loading = loadSharedAiResources(folderId).then(async ({ keys, analysisModel, summaryModel }) => {
       if (!active) return;
       await setSharedGeminiKeys(keys);
+      if (summaryModel) setPreferredSummaryModel(summaryModel);
       if (analysisModel) setPreferredAnalysisModel(analysisModel);
     });
     trackSharedGeminiKeysLoad(loading);
@@ -10726,7 +10729,10 @@ export function HealthDashboard({
     setIsPttPressed(false);
     voiceControllerRef.current?.setPushToTalkActive(false);
   }
-  async function handleAiSummary(model: string = getPreferredAnalysisModel()) {
+  async function handleAiSummary(
+    model: string = getPreferredAnalysisModel(),
+    summaryModel: string = getPreferredSummaryModel(),
+  ) {
     if (!selectedMember || !selectedProfile) return;
     if (isSyncingRef.current || isLoadingRef.current) {
       showToast('Đang đồng bộ dữ liệu với Drive, vui lòng chờ giây lát rồi thử lại.', 'info');
@@ -10738,7 +10744,11 @@ export function HealthDashboard({
     const analysisTimer = digitizationLogger.startTimer();
     let currentStep: 'load-latest-profile' | 'summarize' | 'analyze-comprehensive' | 'save' =
       'load-latest-profile';
-    digitizationLogger.log('info', 'analysis', `Bắt đầu phân tích chuyên sâu (${model})`, { memberId: selectedMember.id, model });
+    digitizationLogger.log('info', 'analysis', `Bắt đầu phân tích chuyên sâu (${model})`, {
+      memberId: selectedMember.id,
+      model,
+      summaryModel,
+    });
     
     try {
       let analysisProfile = profilesRef.current[selectedMember.id] || selectedProfile;
@@ -10755,16 +10765,33 @@ export function HealthDashboard({
         profilesRef.current = { ...profilesRef.current, [selectedMember.id]: analysisProfile };
         setProfiles((previous) => ({ ...previous, [selectedMember.id]: analysisProfile }));
       }
-      const summaryModel = getPairedSummaryModel(model);
       const summaryModelLabel = formatAnalysisModelShortLabel(summaryModel);
       const analysisModelLabel = formatAnalysisModelShortLabel(model);
-      if (!isNarrativeSummaryCurrent(analysisProfile)) {
+      const summaryIsCurrent = isNarrativeSummaryCurrent(analysisProfile);
+      const narrativeUpdatedAt = analysisProfile.summary?.narrativeUpdatedAt;
+      const dataUpdatedAt = getProfileDataUpdatedAt(analysisProfile);
+      digitizationLogger.log(
+        'info',
+        'summary_freshness_check',
+        summaryIsCurrent
+          ? 'Bản tóm tắt hiện tại đã khớp dữ liệu hồ sơ mới nhất; bỏ qua bước tóm tắt.'
+          : 'Bản tóm tắt chưa khớp dữ liệu mới; chạy tóm tắt trước khi phân tích 4 lớp.',
+        {
+          memberId: selectedMember.id,
+          isCurrent: summaryIsCurrent,
+          narrativeUpdatedAt: narrativeUpdatedAt || null,
+          dataUpdatedAt: dataUpdatedAt || null,
+          summaryModel,
+          analysisModel: model,
+        },
+      );
+      if (!summaryIsCurrent) {
         currentStep = 'summarize';
         showToast(
           `Đang tóm tắt hồ sơ bằng Gemini ${summaryModelLabel} trước khi phân tích...`,
           'info',
         );
-        const savedSummary = await summarizeAndSaveLatestProfile(selectedMember, analysisProfile, model);
+        const savedSummary = await summarizeAndSaveLatestProfile(selectedMember, analysisProfile, summaryModel);
         if (!savedSummary) {
           throw new Error('Không xác nhận được bản tóm tắt mới nhất; chưa thể chạy phân tích 4 lớp.');
         }
@@ -10803,7 +10830,18 @@ export function HealthDashboard({
       const saved = await saveHealthProfile(selectedMember.profileFileId, updated);
       profilesRef.current = { ...profilesRef.current, [selectedMember.id]: saved };
       setProfiles((prev) => ({ ...prev, [selectedMember.id]: saved }));
-      digitizationLogger.log('info', 'analysis', 'Hoàn tất phân tích chuyên sâu', { memberId: selectedMember.id, model: deepRes.modelUsed || model }, analysisTimer());
+      digitizationLogger.log(
+        'info',
+        'analysis',
+        'Hoàn tất phân tích chuyên sâu',
+        {
+          memberId: selectedMember.id,
+          model: deepRes.modelUsed || model,
+          summaryModel,
+          summarySkipped: summaryIsCurrent,
+        },
+        analysisTimer(),
+      );
       showToast(`Đã hoàn tất phân tích 4 lớp y khoa chuyên sâu bằng Gemini ${analysisModelLabel}!`, 'success');
     } catch (error) {
       const rawMsg = error instanceof Error ? error.message : 'Không thể tạo tổng kết bệnh án.';
@@ -10816,6 +10854,7 @@ export function HealthDashboard({
         {
           memberId: selectedMember.id,
           model,
+          summaryModel,
           step: currentStep,
           errorName: error instanceof Error ? error.name : 'UnknownError',
           errorMessage: rawMsg,
@@ -11367,29 +11406,39 @@ export function HealthDashboard({
                         let serverLogs: DigitizationLogEntry[] | undefined;
                         let serverTraces: any[] | undefined;
                         let serverLogsFetchError: string | undefined;
+                        let serverLogsSkippedReason: string | undefined;
                         let backendLogsUrl = '';
-                        try {
-                          backendLogsUrl = buildApiUrl('/api/gemini/digitization-logs');
-                          const controller = new AbortController();
-                          const timer = window.setTimeout(() => controller.abort(), 4_000);
+                        const isNativeOrPackagedApp =
+                          Capacitor.isNativePlatform() ||
+                          import.meta.env.VITE_APP_MODE === 'apk' ||
+                          import.meta.env.VITE_APP_MODE === 'play';
+                        const shouldFetchServerLogs = !isNativeOrPackagedApp || hasConfiguredBackendUrl();
+                        if (shouldFetchServerLogs) {
                           try {
-                            const res = await fetch(backendLogsUrl, { signal: controller.signal });
-                            if (res.ok) {
-                              const payload = await res.json();
-                              if (Array.isArray(payload?.logs)) {
-                                serverLogs = payload.logs as DigitizationLogEntry[];
+                            backendLogsUrl = buildApiUrl('/api/gemini/digitization-logs');
+                            const controller = new AbortController();
+                            const timer = window.setTimeout(() => controller.abort(), 4_000);
+                            try {
+                              const res = await fetch(backendLogsUrl, { signal: controller.signal });
+                              if (res.ok) {
+                                const payload = await res.json();
+                                if (Array.isArray(payload?.logs)) {
+                                  serverLogs = payload.logs as DigitizationLogEntry[];
+                                }
+                                if (Array.isArray(payload?.traces)) {
+                                  serverTraces = payload.traces;
+                                }
+                              } else {
+                                serverLogsFetchError = `HTTP ${res.status}`;
                               }
-                              if (Array.isArray(payload?.traces)) {
-                                serverTraces = payload.traces;
-                              }
-                            } else {
-                              serverLogsFetchError = `HTTP ${res.status}`;
+                            } finally {
+                              window.clearTimeout(timer);
                             }
-                          } finally {
-                            window.clearTimeout(timer);
+                          } catch (fetchErr) {
+                            serverLogsFetchError = fetchErr instanceof Error ? fetchErr.message : String(fetchErr);
                           }
-                        } catch (fetchErr) {
-                          serverLogsFetchError = fetchErr instanceof Error ? fetchErr.message : String(fetchErr);
+                        } else {
+                          serverLogsSkippedReason = 'direct_apk_no_backend_url';
                         }
 
                         const success = await digitizationLogger.exportLogsAsFile(serverLogs, {
@@ -11397,9 +11446,14 @@ export function HealthDashboard({
                           memberCount: members.length,
                           workspaceRoot: workspace?.rootFolderId,
                           configuredGeminiKeyCount: getSharedGeminiKeys().length,
+                          aiResourcesConfig: {
+                            summaryModel: getPreferredSummaryModel(),
+                            analysisModel: getPreferredAnalysisModel(),
+                          },
                           backendLogsUrl: backendLogsUrl || undefined,
                           serverLogsCount: serverLogs?.length ?? 0,
                           serverTracesCount: serverTraces?.length ?? 0,
+                          serverLogsSkippedReason,
                           serverLogsFetchError,
                         }, serverTraces);
                         if (success) {

@@ -250,12 +250,24 @@ class DigitizationLogger {
           directory: Directory.Cache,
           encoding: Encoding.UTF8,
         });
-        await Share.share({
-          title: 'Nhật ký hoạt động Sức Khỏe Gia Đình',
-          text: `Tệp log chẩn đoán AI & số hóa y tế (${finalLogs.length} sự kiện).`,
-          url: file.uri,
-          dialogTitle: 'Chia sẻ hoặc lưu tệp log',
-        });
+        try {
+          await Share.share({
+            title: 'Nhật ký hoạt động Sức Khỏe Gia Đình',
+            text: `Tệp log chẩn đoán AI & số hóa y tế (${finalLogs.length} sự kiện).`,
+            url: file.uri,
+            dialogTitle: 'Chia sẻ hoặc lưu tệp log',
+          });
+        } catch (shareErr) {
+          const shareMsg = shareErr instanceof Error ? shareErr.message : String(shareErr);
+          if (/cancel|dismiss|aborted/i.test(shareMsg)) {
+            this.log('info', 'log_export_share_cancelled', 'Người dùng đã đóng hộp thoại chia sẻ file log.', {
+              fileName,
+              uri: file.uri,
+            });
+            return true;
+          }
+          throw shareErr;
+        }
         return true;
       }
 
@@ -272,7 +284,12 @@ class DigitizationLogger {
       setTimeout(() => URL.revokeObjectURL(url), 1000);
       return true;
     } catch (e) {
+      const errMsg = e instanceof Error ? e.message : String(e);
       console.error('[DigitizationLogger] Failed to export logs:', e);
+      this.log('error', 'log_export_failed', `Không thể xuất tệp log: ${errMsg}`, {
+        errorName: e instanceof Error ? e.name : 'UnknownError',
+        errorMessage: errMsg,
+      });
       return false;
     }
   }

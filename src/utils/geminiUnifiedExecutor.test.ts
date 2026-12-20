@@ -25,6 +25,7 @@ import {
   describeGeminiError,
   executeGeminiStreamWithPool,
   executeGeminiWithPool,
+  GEMINI_TIMEOUTS,
   GeminiToolCallsPendingError,
   getTaskQuota,
   getModelQuota,
@@ -962,6 +963,58 @@ describe('Gemini unified executor', () => {
 
     const callConfig = generateContentMock.mock.calls[0][0].config;
     expect(callConfig.thinkingConfig).toEqual({ thinkingLevel: 'HIGH' });
+  });
+
+  it('configures extended deep-analysis timeout budgets and accurate 504 error messaging without false auto-fallback promises', () => {
+    expect(GEMINI_TIMEOUTS.analysisAttemptMs).toBe(75_000);
+    expect(GEMINI_TIMEOUTS.analysisTotalMs).toBe(270_000);
+    const timeoutMsg = cleanErrorMessage('504 DEADLINE_EXCEEDED');
+    expect(timeoutMsg).toContain('504 Timeout');
+    expect(timeoutMsg).not.toMatch(/tự chuyển/i);
+  });
+
+  it('emits onFirstChunk and rich attempt telemetry while letting active streams finish cleanly', async () => {
+    generateContentStreamMock.mockImplementationOnce(async () => ({
+      async *[Symbol.asyncIterator]() {
+        yield { text: '{"healthScore":90,' };
+        yield { text: '"overallAssessment":"Tốt"}' };
+      },
+    }));
+
+    const firstChunkEvents: Array<{ model: string; projectId: string; ttftMs: number; firstChunkLength: number }> = [];
+    const attempts: Array<{ thinkingLevel?: string; streaming?: boolean; chunkCount?: number; responseChars?: number; pass?: number }> = [];
+    const requestContext = createGeminiRequestContext([
+      'AIzaSy-stream-telemetry-key-01234567890123456789',
+    ]);
+
+    const res = await executeGeminiStreamWithPool(
+      {
+        task: 'analysis',
+        preferredModel: 'gemini-4-hydrogen',
+        fallbackModels: [],
+        contents: [{ text: 'Deep stream' }],
+        requestContext,
+        onFirstChunk: (info) => firstChunkEvents.push(info),
+        onAttempt: (attempt) => attempts.push(attempt),
+      },
+      () => {},
+    );
+
+    expect(res.text).toBe('{"healthScore":90,"overallAssessment":"Tốt"}');
+    expect(firstChunkEvents).toHaveLength(1);
+    expect(firstChunkEvents[0]).toMatchObject({
+      model: 'gemini-4-hydrogen',
+      projectId: 'account-1',
+      firstChunkLength: '{"healthScore":90,'.length,
+    });
+    expect(attempts).toHaveLength(1);
+    expect(attempts[0]).toMatchObject({
+      thinkingLevel: 'HIGH',
+      streaming: true,
+      chunkCount: 2,
+      responseChars: res.text.length,
+      pass: 1,
+    });
   });
 });
 
