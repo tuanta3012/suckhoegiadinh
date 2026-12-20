@@ -1824,6 +1824,31 @@ function evaluateRefRangeStatus(
   const parsedPrimary = parseMetricNumericWithOperator(metric.value);
   if (!parsedPrimary) return undefined;
 
+  if (
+    /^(?:âm\s*tính(?:\s*\(\s*-\s*\))?|am\s*tinh(?:\s*\(\s*-\s*\))?|negative(?:\s*\(\s*-\s*\))?|non[- ]?reactive|none|nil|absent|not\s*detected|not\s*seen|không\s*(?:phát\s*hiện|thấy|phản\s*ứng|có)?|khong\s*(?:phat\s*hien|thay|phan\s*ung|co)?|\(\s*-\s*\)|-)$/i.test(
+      normalized,
+    )
+  ) {
+    if (parsedPrimary.op === '<' || parsedPrimary.op === '<=') {
+      return 'normal';
+    }
+    if (parsedPrimary.op === '>' || parsedPrimary.op === '>=') {
+      return 'warning_high';
+    }
+    return parsedPrimary.num > 0 ? 'warning_high' : 'normal';
+  }
+
+  const exactZeroMatch = normalized.match(/^0(?:\s+([a-zA-Zµμ/%^0-9\/]+))?$/);
+  if (exactZeroMatch) {
+    if (parsedPrimary.op === '<' || parsedPrimary.op === '<=') {
+      return parsedPrimary.num <= 0 ? 'normal' : undefined;
+    }
+    if (parsedPrimary.op === '>' || parsedPrimary.op === '>=') {
+      return 'warning_high';
+    }
+    return parsedPrimary.num > 0 ? 'warning_high' : 'normal';
+  }
+
   const stdKey = getHealthMetricStandardKey(metric);
   const canonicalTargetUnit = CANONICAL_DISPLAY_UNIT_BY_KEY[stdKey] || metric.secondaryUnit || '';
 

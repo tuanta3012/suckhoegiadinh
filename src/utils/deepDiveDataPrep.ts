@@ -44,6 +44,44 @@ function isCoreIndicator(key: string, name: string): boolean {
   return CORE_INDICATOR_KEYWORDS.some((kw) => normKey.includes(kw) || normName.includes(kw));
 }
 
+const LOW_YIELD_ECHO_GEOMETRY_KEYS = new Set([
+  'AO', 'LAD', 'IVSD', 'LVIDD', 'LVPWD', 'IVSS', 'LVIDS', 'LVPWS',
+  'RWT', 'LVM', 'RV', 'TAPSE',
+  'E_VAN_HAI_LA', 'A_VAN_HAI_LA', 'DT', 'E_A', 'E_MED', 'E_LAT', 'E_E',
+  'VP_VAN_HAI_LA', 'GP_VAN_HAI_LA',
+  'VP_VAN_DONG_MACH_CHU', 'GP_VAN_DONG_MACH_CHU',
+  'TRVMAX', 'VP_VAN_DONG_MACH_PHOI', 'GP_VAN_DONG_MACH_PHOI',
+]);
+
+const HEADLINE_SUMMARY_PANEL_KEYS = new Set([
+  'GLUCOSE', 'HBA1C', 'CREATININ', 'EGFR', 'ACID_URIC',
+  'AST', 'ALT', 'GGT',
+  'CHOLESTEROL', 'LDL_C', 'HDL_C', 'TRIGLYCERID',
+  'TSH', 'FT4',
+  'WBC', 'HGB', 'PLT',
+  'VITAMIN_D', 'HBSAG', 'HBSAB', 'URINE_PRO',
+]);
+
+const PRIMARY_CLINICAL_PANEL_KEYS = new Set([
+  ...HEADLINE_SUMMARY_PANEL_KEYS,
+  'UREA', 'ALP', 'BILIRUBIN_TOTAL', 'ALBUMIN', 'PROTEIN_TOTAL',
+  'FT3', 'RBC', 'HCT', 'HCV_AB', 'CRP', 'FERRITIN', 'IRON',
+  'BLOOD_GROUP', 'RH_FACTOR',
+  'CA_125', 'CA_15_3', 'CA_19_9', 'CEA', 'AFP', 'CYFRA_21_1', 'PSA_TOTAL',
+]);
+
+const LOW_YIELD_SUB_METRIC_KEYS = new Set([
+  'NEU_#', 'LYM_#', 'MONO_#', 'EOS_#', 'BASO_#', 'IG_#', 'IG_PCT',
+  'NRBC', 'NRBC_PCT',
+  'RDW_CV', 'RDW_SD', 'MPV', 'PDW', 'P_LCR', 'PCT', 'MCH', 'MCHC',
+  'EAG', 'CHOL_HDL_RATIO', 'LDL_HDL_RATIO', 'TG_HDL_RATIO', 'NON_HDL_C',
+  'BILIRUBIN_DIRECT', 'BILIRUBIN_INDIRECT',
+]);
+
+function isLowYieldNormalMetricKey(key: string): boolean {
+  return LOW_YIELD_SUB_METRIC_KEYS.has(key) || (key.startsWith('URINE_') && key !== 'URINE_PRO');
+}
+
 function resolveMemberGender(member: any, profile: any): 'male' | 'female' | 'other' | undefined {
   const candidates = [member?.gender, profile?.member?.gender];
   return candidates.find(
@@ -366,6 +404,14 @@ export function prepareDataForDeepDive(member: any, profile: any) {
     else historicalBefore3YearsCount++;
 
     const distilled = distillHealthEventForDisplay(evt);
+    const hasCardiacEchoContext =
+      distilled.imagingResults.some((img) =>
+        /\b(sieu am tim|echocardiogram|doppler tim)\b/i.test(normalizeMedicalText(img.modality)),
+      ) ||
+      distilled.metrics.filter((metric) =>
+        LOW_YIELD_ECHO_GEOMETRY_KEYS.has(getHealthMetricStandardKey(metric).toUpperCase()),
+      ).length >= 4;
+
     const candidateMetrics: PreDistilledMetricEntry[] = distilled.metrics
       .map((m: HealthMetric): PreDistilledMetricEntry | null => {
         const displayOrRaw = distilled.metricDisplayNames.get(m) || String(m.name || '');
@@ -379,6 +425,15 @@ export function prepareDataForDeepDive(member: any, profile: any) {
               ? 'abnormal'
               : 'unknown';
         const isCore = isCoreIndicator(standardKey, cleanName);
+        if (
+          hasCardiacEchoContext &&
+          LOW_YIELD_ECHO_GEOMETRY_KEYS.has(standardKey) &&
+          !isAbnormal &&
+          !m.needsReview &&
+          !isCore
+        ) {
+          return null;
+        }
         if (!(inFocus3Y || isAbnormal || isCore || m.needsReview)) {
           return null;
         }
@@ -443,7 +498,9 @@ export function prepareDataForDeepDive(member: any, profile: any) {
 
   const dynamicSeriesKeys = new Set<string>();
   for (const [seriesKey, stat] of seriesStats.entries()) {
+    const isLowYieldSeries = isLowYieldNormalMetricKey(seriesKey);
     const hasNotableNumericChange =
+      !isLowYieldSeries &&
       stat.minVal !== undefined &&
       stat.maxVal !== undefined &&
       stat.maxVal !== stat.minVal &&
@@ -498,17 +555,23 @@ export function prepareDataForDeepDive(member: any, profile: any) {
       const stat = seriesStats.get(m.seriesKey);
       return stat?.latestEventIndex === eventIdx;
     });
+    const scoreMetricForDeepDive = (m: PreDistilledMetricEntry): number => {
+      if (m.isAbnormal || m.needsReview) {
+        return 100 + (HEADLINE_SUMMARY_PANEL_KEYS.has(m.key) ? 15 : PRIMARY_CLINICAL_PANEL_KEYS.has(m.key) ? 10 : 0);
+      }
+      let score = 0;
+      if (HEADLINE_SUMMARY_PANEL_KEYS.has(m.key)) score += 35;
+      else if (PRIMARY_CLINICAL_PANEL_KEYS.has(m.key)) score += 20;
+      if (dynamicSeriesKeys.has(m.seriesKey)) score += 10;
+      if (m.isCore) score += 5;
+      if (isLowYieldNormalMetricKey(m.key)) score -= 10;
+      return score;
+    };
     const keepSet =
       candidateForEvent.length > metricCap
         ? new Set(
             [...candidateForEvent]
-              .sort((a, b) => {
-                const score = (m: PreDistilledMetricEntry) =>
-                  (m.isAbnormal || m.needsReview ? 4 : 0) +
-                  (dynamicSeriesKeys.has(m.seriesKey) ? 2 : 0) +
-                  (m.isCore ? 1 : 0);
-                return score(b) - score(a);
-              })
+              .sort((a, b) => scoreMetricForDeepDive(b) - scoreMetricForDeepDive(a))
               .slice(0, metricCap),
           )
         : null;
@@ -592,8 +655,15 @@ export function prepareDataForDeepDive(member: any, profile: any) {
         }
       : undefined;
 
+    const guidanceCorpus = [
+      distilled.advice || '',
+      distilled.recommendations.join(' '),
+      distilled.notes || '',
+    ]
+      .filter(Boolean)
+      .join(' ');
     const extractedData = boundExtractedData(
-      distillMedicalExtractedDataForDeepDive(evt, distilled.advice || ''),
+      distillMedicalExtractedDataForDeepDive(evt, guidanceCorpus),
     );
 
     const physicalExam = evt.physicalExam;
@@ -782,12 +852,181 @@ export function prepareDataForDeepDive(member: any, profile: any) {
 
 export function prepareNarrativeSummaryInput(member: unknown, profile: unknown) {
   const prepared = prepareDataForDeepDive(member, profile);
-  if (!prepared.summary) return prepared;
 
-  const summary = { ...prepared.summary };
-  delete summary.narrative;
-  delete summary.narrativeUpdatedAt;
-  return { ...prepared, summary };
+  const summary = prepared.summary
+    ? (() => {
+        const nextSummary = { ...prepared.summary };
+        delete nextSummary.narrative;
+        delete nextSummary.narrativeUpdatedAt;
+        return nextSummary;
+      })()
+    : undefined;
+
+  const recordedPersonalContext = Object.fromEntries(
+    Object.entries(prepared.personalContext || {}).filter(([, val]) => val?.status === 'recorded'),
+  );
+
+  const activeMedsCompact = prepared.currentMedicationContext.activeAccordingToAppSchedule
+    .slice(0, 10)
+    .map((m) => ({
+      name: m.name,
+      ...(m.dosage ? { dosage: m.dosage } : {}),
+      startDate: m.startDate,
+      maintenance: m.maintenance,
+    }));
+
+  const latestRxCompact = prepared.currentMedicationContext.latestRecordedPrescription
+    ? {
+        eventDate: prepared.currentMedicationContext.latestRecordedPrescription.eventDate,
+        eventTitle: prepared.currentMedicationContext.latestRecordedPrescription.eventTitle,
+        medications: prepared.currentMedicationContext.latestRecordedPrescription.medications
+          .slice(0, 8)
+          .map((m) => ({
+            name: m.name,
+            ...(m.dosage ? { dosage: m.dosage } : {}),
+          })),
+      }
+    : undefined;
+
+  const scoreNarrativePathologyKey = (rawKey: string): number => {
+    const k = normalizeContextKey(rawKey);
+    if (/ket luan|pathologicaldiagnosis|pathologicalconclusion|pathologyresult|ket qua giai phau|ket qua cat lanh/.test(k)) {
+      return 3;
+    }
+    if (/vi the|dai the|immunohistochemistry|margins|dien cat|histolog|microscopic|gross/.test(k)) {
+      return 2;
+    }
+    if (/vi tri|biopsy site|sinh thiet/.test(k)) {
+      return 1;
+    }
+    if (/nhuom|staining|pathcode|ma so lame|lame/.test(k)) {
+      return -1;
+    }
+    return 0;
+  };
+
+  const totalPreparedEvents = prepared.tm.length;
+  const compactEvents = prepared.tm.map((evt, idx) => {
+    const isLatestEvent = idx === totalPreparedEvents - 1;
+    const isLatestWindow = idx >= Math.max(0, totalPreparedEvents - 3);
+    const metricLimit = isLatestEvent ? 20 : 12;
+    const rawMetrics = evt.metrics || [];
+    const scoreNarrativeMetric = (m: (typeof rawMetrics)[number]): number => {
+      const isFlagged = Boolean(m.needsReview || (m.st !== 'normal' && m.st !== 'unknown'));
+      if (isFlagged) {
+        return 100 + (HEADLINE_SUMMARY_PANEL_KEYS.has(m.key) ? 15 : PRIMARY_CLINICAL_PANEL_KEYS.has(m.key) ? 10 : 0);
+      }
+      let score = 0;
+      if (HEADLINE_SUMMARY_PANEL_KEYS.has(m.key)) score += 35;
+      else if (PRIMARY_CLINICAL_PANEL_KEYS.has(m.key)) score += 20;
+      if (isCoreIndicator(m.key, m.name)) score += 5;
+      if (isLowYieldNormalMetricKey(m.key)) score -= 10;
+      return score;
+    };
+    const prioritizedMetrics = rawMetrics
+      .filter((m) => {
+        const isFlagged = m.needsReview || (m.st !== 'normal' && m.st !== 'unknown');
+        return isFlagged || isLatestEvent;
+      })
+      .sort((a, b) => scoreNarrativeMetric(b) - scoreNarrativeMetric(a))
+      .slice(0, metricLimit)
+      .map((m) => ({
+        name: m.name,
+        key: m.key,
+        val: m.val,
+        unit: m.unit,
+        st: m.st,
+        ...(m.ref && (m.needsReview || (m.st !== 'normal' && m.st !== 'unknown')) ? { ref: m.ref } : {}),
+        ...(m.needsReview ? { needsReview: true } : {}),
+      }));
+
+    const compactImaging = (evt.img || [])
+      .slice(0, 8)
+      .map((img) => {
+        const conclusion = img.conclusion ? stripClinicalTextNoise(img.conclusion, 220) : '';
+        const keepShortFinding =
+          img.finding &&
+          (!conclusion ||
+            (/\d/.test(img.finding) && !/\d/.test(conclusion) && conclusion.length < 60));
+        return {
+          mod: img.mod,
+          ...(conclusion ? { conclusion } : {}),
+          ...(keepShortFinding && img.finding ? { finding: stripClinicalTextNoise(img.finding, 160) } : {}),
+        };
+      });
+
+    const compactExt = evt.ext
+      ? Object.fromEntries(
+          Object.entries(evt.ext)
+            .filter(([k]) => isPathologyExtractedKey(k))
+            .sort(([kA], [kB]) => scoreNarrativePathologyKey(kB) - scoreNarrativePathologyKey(kA))
+            .slice(0, 3)
+            .map(([k, v]) => [
+              k,
+              typeof v === 'string'
+                ? stripClinicalTextNoise(v, scoreNarrativePathologyKey(k) >= 3 ? 320 : 220)
+                : v,
+            ]),
+        )
+      : undefined;
+
+    const cleanAdv = isLatestWindow && evt.adv ? stripClinicalTextNoise(evt.adv, 260) : '';
+    const cleanRecs =
+      isLatestWindow && evt.rec && evt.rec.length > 0
+        ? evt.rec
+            .slice(0, 2)
+            .map((item) => stripClinicalTextNoise(item, 180))
+            .filter(Boolean)
+        : [];
+
+    return {
+      d: evt.d,
+      inFocus3Y: evt.inFocus3Y,
+      t: evt.t,
+      type: evt.type,
+      diag: (evt.diag || []).slice(0, 8),
+      ...(evt.meds && evt.meds.length > 0
+        ? {
+            meds: evt.meds.slice(0, 8).map((med) => ({
+              n: med.n,
+              ...(med.dos ? { dos: med.dos } : {}),
+            })),
+          }
+        : {}),
+      ...(prioritizedMetrics.length > 0 ? { metrics: prioritizedMetrics } : {}),
+      ...(compactImaging.length > 0 ? { img: compactImaging } : {}),
+      ...(evt.vacc && evt.vacc.length > 0 ? { vacc: evt.vacc.slice(0, 6) } : {}),
+      ...(evt.hosp ? { hosp: evt.hosp } : {}),
+      ...(compactExt && Object.keys(compactExt).length > 0 ? { ext: compactExt } : {}),
+      ...(cleanAdv ? { adv: cleanAdv } : {}),
+      ...(cleanRecs.length > 0 ? { rec: cleanRecs } : {}),
+      ...(evt.followUp ? { followUp: evt.followUp } : {}),
+      ...(evt.resultExpected ? { resultExpected: evt.resultExpected } : {}),
+      ...(evt.needsReview ? { needsReview: true } : {}),
+    };
+  });
+
+  return {
+    p: prepared.p,
+    h: prepared.h,
+    totalEvents: prepared.totalEvents,
+    preparedEvents: prepared.preparedEvents,
+    ...(prepared.episodeConsolidation ? { episodeConsolidation: prepared.episodeConsolidation } : {}),
+    ...(Object.keys(recordedPersonalContext).length > 0 ? { personalContext: recordedPersonalContext } : {}),
+    currentMedicationContext: {
+      status: prepared.currentMedicationContext.status,
+      activeAccordingToAppSchedule: activeMedsCompact,
+      ...(latestRxCompact ? { latestRecordedPrescription: latestRxCompact } : {}),
+    },
+    ...(prepared.period ? { period: prepared.period } : {}),
+    focusWindow: prepared.focusWindow,
+    ...(prepared.cycles && prepared.cycles.length > 0 ? { cycles: prepared.cycles.slice(0, 3) } : {}),
+    ...(summary ? { summary } : {}),
+    ...(prepared.dataReviewAlerts && prepared.dataReviewAlerts.length > 0
+      ? { dataReviewAlerts: prepared.dataReviewAlerts.slice(0, 5) }
+      : {}),
+    tm: compactEvents,
+  };
 }
 
 export function createNarrativeSummarySourceSnapshot(

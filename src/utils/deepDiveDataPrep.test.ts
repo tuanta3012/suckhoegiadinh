@@ -639,4 +639,207 @@ describe('prepareDataForDeepDive', () => {
     expect(metrics[1].st).toBe('normal');
     expect(metrics[1].ref).toBeUndefined();
   });
+
+  it('prunes normal low-yield echocardiogram geometry sub-metrics while keeping EF, PAPs, and abnormal cardiac metrics', () => {
+    const today = new Date().toISOString().slice(0, 10);
+    const profile: HealthProfile = {
+      schemaVersion: 2,
+      member: femaleMember,
+      timeline: [
+        {
+          id: 'echo-visit',
+          sourceFileId: 's-echo',
+          sourceFileName: 'echo.pdf',
+          type: 'comprehensive_exam',
+          title: 'Khám tổng quát kèm siêu âm tim',
+          date: today,
+          diagnoses: ['Khám sức khỏe tổng quát'],
+          medications: [],
+          imagingResults: [
+            {
+              modality: 'Siêu âm tim',
+              findings: 'Buồng tim không giãn, chức năng tâm thu thất trái bảo tồn.',
+              conclusion: 'Siêu âm tim trong giới hạn bình thường.',
+            },
+          ],
+          metrics: [
+            { name: 'AO', standardKey: 'AO', value: 28, unit: 'mm', status: 'normal' },
+            { name: 'LAD', standardKey: 'LAD', value: 30, unit: 'mm', status: 'normal' },
+            { name: 'IVSd', standardKey: 'IVSD', value: 8, unit: 'mm', status: 'normal' },
+            { name: 'LVIDd', standardKey: 'LVIDD', value: 44, unit: 'mm', status: 'normal' },
+            { name: 'LVPWd', standardKey: 'LVPWD', value: 8, unit: 'mm', status: 'normal' },
+            { name: 'EF (Simpson)', standardKey: 'EF_SIMPSON', value: 62, unit: '%', status: 'normal' },
+            { name: 'PAPs', standardKey: 'PAPS', value: 21, unit: 'mmHg', status: 'normal' },
+            { name: 'TAPSE', standardKey: 'TAPSE', value: 14, unit: 'mm', refRange: '>= 17', status: 'low' },
+          ],
+          recordedAt: `${today}T08:00:00.000Z`,
+        },
+      ],
+      sources: [],
+      summary: { latestDiagnoses: [], latestMetrics: {} },
+      createdAt: `${today}T00:00:00.000Z`,
+      updatedAt: `${today}T08:00:00.000Z`,
+    };
+
+    const prepared = prepareDataForDeepDive(femaleMember, profile);
+    const keys = (prepared.tm[0].metrics || []).map((m) => m.key);
+    expect(keys).not.toContain('AO');
+    expect(keys).not.toContain('LAD');
+    expect(keys).not.toContain('IVSD');
+    expect(keys).not.toContain('LVIDD');
+    expect(keys).not.toContain('LVPWD');
+    expect(keys).toContain('EF_SIMPSON');
+    expect(keys).toContain('PAPS');
+    expect(keys).toContain('TAPSE');
+  });
+
+  it('builds a dedicated lightweight prepareNarrativeSummaryInput payload without heavy deep-dive snapshots', () => {
+    const profile: HealthProfile = {
+      schemaVersion: 2,
+      member: femaleMember,
+      timeline: [
+        {
+          id: 'old-check',
+          sourceFileId: 's-old',
+          sourceFileName: 'old.pdf',
+          type: 'comprehensive_exam',
+          title: 'Khám định kỳ cũ',
+          date: '2025-01-10',
+          diagnoses: ['Tăng men gan'],
+          medications: [],
+          metrics: [
+            { name: 'GGT', value: 92, unit: 'U/L', refRange: '< 55', status: 'high' },
+            { name: 'ALT', value: 24, unit: 'U/L', refRange: '< 35', status: 'normal' },
+          ],
+          imagingResults: [
+            {
+              modality: 'Siêu âm ổ bụng',
+              findings: 'Gan nhu mô tăng âm lan tỏa mức độ vừa, đường mật không giãn, lách không to.',
+              conclusion: 'Gan nhiễm mỡ độ II.',
+            },
+          ],
+          advice: 'Ăn nhiều rau xanh và hạn chế đồ dầu mỡ.',
+          recordedAt: '2025-01-10T08:00:00.000Z',
+        },
+        {
+          id: 'new-check',
+          sourceFileId: 's-new',
+          sourceFileName: 'new.pdf',
+          type: 'comprehensive_exam',
+          title: 'Khám mới nhất',
+          date: '2026-12-01',
+          diagnoses: ['Polyp đại tràng'],
+          medications: [{ name: 'Esomeprazol', dosage: '40mg', instructions: 'Uống sáng trước ăn 30 phút' }],
+          metrics: [],
+          extractedData: {
+            'Vị trí sinh thiết': 'Đại tràng sigma',
+            'Phương pháp nhuộm': 'HE',
+            PathCode: 'G26-32483',
+            'Kết luận giải phẫu bệnh': 'Polyp ống tuyến nghịch sản độ thấp',
+            boPhan: 'Tiêu hóa',
+          },
+          recordedAt: '2026-12-01T08:00:00.000Z',
+        },
+      ],
+      sources: [],
+      summary: {
+        latestDiagnoses: ['Polyp đại tràng'],
+        latestMetrics: {},
+        narrative: 'Tóm tắt cũ.',
+        narrativeUpdatedAt: '2026-12-01T09:00:00.000Z',
+      },
+      createdAt: '2025-01-10T00:00:00.000Z',
+      updatedAt: '2026-12-01T08:00:00.000Z',
+    };
+
+    const fullDeepDive = prepareDataForDeepDive(femaleMember, profile);
+    const narrativeInput = prepareNarrativeSummaryInput(femaleMember, profile);
+
+    expect((narrativeInput as Record<string, unknown>).currentHealthSnapshot).toBeUndefined();
+    expect(narrativeInput.summary).toBeDefined();
+    expect(narrativeInput.summary).not.toHaveProperty('narrative');
+    expect(narrativeInput.summary).not.toHaveProperty('narrativeUpdatedAt');
+    expect(narrativeInput.personalContext).toBeUndefined();
+    expect(narrativeInput.tm[0].metrics?.map((m) => m.key)).toEqual(['GGT']);
+    expect(narrativeInput.tm[0].img?.[0]).toEqual({
+      mod: 'Siêu âm ổ bụng',
+      conclusion: 'Gan nhiễm mỡ độ II.',
+    });
+    expect(narrativeInput.tm[1].ext).toMatchObject({
+      'Kết luận giải phẫu bệnh': 'Polyp ống tuyến nghịch sản độ thấp',
+      'Vị trí sinh thiết': 'Đại tràng sigma',
+    });
+    expect(narrativeInput.tm[1].ext).not.toHaveProperty('boPhan');
+    expect(JSON.stringify(narrativeInput).length).toBeLessThan(JSON.stringify(fullDeepDive).length);
+  });
+
+  it('keeps headline metabolic, renal, liver, thyroid, and immunity markers ahead of redundant CBC sub-counts in capped latest panels', () => {
+    const denseMetrics = [
+      { name: 'WBC', standardKey: 'WBC', value: 4.7, unit: '10^3/µL', refRange: '4 - 10', status: 'normal' },
+      { name: 'NEU #', standardKey: 'NEU_#', value: 2.44, unit: '10^3/µL', refRange: '2 - 7', status: 'normal' },
+      { name: 'LYM #', standardKey: 'LYM_#', value: 1.58, unit: '10^3/µL', refRange: '1 - 4', status: 'normal' },
+      { name: 'MONO #', standardKey: 'MONO_#', value: 0.49, unit: '10^3/µL', refRange: '0.2 - 1', status: 'normal' },
+      { name: 'EOS #', standardKey: 'EOS_#', value: 0.17, unit: '10^3/µL', refRange: '0.02 - 0.5', status: 'normal' },
+      { name: 'BASO #', standardKey: 'BASO_#', value: 0.03, unit: '10^3/µL', refRange: '0.02 - 0.1', status: 'normal' },
+      { name: 'NRBC', standardKey: 'NRBC', value: 0, unit: '10^3/µL', refRange: '0' },
+      { name: 'RDW-CV', standardKey: 'RDW_CV', value: 12.1, unit: '%', refRange: '11.5 - 14.5', status: 'normal' },
+      { name: 'MPV', standardKey: 'MPV', value: 9.8, unit: 'fL', refRange: '7 - 12', status: 'normal' },
+      { name: 'PDW', standardKey: 'PDW', value: 11.4, unit: 'fL', refRange: '9 - 17', status: 'normal' },
+      { name: 'pH nước tiểu', standardKey: 'URINE_PH', value: 6, unit: '', refRange: '4.6 - 8', status: 'normal' },
+      { name: 'Đường niệu', standardKey: 'URINE_GLU', value: 'Âm Tính', unit: '', refRange: 'Âm Tính', status: 'normal' },
+      { name: 'AST', standardKey: 'AST', value: 55, unit: 'U/L', refRange: '< 37', status: 'warning_high' },
+      { name: '25-OH Vitamin D', standardKey: 'VITAMIN_D', value: 10, unit: 'ng/mL', refRange: '30 - 100', status: 'warning_low' },
+      { name: 'HbA1c', standardKey: 'HBA1C', value: 5.4, unit: '%', refRange: '< 5.7', status: 'normal' },
+      { name: 'Glucose', standardKey: 'GLUCOSE', value: 4.5, unit: 'mmol/L', refRange: '3.9 - 5.5', status: 'normal' },
+      { name: 'Creatinin', standardKey: 'CREATININ', value: 73.7, unit: 'µmol/L', refRange: '53 - 106', status: 'normal' },
+      { name: 'eGFR', standardKey: 'EGFR', value: 120, unit: 'ml/ph/1.73m2', refRange: '>= 90', status: 'normal' },
+      { name: 'Acid Uric', standardKey: 'ACID_URIC', value: 320, unit: 'µmol/L', refRange: '143 - 339', status: 'normal' },
+      { name: 'Cholesterol', standardKey: 'CHOLESTEROL', value: 3.1, unit: 'mmol/L', refRange: '< 5.2', status: 'normal' },
+      { name: 'LDL-C', standardKey: 'LDL_C', value: 1.8, unit: 'mmol/L', refRange: '< 3.3', status: 'normal' },
+      { name: 'HDL-C', standardKey: 'HDL_C', value: 1.4, unit: 'mmol/L', refRange: '> 1.0', status: 'normal' },
+      { name: 'Triglycerid', standardKey: 'TRIGLYCERID', value: 0.9, unit: 'mmol/L', refRange: '< 1.7', status: 'normal' },
+      { name: 'HBsAb', standardKey: 'HBSAB', value: '> 1000', unit: 'mIU/mL', refRange: '>= 10: Bảo vệ', status: 'normal' },
+      { name: 'HBsAg', standardKey: 'HBSAG', value: 0.2, unit: 'COI', refRange: '< 1', status: 'normal' },
+      { name: 'TSH', standardKey: 'TSH', value: 1.8, unit: 'mIU/L', refRange: '0.35 - 4.94', status: 'normal' },
+      { name: 'FT4', standardKey: 'FT4', value: 12.2, unit: 'pmol/L', refRange: '9 - 19', status: 'normal' },
+      { name: 'ALT', standardKey: 'ALT', value: 36, unit: 'U/L', refRange: '< 41', status: 'normal' },
+      { name: 'GGT', standardKey: 'GGT', value: 22, unit: 'U/L', refRange: '< 60', status: 'normal' },
+      { name: 'Hemoglobin', standardKey: 'HGB', value: 140, unit: 'g/L', refRange: '120 - 160', status: 'normal' },
+      { name: 'Tiểu cầu', standardKey: 'PLT', value: 250, unit: '10^3/µL', refRange: '150 - 450', status: 'normal' },
+      { name: 'Đạm niệu', standardKey: 'URINE_PRO', value: 'Âm tính', unit: '', refRange: 'Âm tính', status: 'normal' },
+    ];
+
+    const profile: HealthProfile = {
+      schemaVersion: 2,
+      member: femaleMember,
+      timeline: [
+        {
+          id: 'evt-dense',
+          sourceFileId: 's-dense',
+          sourceFileName: 'dense.pdf',
+          type: 'comprehensive_exam',
+          title: 'Khám tổng quát',
+          date: '2026-11-29',
+          diagnoses: [],
+          medications: [],
+          metrics: denseMetrics,
+          recordedAt: '2026-11-29T08:00:00.000Z',
+        },
+      ],
+      sources: [],
+      summary: { latestDiagnoses: [], latestMetrics: {} },
+      createdAt: '2026-11-29T08:00:00.000Z',
+      updatedAt: '2026-11-29T08:00:00.000Z',
+    };
+
+    const narrativeInput = prepareNarrativeSummaryInput(femaleMember, profile);
+    const narKeys = narrativeInput.tm[0].metrics?.map((m) => m.key) || [];
+    expect(narKeys.slice(0, 2)).toEqual(['AST', 'VITAMIN_D']);
+    expect(narKeys).toEqual(
+      expect.arrayContaining(['HBA1C', 'CREATININ', 'CHOLESTEROL', 'HBSAB', 'TSH', 'ALT', 'GGT']),
+    );
+    expect(narKeys).not.toContain('BASO_#');
+    expect(narKeys).not.toContain('NRBC');
+  });
 });
+

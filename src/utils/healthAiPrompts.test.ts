@@ -163,6 +163,16 @@ describe('health AI prompt and response contracts', () => {
     expect(prompt).not.toContain('KHÔNG phải thang điểm y khoa được thẩm định');
   });
 
+  it('instructs ignoring trivial borderline deviations, including stable secondary imaging surveillance, and avoiding narrative repetition', () => {
+    const prompt = buildComprehensiveAnalysisPrompt(member.name, member, createHealthProfile(member));
+
+    expect(prompt).toContain('không chép lại hoặc diễn giải lại summary.narrative');
+    expect(prompt).toContain('sai lệch cận biên nhỏ không ý nghĩa lâm sàng');
+    expect(prompt).toContain('tổn thương hình ảnh ổn định cần theo dõi định kỳ');
+    expect(prompt).toContain('conditionName chỉ là tên ngắn gọn ≤8 từ');
+    expect(prompt).toContain('bỏ qua dao động cận biên <3% hoặc tỷ lệ % bạch cầu lệch nhẹ khi số lượng tuyệt đối (#) bình thường');
+  });
+
   it('omits internal UUIDs and sourceFileIds from recentTimeline in assistant prompt context', () => {
     const profile = createHealthProfile(member);
     profile.timeline = [

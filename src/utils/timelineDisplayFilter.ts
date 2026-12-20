@@ -68,6 +68,8 @@ function normNoAccents(text: string): string {
   return removeVietnameseAccents(text.toLowerCase())
     .replace(/[–—]/g, '-')
     .replace(/\baccording to\b/g, 'theo')
+    .replace(/\bti\s*-\s*rads|\bti\s+rads\b/g, 'tirads')
+    .replace(/\bbi\s*-\s*rads|\bbi\s+rads\b/g, 'birads')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -291,7 +293,12 @@ function isNormalOrFragmentDiagnosis(diag: string): boolean {
   if (
     /^(?:tim khong to|khong ton thuong trong bieu mo hay ung thu|negative for intraepithelial|binh thuong|ket qua binh thuong|chua phat hien bat thuong|chua ghi nhan bat thuong|khong co bat thuong|am tinh|dat yeu cau)\b/.test(
       norm,
-    )
+    ) ||
+    /^(?:chup\s+)?x\s*-?\s*quang\s*(?:nguc|tim\s*phoi|cot\s*song[^:]*)?\s*(?:trong\s*gioi\s*han\s*)?binh\s*thuong\b/.test(
+      norm,
+    ) ||
+    /^(?:dien\s*tam\s*do|ecg)\s*(?:trong\s*gioi\s*han\s*)?binh\s*thuong\b/.test(norm) ||
+    /^nhip\s*xoang(?:\s*deu)?(?:\s*,?\s*tan\s*so\s*\d+\s*l\/p(?:h)?)?$/.test(norm)
   ) {
     return true;
   }
@@ -321,8 +328,9 @@ function buildDiagnosisCanonicalTokens(diag: string): {
   const icd = extractIcdCode(standardized);
   let core = normNoAccents(standardized)
     .replace(/\b[a-z]\d{2}(?:\.\d{1,2})?\b/g, ' ')
-    .replace(/ti\s*-\s*rads|ti\s+rads/g, 'tirads')
-    .replace(/bi\s*-\s*rads|bi\s+rads/g, 'birads')
+    .replace(/^(?:tien\s*can|tien\s*su)\s*:\s*/g, '')
+    .replace(/\/ecg\b/g, ' ')
+    .replace(/(?:\b|(?<=\d))l\/ph?\b|\blan\/phut\b/g, ' lp')
     .replace(/\b(benh|hoi chung|tinh trang|mac|bi|dang dieu tri|theo doi|vo can|nguyen phat|khong phu thuoc insulin|khong kem bien chung|hon hop|do hoat do|dinh luong)\b/g, ' ')
     .replace(/[^a-z0-9\s]/g, ' ')
     .replace(/\s+/g, ' ')
@@ -662,7 +670,11 @@ function deduplicateImagingParagraphSentences(findings: string, conclusion: stri
   const sentences = cleanedRaw
     .split(/\n+|(?<=[.!?;])\s+/)
     .map((s) => s.trim())
-    .filter((s) => s.length >= 2);
+    .filter((s) => {
+      if (s.length < 2) return false;
+      const sNorm = normNoAccents(s).replace(/\.$/, '').trim();
+      return !/^(?:sieu am tuyen giap|sieu am o bung|sieu am doppler tim|khao sat sat)$/.test(sNorm);
+    });
 
   if (sentences.length === 0) return '';
 
@@ -876,8 +888,28 @@ export function distillImagingResultsForDisplay(imagingResults?: ImagingResult[]
     });
   }
 
+  const specificUltrasounds = deduped.filter((item) => {
+    const k = normalizeModalityKey(item.modality);
+    return k.startsWith('sieuam') && k !== 'sieuam' && k !== 'sieuamtongquat';
+  });
+  if (specificUltrasounds.length > 0) {
+    deduped = deduped.filter((item) => {
+      const k = normalizeModalityKey(item.modality);
+      if (k !== 'sieuam' && k !== 'sieuamtongquat') return true;
+      const combinedOtherText = specificUltrasounds
+        .map((u) => `${u.modality} ${u.findings} ${u.conclusion}`)
+        .join(' ');
+      const itemTokens = tokenizeMeaningful(`${item.findings} ${item.conclusion}`);
+      if (itemTokens.length === 0) return false;
+      const otherNorm = normNoAccents(combinedOtherText);
+      const covered = itemTokens.filter((t) => otherNorm.includes(t)).length;
+      return covered / itemTokens.length < 0.65;
+    });
+  }
+
   return deduped.map((item) => {
-    const cleanConclusion = stripImagingClassificationLegend(item.conclusion || '');
+    const rawConclusion = stripImagingClassificationLegend(item.conclusion || '');
+    const cleanConclusion = deduplicateImagingParagraphSentences(rawConclusion, '');
     const cleanFindings = deduplicateImagingParagraphSentences(item.findings || '', cleanConclusion);
     return {
       modality: item.modality,
@@ -936,6 +968,12 @@ const NON_MEDICAL_EXTRACTED_KEYS = new Set([
   'ma xet nghiem',
   'so bhyt',
   'ma bhyt',
+  'so bao hiem y te',
+  'ma bao hiem',
+  'medicare number',
+  'cpd accreditation no',
+  'cpd accreditation number',
+  'consumer medicines information leaflet provided',
   'doi tuong',
   'patient id',
   'patient name',
@@ -1223,6 +1261,7 @@ function extractFilteredExtractedFields(
   let hasPathology = false;
   let hasClinicalProcedure = false;
   const fields: DistilledExtractedField[] = [];
+  const seenKeyValPairs = new Set<string>();
 
   for (const [rawKey, value] of Object.entries(event.extractedData)) {
     if (value === null || value === undefined) continue;
@@ -1245,6 +1284,16 @@ function extractFilteredExtractedFields(
     }
     // Bỏ qua giá trị chỉ là URL / số điện thoại / mã vạch thuần số >= 6 chữ số
     if (/^https?:\/\//i.test(strVal) || /^\d{6,}$/.test(strVal)) continue;
+
+    const canonicalFieldKey = normKey
+      .replace(/\b(?:bi|mac|ve|co)\b/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const dedupSig = `${canonicalFieldKey}::${normNoAccents(strVal)}`;
+    if (seenKeyValPairs.has(dedupSig)) {
+      continue;
+    }
+    seenKeyValPairs.add(dedupSig);
 
     const isPathology = isPathologyExtractedKey(rawKey);
     const isClinicalProcedure = isClinicalProcedureOrDiagnosisExtractedKey(rawKey);
@@ -1333,7 +1382,7 @@ export function distillMedicalExtractedDataForDeepDive(
  */
 const BOILERPLATE_SENTENCE_PATTERNS: RegExp[] = [
   /ket qua (?:xet nghiem )?phu thuoc vao (?:mau|chat luong)/i,
-  /(?:ket qua )?xet nghiem la cong cu de giup chan doan/i,
+  /(?:ket qua )?xet nghiem la cong cu (?:de )?(?:giup|ho tro)?\s*chan doan/i,
   /can than trong khi dien giai/i,
   /mau lap lai duoc chap nhan theo yeu cau/i,
   /thoi gian tra ket qua co the bi anh huong/i,
@@ -1353,7 +1402,7 @@ const BOILERPLATE_SENTENCE_PATTERNS: RegExp[] = [
   /^ket qua xet nghiem (?:huyet hoc|sinh hoa|mien dich|nuoc tieu|va tong phan tich)/i,
   /tra cuu ho so suc khoe thong qua website/i,
   /https?:\/\/\S+/i,
-  /quet ma qr/i,
+  /quet\s*(?:ma\s*)?qr(?:\s*code)?/i,
   /dat lich hen qua tong dai/i,
   /dien thoai\s*[\d\s.]+\s*de dat lich/i,
   /khong tu y mua thuoc su dung them/i,
@@ -1361,6 +1410,16 @@ const BOILERPLATE_SENTENCE_PATTERNS: RegExp[] = [
   /khi tai kham nho mang theo/i,
   /mang theo ket qua nay cho lan kham sau/i,
   /mang theo cac ket qua de doi chieu/i,
+  /(?:vui long )?mang theo (?:tat ca )?(?:phim chup cu|phim cu|ket qua nay)/i,
+  /benh vien khong chiu trach nhiem/i,
+  /quy khach(?: hang)? vui long dat hen/i,
+  /bo phan cham soc khach hang/i,
+  /^cap toa cho ve(?:\s*\+\s*tu van che do dinh duong)?\.?$/i,
+  /^uong thuoc theo toa\.?$/i,
+  /^kham va tu van ket qua\s*[-–]?\s*khong toa\.?$/i,
+  /^kham suc khoe tong quat\.?$/i,
+  /^(?:theo|according to)\s*(?:acr\s*)?(?:ti-?rads|bi-?rads)[^.]*\.?$/i,
+  /^\((?:theo|according to)\s*(?:acr\s*)?(?:ti-?rads|bi-?rads)[^)]*\)\.?$/i,
   /ten bo hoac me cua tre/i,
   /doi voi tre duoi 72 thang tuoi/i,
   /don thuoc co gia tri mua trong vong/i,
@@ -1371,6 +1430,20 @@ const BOILERPLATE_SENTENCE_PATTERNS: RegExp[] = [
   /^doc ket qua tu cac phieu kham/i,
   /^ho so kham suc khoe dinh ky/i,
   /^don thuoc dinh ky dieu tri\b/i,
+  /the immunisation administration statement/i,
+  /developed in electronic format by medadvisor/i,
+  /medadvisor accepts no liability/i,
+  /practice guidelines for the provision of immunisation services/i,
+  /while reasonable care has been taken/i,
+  /dinh kem phieu nay vao so tiem chung/i,
+  /neu can ho tro.*vui long lien he/i,
+  /hotropacs@/i,
+  /hoac so hotline\s*\d+/i,
+  /su can thiep cua haemoglobinopathies/i,
+  /tren tosoh g11/i,
+  /eag la uoc luong glucose mau trung binh/i,
+  /egfr\s*\(?ty le loc cau than uoc tinh\)?\s*la mot phuong phap khong xam lan/i,
+  /theo doi xu huong hba1c de kiem soat benh tieu duong tot hon/i,
 ];
 
 function isMedicalBoilerplateSentence(sentence: string): boolean {
@@ -1437,7 +1510,11 @@ export function distillGuidanceForDisplay(
 } {
   const acceptedClauses: string[] = [];
 
-  // Đưa các nội dung đã hiển thị ở extractedFields hoặc chẩn đoán hình ảnh vào danh sách tham chiếu để không lặp lại ở Ghi chú
+  // Đưa các nội dung đã hiển thị ở extractedFields hoặc chẩn đoán hình ảnh vào danh sách tham chiếu để không lặp lại ở Ghi chú / Khuyến nghị
+  const imagingConclusionCorpus = (event.imagingResults || [])
+    .map((img) => img.conclusion || '')
+    .filter(Boolean)
+    .join(' ');
   const alreadyDisplayedCorpus = [
     ...(event.imagingResults || []).map((img) => `${img.findings || ''} ${img.conclusion || ''}`),
     ...extractedFields.map((f) => (typeof f.value === 'string' ? f.value : '')),
@@ -1473,6 +1550,20 @@ export function distillGuidanceForDisplay(
       }
     }
 
+    const cleanNorm = normNoAccents(clean);
+    if (
+      /^(?:den kham lai|tai kham)(?: theo lich| ngay)? khi co (?:dau hieu|trieu chung) bat thuong\.?$/i.test(
+        cleanNorm,
+      ) &&
+      acceptedClauses.some((prev) =>
+        /\b(?:dau hieu bat thuong|trieu chung bat thuong|dau bung|non oi|sot|kho tho|chay mau)\b/.test(
+          normNoAccents(prev),
+        ),
+      )
+    ) {
+      return null;
+    }
+
     const cleanTokens = tokenizeMeaningful(clean).length;
     if (
       acceptedClauses.some((existing) => {
@@ -1482,6 +1573,16 @@ export function distillGuidanceForDisplay(
       })
     ) {
       return null;
+    }
+
+    if (acceptedClauses.length >= 2 && cleanTokens >= 4) {
+      const combinedAccepted = acceptedClauses.join(' ');
+      if (
+        !hasConflictingSideOrNumericTokens(cleanNorm, normNoAccents(combinedAccepted)) &&
+        isClauseRedundantWithReference(clean, combinedAccepted)
+      ) {
+        return null;
+      }
     }
 
     acceptedClauses.push(clean);
@@ -1502,6 +1603,13 @@ export function distillGuidanceForDisplay(
     const subSentences = splitTextIntoClinicalSentences(rec);
     const keptParts: string[] = [];
     for (const sub of subSentences) {
+      if (
+        imagingConclusionCorpus &&
+        sub.length >= 10 &&
+        isClauseRedundantWithReference(sub, imagingConclusionCorpus)
+      ) {
+        continue;
+      }
       const accepted = tryAcceptSentence(sub);
       if (accepted) keptParts.push(accepted);
     }

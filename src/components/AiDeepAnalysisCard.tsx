@@ -34,6 +34,8 @@ interface AiDeepAnalysisCardProps {
   isInvalidated?: boolean;
   error?: string;
   onDismissError?: () => void;
+  currentAnalysisModel?: string;
+  onSwitchToHeliumAndRetry?: () => void;
 }
 
 function AnalysisBullet({
@@ -81,6 +83,13 @@ function closeAnalysisDetailsFromContent(event: React.MouseEvent<HTMLDivElement>
   if (details) details.open = false;
 }
 
+function isOverloadOrTimeoutError(message?: string): boolean {
+  if (!message) return false;
+  return /\b(?:503|504|UNAVAILABLE|DEADLINE_EXCEEDED|Timeout)\b|quá tải|quá thời gian|vượt quá thời gian/i.test(
+    message,
+  );
+}
+
 export function AiDeepAnalysisCard({
   memberName,
   analysis,
@@ -93,9 +102,62 @@ export function AiDeepAnalysisCard({
   isRefining,
   error,
   onDismissError,
+  currentAnalysisModel,
+  onSwitchToHeliumAndRetry,
 }: AiDeepAnalysisCardProps) {
   const [isScoreBreakdownOpen, setIsScoreBreakdownOpen] = React.useState(false);
   const scoreBreakdownId = React.useId();
+  const canSwitchToHelium = Boolean(
+    error &&
+      onSwitchToHeliumAndRetry &&
+      isOverloadOrTimeoutError(error) &&
+      currentAnalysisModel !== 'gemini-helium',
+  );
+
+  const errorAlertBlock = error ? (
+    <div role="alert" className="rounded-xl bg-rose-50 border border-rose-200 p-3 space-y-2.5">
+      <div className="flex items-start justify-between gap-2 text-xs text-rose-800 font-medium leading-relaxed">
+        <div className="flex items-start gap-2 min-w-0 flex-1">
+          <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+          <p className="break-words">{error}</p>
+        </div>
+        {onDismissError && (
+          <button
+            type="button"
+            onClick={onDismissError}
+            aria-label="Đóng thông báo lỗi"
+            className="h-6 w-6 shrink-0 -mr-1 -mt-0.5 rounded-lg inline-flex items-center justify-center text-rose-600 hover:bg-rose-100 active:scale-95 transition-colors"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        )}
+      </div>
+      {(onRetry || canSwitchToHelium) && (
+        <div className="flex flex-wrap items-center gap-2">
+          {onRetry && (
+            <button
+              type="button"
+              onClick={onRetry}
+              className="min-h-[36px] py-1.5 px-3.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-xs transition-all active:scale-95 flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Thử lại phân tích</span>
+            </button>
+          )}
+          {canSwitchToHelium && onSwitchToHeliumAndRetry && (
+            <button
+              type="button"
+              onClick={onSwitchToHeliumAndRetry}
+              className="min-h-[36px] py-1.5 px-3.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shadow-xs transition-all active:scale-95 flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>Chuyển sang Gemini Helium &amp; Thử lại</span>
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  ) : null;
 
   if (!analysis && !aiAnalysis) {
     return (
@@ -129,34 +191,7 @@ export function AiDeepAnalysisCard({
             </div>
           </div>
         ) : error ? (
-          <div role="alert" className="rounded-xl bg-rose-50 border border-rose-200 p-3 space-y-2.5">
-            <div className="flex items-start justify-between gap-2 text-xs text-rose-800 font-medium leading-relaxed">
-              <div className="flex items-start gap-2 min-w-0 flex-1">
-                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-                <p className="break-words">{error}</p>
-              </div>
-              {onDismissError && (
-                <button
-                  type="button"
-                  onClick={onDismissError}
-                  aria-label="Đóng thông báo lỗi"
-                  className="h-6 w-6 shrink-0 -mr-1 -mt-0.5 rounded-lg inline-flex items-center justify-center text-rose-600 hover:bg-rose-100 active:scale-95 transition-colors"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              )}
-            </div>
-            {onRetry && (
-              <button
-                type="button"
-                onClick={onRetry}
-                className="py-1.5 px-3.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-xs transition-all active:scale-95 flex items-center justify-center gap-1.5"
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-                <span>Thử lại phân tích</span>
-              </button>
-            )}
-          </div>
+          errorAlertBlock
         ) : (
           <div className="space-y-2.5">
             <div className="text-xs text-slate-600">
@@ -297,6 +332,8 @@ export function AiDeepAnalysisCard({
           )}
         </div>
       </div>
+
+      {!isAnalyzing && !isRefining && errorAlertBlock}
 
       {analysis?.scoreBreakdown && (
         <section

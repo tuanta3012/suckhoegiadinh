@@ -888,6 +888,7 @@ export async function executeGeminiWithPool(
     const modelWideTransientProjects = new Set<string>();
     let stoppedForCallerFallback = false;
     let escalateToNextModel = false;
+    let abortLockedModelOverload = false;
 
     const remainingFallbackModels = candidateModels.length - 1 - modelIdx;
     const totalRemainingMs = deadline - Date.now();
@@ -902,6 +903,8 @@ export async function executeGeminiWithPool(
           )
         : totalRemainingMs;
     const modelDeadline = Math.min(deadline, Date.now() + modelBudgetMs);
+    const lockedModelOverloadThreshold =
+      remainingFallbackModels === 0 && projects.length >= 3 ? Math.min(4, projects.length) : 0;
 
     if (modelIdx > 0) {
       options.onProgress?.(
@@ -1150,7 +1153,19 @@ export async function executeGeminiWithPool(
             }
           }
 
-          if (details.status === 503 && !stopForFallback && !escalateToNextModel) {
+          if (
+            remainingFallbackModels === 0 &&
+            lockedModelOverloadThreshold > 0 &&
+            !stopForFallback &&
+            details.status === 503
+          ) {
+            modelWideTransientProjects.add(project.id);
+            if (modelWideTransientProjects.size >= lockedModelOverloadThreshold) {
+              abortLockedModelOverload = true;
+            }
+          }
+
+          if (details.status === 503 && !stopForFallback && !escalateToNextModel && !abortLockedModelOverload) {
             consecutive503Count += 1;
             const remainingProjectsInPass =
               projects.length - new Set([...attemptedProjectIds, ...dailyQuotaExhaustedProjectIds]).size;
@@ -1222,6 +1237,23 @@ export async function executeGeminiWithPool(
             break;
           }
 
+          if (abortLockedModelOverload) {
+            digitizationLogger.log(
+              'warn',
+              'gemini_model_overload_abort',
+              `Mô hình ${targetModel} liên tiếp báo quá tải (503) trên ${modelWideTransientProjects.size} API key; dừng thử sớm để tránh chờ lâu.`,
+              {
+                requestId: options.requestId,
+                task: options.task,
+                model: targetModel,
+                affectedProjectIds: Array.from(modelWideTransientProjects),
+                remainingTotalMs: Math.max(0, deadline - Date.now()),
+              },
+            );
+            options.onProgress?.(`Mô hình ${targetModel} đang quá tải diện rộng (503); đã dừng thử sớm.`);
+            break;
+          }
+
           options.onProgress?.(`${project.id} gặp sự cố; tự động chuyển sang key khả dụng kế tiếp...`);
         } finally {
           lease.release({ refundRpm });
@@ -1249,6 +1281,7 @@ export async function executeGeminiWithPool(
       }
 
       if (
+        abortLockedModelOverload ||
         escalateToNextModel ||
         sawAbortForFallback ||
         !sawRetryableFailureInPass ||
@@ -1361,6 +1394,7 @@ export async function executeGeminiStreamWithPool(
     const dailyQuotaExhaustedProjectIds = new Set<string>();
     const modelWideTransientProjects = new Set<string>();
     let escalateToNextModel = false;
+    let abortLockedModelOverload = false;
 
     const remainingFallbackModels = candidateModels.length - 1 - modelIdx;
     const totalRemainingMs = deadline - Date.now();
@@ -1375,6 +1409,8 @@ export async function executeGeminiStreamWithPool(
           )
         : totalRemainingMs;
     const modelDeadline = Math.min(deadline, Date.now() + modelBudgetMs);
+    const lockedModelOverloadThreshold =
+      remainingFallbackModels === 0 && projects.length >= 3 ? Math.min(4, projects.length) : 0;
 
     if (modelIdx > 0) {
       await sleep(Math.min(300, Math.max(50, modelDeadline - Date.now() - minimumAttemptMs)), options.signal);
@@ -1730,7 +1766,19 @@ export async function executeGeminiStreamWithPool(
             }
           }
 
-          if (details.status === 503 && !hasOutput && !escalateToNextModel) {
+          if (
+            remainingFallbackModels === 0 &&
+            lockedModelOverloadThreshold > 0 &&
+            !hasOutput &&
+            details.status === 503
+          ) {
+            modelWideTransientProjects.add(lease.project.id);
+            if (modelWideTransientProjects.size >= lockedModelOverloadThreshold) {
+              abortLockedModelOverload = true;
+            }
+          }
+
+          if (details.status === 503 && !hasOutput && !escalateToNextModel && !abortLockedModelOverload) {
             const remainingProjectsInPass =
               projects.length - new Set([...attemptedProjectIds, ...dailyQuotaExhaustedProjectIds]).size;
             if (remainingProjectsInPass > 0) {
@@ -1788,6 +1836,22 @@ export async function executeGeminiStreamWithPool(
           if (hasOutput) throw lastError;
           if (!shouldRetry) throw lastError;
           if (escalateToNextModel) break;
+          if (abortLockedModelOverload) {
+            digitizationLogger.log(
+              'warn',
+              'gemini_stream_model_overload_abort',
+              `Mô hình ${targetModel} liên tiếp báo quá tải (503) trên ${modelWideTransientProjects.size} API key; dừng stream sớm để tránh chờ lâu.`,
+              {
+                requestId: options.requestId,
+                task: options.task,
+                model: targetModel,
+                affectedProjectIds: Array.from(modelWideTransientProjects),
+                remainingTotalMs: Math.max(0, deadline - Date.now()),
+              },
+            );
+            options.onProgress?.(`Mô hình ${targetModel} đang quá tải diện rộng (503); đã dừng thử sớm.`);
+            break;
+          }
           options.onProgress?.(`${lease.project.id} gặp sự cố; tự động chuyển sang key khả dụng kế tiếp...`);
         } finally {
           if (attemptTimeout) clearTimeout(attemptTimeout);
@@ -1817,6 +1881,7 @@ export async function executeGeminiStreamWithPool(
       }
 
       if (
+        abortLockedModelOverload ||
         escalateToNextModel ||
         !sawRetryableFailureInPass ||
         pass >= maxPoolPasses - 1 ||

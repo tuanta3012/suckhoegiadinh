@@ -120,6 +120,7 @@ import {
   moveDriveFileToMember,
   renameRawHealthFile,
   saveHealthProfile,
+  saveSharedAiResources,
   trashOrUnlinkDriveFile,
   deleteOrUnlinkDriveFile,
   restoreTrashedDriveFile,
@@ -286,7 +287,7 @@ import {
 import { useConfirmDialog } from '../context/ConfirmDialogContext';
 import { isDriveAuthExpiredNotice, isUpstreamQuotaOrTransientNotice } from '../context/ToastContext';
 import { digitizationLogger, type DigitizationLogEntry } from '../utils/digitizationLogger';
-import { buildApiUrl, hasConfiguredBackendUrl } from '../utils/apiConfig';
+import { buildApiUrl } from '../utils/apiConfig';
 import {
   getPreferredAnalysisModel,
   getPreferredSummaryModel,
@@ -10868,6 +10869,22 @@ export function HealthDashboard({
       setIsSummarizing(false);
     }
   }
+  async function handleSwitchToHeliumAndRetry() {
+    setPreferredAnalysisModel('gemini-helium');
+    const folderId =
+      driveAuthorized && workspace && workspace.rootFolderId !== 'local_offline_workspace'
+        ? workspace.rootFolderId
+        : 'local_offline_workspace';
+    void saveSharedAiResources(
+      folderId,
+      getSharedGeminiKeys(),
+      'gemini-helium',
+      getPreferredSummaryModel(),
+    ).catch((err) => {
+      console.warn('[AI resources] Không thể lưu lựa chọn Gemini Helium lên Tài nguyên AI:', err);
+    });
+    await handleAiSummary('gemini-helium');
+  }
   async function handleRefineAndOrganize() {
     if (!selectedMember || !selectedProfile) return;
     if (isSyncingRef.current || isLoadingRef.current) {
@@ -11412,7 +11429,7 @@ export function HealthDashboard({
                           Capacitor.isNativePlatform() ||
                           import.meta.env.VITE_APP_MODE === 'apk' ||
                           import.meta.env.VITE_APP_MODE === 'play';
-                        const shouldFetchServerLogs = !isNativeOrPackagedApp || hasConfiguredBackendUrl();
+                        const shouldFetchServerLogs = !isNativeOrPackagedApp;
                         if (shouldFetchServerLogs) {
                           try {
                             backendLogsUrl = buildApiUrl('/api/gemini/digitization-logs');
@@ -11438,7 +11455,7 @@ export function HealthDashboard({
                             serverLogsFetchError = fetchErr instanceof Error ? fetchErr.message : String(fetchErr);
                           }
                         } else {
-                          serverLogsSkippedReason = 'direct_apk_no_backend_url';
+                          serverLogsSkippedReason = 'direct_apk_runtime';
                         }
 
                         const success = await digitizationLogger.exportLogsAsFile(serverLogs, {
@@ -11886,6 +11903,8 @@ export function HealthDashboard({
                       isInvalidated={Boolean(selectedProfile.aiAnalysisInvalidatedAt)}
                       error={analysisError}
                       onDismissError={() => setAnalysisError('')}
+                      currentAnalysisModel={getPreferredAnalysisModel()}
+                      onSwitchToHeliumAndRetry={() => void handleSwitchToHeliumAndRetry()}
                     />
                     {metricOptions.length > 0 && (() => {
                       const metricInfo = resolveHealthMetricDisplayInfo(

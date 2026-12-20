@@ -1010,5 +1010,34 @@ describe('consecutive normal hiding rule for overview health metrics', () => {
       },
     ]);
   });
+
+  it('flags positive numeric dipstick protein against Negative refRange and keeps NRBC 0 against 0 as normal', () => {
+    const { abnormal, normal } = partitionHealthMetricsForDisplay(
+      [
+        {
+          name: '- PRO',
+          standardKey: 'URINE_PRO',
+          value: 0.15,
+          unit: 'G/L',
+          refRange: 'Negative',
+          category: 'Nước tiểu',
+        },
+        {
+          name: 'Hồng Cầu Nhân (NRBC)',
+          standardKey: 'NRBC',
+          value: 0,
+          unit: '10^3/µL',
+          refRange: '0',
+          category: 'Huyết học',
+        },
+      ],
+      'male',
+    );
+
+    expect(abnormal.map((item) => item.metric.standardKey)).toEqual(['URINE_PRO']);
+    expect(abnormal[0].rangeStatus).toBe('warning_high');
+    expect(normal.map((item) => item.metric.standardKey)).toEqual(['NRBC']);
+    expect(normal[0].rangeStatus).toBe('normal');
+  });
 });
 

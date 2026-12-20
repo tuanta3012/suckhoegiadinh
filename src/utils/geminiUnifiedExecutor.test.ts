@@ -1016,5 +1016,93 @@ describe('Gemini unified executor', () => {
       pass: 1,
     });
   });
+
+  it('aborts early after 4 distinct keys hit 503 on a locked model in executeGeminiWithPool', async () => {
+    vi.useFakeTimers();
+    const logSpy = vi.spyOn(digitizationLogger, 'log');
+    try {
+      const err503 = Object.assign(
+        new Error('{"error":{"code":503,"message":"UNAVAILABLE: high demand","status":"UNAVAILABLE"}}'),
+        { status: 503 },
+      );
+      generateContentMock.mockRejectedValue(err503);
+
+      const eightKeys = Array.from(
+        { length: 8 },
+        (_, i) => `AIzaSy-locked-503-key-${i + 1}-012345678901234567890123`,
+      );
+      const requestContext = createGeminiRequestContext(eightKeys);
+      const progressMessages: string[] = [];
+
+      const promise = executeGeminiWithPool({
+        task: 'analysis',
+        preferredModel: 'gemini-4-hydrogen',
+        fallbackModels: [],
+        contents: [{ text: 'Analyze locked model' }],
+        requestContext,
+        maxPoolPasses: 2,
+        onProgress: (m) => progressMessages.push(m),
+      });
+
+      const assertion = expect(promise).rejects.toThrow();
+      await vi.runAllTimersAsync();
+      await assertion;
+
+      expect(generateContentMock).toHaveBeenCalledTimes(4);
+      expect(
+        logSpy.mock.calls.some(([, event]) => event === 'gemini_model_overload_abort'),
+      ).toBe(true);
+      expect(progressMessages.some((m) => m.includes('503') && m.includes('dừng thử sớm'))).toBe(true);
+    } finally {
+      logSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('aborts early after 4 distinct keys hit 503 on a locked model in executeGeminiStreamWithPool', async () => {
+    vi.useFakeTimers();
+    const logSpy = vi.spyOn(digitizationLogger, 'log');
+    try {
+      const err503 = Object.assign(
+        new Error('{"error":{"code":503,"message":"UNAVAILABLE: high demand","status":"UNAVAILABLE"}}'),
+        { status: 503 },
+      );
+      generateContentStreamMock.mockRejectedValue(err503);
+
+      const eightKeys = Array.from(
+        { length: 8 },
+        (_, i) => `AIzaSy-stream-locked-503-key-${i + 1}-01234567890123456`,
+      );
+      const requestContext = createGeminiRequestContext(eightKeys);
+      const progressMessages: string[] = [];
+
+      const promise = executeGeminiStreamWithPool(
+        {
+          task: 'analysis',
+          preferredModel: 'gemini-4-hydrogen',
+          fallbackModels: [],
+          contents: [{ text: 'Analyze locked stream' }],
+          requestContext,
+          maxPoolPasses: 2,
+          onProgress: (m) => progressMessages.push(m),
+        },
+        () => {},
+      );
+
+      const assertion = expect(promise).rejects.toThrow();
+      await vi.runAllTimersAsync();
+      await assertion;
+
+      expect(generateContentStreamMock).toHaveBeenCalledTimes(4);
+      expect(
+        logSpy.mock.calls.some(([, event]) => event === 'gemini_stream_model_overload_abort'),
+      ).toBe(true);
+      expect(progressMessages.some((m) => m.includes('503') && m.includes('dừng thử sớm'))).toBe(true);
+    } finally {
+      logSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
 });
+
 

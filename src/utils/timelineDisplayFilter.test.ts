@@ -492,4 +492,130 @@ describe('timelineDisplayFilter', () => {
     expect(distilled.sectionTitle).toBe('Thông tin thủ thuật & lâm sàng:');
     expect(distilled.fields.map((f) => f.key)).toEqual(['Phẫu thuật']);
   });
+
+  it('strips hospital discharge admin boilerplate, multi-sentence lifestyle summaries, and imaging conclusion echoes in recommendations', () => {
+    const noisyDischarge: HealthEvent = {
+      id: 'ev_tamanh_noise',
+      sourceFileId: 'f_noise',
+      sourceFileName: 'discharge.pdf',
+      type: 'comprehensive_exam',
+      title: 'Tái khám tiêu hóa & vú',
+      date: '2026-09-21',
+      diagnoses: ['Viêm dạ dày (K29)'],
+      medications: [],
+      metrics: [],
+      imagingResults: [
+        {
+          modality: 'Siêu âm tuyến giáp',
+          findings: '',
+          conclusion: 'Nhân giáp thùy phải, TR2. Nang giáp thùy trái, TR1.',
+        },
+        {
+          modality: 'Chụp nhũ ảnh',
+          findings: '',
+          conclusion: 'Vú trái: BI-RADS 2 (vôi hóa lành tính).',
+        },
+      ],
+      advice: [
+        'Duy trì huyết áp từ 100/60-130/80mmHg, giảm ăn mặn, giảm stress.',
+        'Hạn chế ăn muối, dầu mỡ, chất béo, mỡ nội tạng động vật, bia rượu.',
+        'Nên tăng cường rau xanh, cá, tập thể dục thể thao (đi bộ 30-45 phút/ ngày).',
+        'Duy trì huyết áp, hạn chế ăn muối, dầu mỡ, tăng cường rau xanh và tập thể dục.',
+        'Vui lòng mang theo tất cả phim chụp cũ, nếu có và phim chụp lần này để so sánh.',
+        'Khám và tư vấn kết quả - Không toa.',
+        'Quét QR code để xem thông tin khám chữa bệnh.',
+        'Tái khám ngay khi đau bụng nhiều hơn, sốt, nôn ói nhiều.',
+      ].join(' '),
+      recommendations: [
+        'Cấp toa cho về + tư vấn chế độ dinh dưỡng.',
+        'Uống thuốc theo toa.',
+        'Đến khám lại ngay khi có dấu hiệu bất thường.',
+        'Nhân giáp thùy phải, TR2.',
+        '(theo ACR TI-RADS 2017).',
+        'Vú trái: BI-RADS 2 (vôi hóa lành tính).',
+        'Nội soi kiểm tra lại sau 6 tháng.',
+      ],
+      recordedAt: '2026-09-21T10:00:00Z',
+    };
+
+    const distilled = distillHealthEventForDisplay(noisyDischarge);
+    expect(distilled.advice).not.toContain('phim chụp cũ');
+    expect(distilled.advice).not.toContain('Không toa');
+    expect(distilled.advice).not.toContain('QR code');
+    expect(distilled.advice).not.toContain('Duy trì huyết áp, hạn chế ăn muối');
+    expect(distilled.advice).toContain('Tái khám ngay khi đau bụng nhiều hơn');
+    expect(distilled.recommendations).toEqual(['Nội soi kiểm tra lại sau 6 tháng.']);
+  });
+
+  it('drops composite ultrasound cards, normal ECG/X-ray pseudo-diagnoses, duplicate questionnaire keys, MedAdvisor disclaimers, and lab assay footnotes', () => {
+    const noisyEvent: HealthEvent = {
+      id: 'evt-multi-member-noise',
+      sourceFileId: 's-noise',
+      sourceFileName: 'ksk.pdf',
+      type: 'comprehensive_exam',
+      title: 'Khám tổng quát',
+      date: '2026-06-08',
+      diagnoses: [
+        'Nhịp chậm xoang 49L/P/ECG',
+        'Nhịp chậm xoang (49 l/ph)',
+        'Xquang ngực bình thường',
+        'Nhịp xoang đều, tần số 57 l/p',
+        'Đa polyp túi mật',
+      ],
+      medications: [],
+      metrics: [],
+      imagingResults: [
+        {
+          modality: 'Siêu âm ổ bụng',
+          findings: 'Túi mật có vài polyp dmax 5mm.',
+          conclusion: 'Đa polyp túi mật.',
+        },
+        {
+          modality: 'Siêu Âm Tuyến Giáp',
+          findings: '',
+          conclusion: 'Nang giáp keo hai thùy, TIRADS 1. Siêu Âm Tuyến Giáp. Nang giáp keo hai thùy, TI-RADS 1.',
+        },
+        {
+          modality: 'Siêu âm',
+          findings: 'Siêu âm ổ bụng: Đa polyp túi mật. Siêu âm tuyến giáp: Nang giáp keo hai thùy, TI-RADS 1.',
+          conclusion: 'Đa polyp túi mật. Nang giáp keo hai thùy, TI-RADS 1.',
+        },
+      ],
+      extractedData: {
+        'Medicare Number': '25437529911',
+        'Consumer Medicines Information leaflet provided': 'No',
+        'Tiền sử bản thân bệnh lý tuyến giáp': 'Không',
+        'Tiền sử bản thân bị bệnh lý tuyến giáp': 'Không',
+      },
+      advice: [
+        'The Immunisation Administration Statement ("The Document") has been developed in electronic format by MedAdvisor International Pty Ltd.',
+        'Sự can thiệp của Haemoglobinopathies trong ước tính HbA1c: Trên Tosoh G11, HbA1c được điều chỉnh.',
+        'eGFR (tỷ lệ lọc cầu thận ước tính) là một phương pháp không xâm lấn để đánh giá chức năng thận.',
+        'Nếu cần hỗ trợ, vui lòng liên hệ hotropacs@umcclinic.com.vn hoặc số hotline 19006923.',
+        'Uống nhiều nước, hạn chế thực phẩm giàu purin.',
+      ].join(' '),
+      recordedAt: '2026-06-08T08:00:00Z',
+    };
+
+    const distilled = distillHealthEventForDisplay(noisyEvent);
+    expect(distilled.diagnoses).toHaveLength(2);
+    expect(distilled.diagnoses).toContain('Đa polyp túi mật');
+    expect(distilled.imagingResults.map((i) => i.modality)).toEqual([
+      'Siêu âm ổ bụng',
+      'Siêu Âm Tuyến Giáp',
+    ]);
+    expect(distilled.imagingResults[1].conclusion).toBe('Nang giáp keo hai thùy, TIRADS 1.');
+    expect(distilled.advice).toBe('Uống nhiều nước, hạn chế thực phẩm giàu purin.');
+
+    const rawExtOnly: HealthEvent = { ...noisyEvent, diagnoses: [], imagingResults: [] };
+    const { fields } = distillExtractedDataForDisplay({
+      ...rawExtOnly,
+      extractedData: {
+        ...noisyEvent.extractedData,
+        'Phẫu thuật': 'Cắt một phần thùy phải tuyến giáp',
+      },
+    });
+    expect(fields.map((f) => f.key)).toEqual(['Tiền sử bản thân bệnh lý tuyến giáp', 'Phẫu thuật']);
+  });
 });
+
